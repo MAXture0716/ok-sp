@@ -303,6 +303,7 @@ _ACTION_CHECK = {
     'vine:shop_sell': '红藤秘弈局内商店出售：在本局查看该牌是否已从库存移除、秘密线索是否已返还。',
     'training:training_reward': '历练领奖：查看精力是否已按标价扣减、历练奖励是否已到账。',
     'training:training_restart': '历练续战：查看是否已进入下一场、精力是否变化（续战本身不领奖，下一场领奖前会重新核对精力）。',
+    'weekly_review:weekly_reward': '重案回顾领奖：查看精力是否已减少 60、本周可收取奖励次数是否减少、是否已回到大世界。',
 }
 _MODULE_CHECK = {
     'signin': '活动签到：打开对应签到页，查看该日格子是否已领取。',

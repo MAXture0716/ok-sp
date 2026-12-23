@@ -45,11 +45,15 @@ def rejection(logs):
 
 
 class EstateRun:
-    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *, income_status_only=False):
+    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *,
+                 income_status_only=False, keep_menu=False):
         self.session = EstateSession()
         self.stop_uncertain = stop_uncertain
         self.allow_single_column_extra = allow_single_column_extra
         self.income_status_only = income_status_only
+        # 下一模块可以接主菜单时，返回阶段确认到主菜单即可收口，不再多按一次 Esc。
+        self.keep_menu = keep_menu
+        self.kept_menu = False
         self.skipped_cooldown = False
         self.incomplete_evidence = False
         self.expected = HOME
@@ -194,21 +198,31 @@ class EstateRun:
             self.expected = MENU
         if self.income_status_only and self.pending == INCOME:
             old = self.before
-            if (old is not None and old.ready and old.stage is not None and previous is not None
-                    and previous_time is not None and self.expected == ESTATE
-                    and all(v.page == ESTATE and v.stage == old.stage and not v.available
-                            and v.amount == (0, 0) and v.cooldown is not None and v.cooldown > 0
-                            for v in (previous, view))
-                    and 0 <= previous.cooldown - view.cooldown <= now - previous_time + 1.5):
-                self.notes.append('普通收益已清零并进入冷却 ' + clock(view.cooldown) + '；未逐笔核对金额。')
+            # 一键日常的只核状态口径：领取动画后实机先出现「左栏归零、右栏未变、冷却 300」，
+            # 两次读数都严格为 (0, 0) 的旧条件在真实帧序列里抓不到（2026-12-21 两轮实机均复现）。
+            # 这里以「同一地产页、同阶段、不再可领、进入冷却、两栏读数均未增加且至少一栏下降」
+            # 作为已领取的证据；不要求余额逐笔相等，也不把结果报告成精确到账。
+            if (old is not None and old.ready and old.stage is not None
+                    and self.expected == ESTATE and view.page == ESTATE
+                    and view.stage == old.stage and not view.available
+                    and view.cooldown is not None and view.cooldown > 0
+                    and None not in view.amount
+                    and all(now_value <= before_value
+                            for now_value, before_value in zip(view.amount, old.amount))
+                    and any(now_value < before_value
+                            for now_value, before_value in zip(view.amount, old.amount))):
+                self.notes.append('普通收益 ' + pair(old.amount) + ' → ' + pair(view.amount)
+                                  + '，已进入冷却 ' + clock(view.cooldown) + '；未逐笔核对金额。')
                 self.pending = None
                 return self._leave(now)
             return
         if stable == UNKNOWN or stable != self.expected:
             return
         if self.returning:
-            if stable == HOME:
-                self.home = self.finished = True
+            if stable == HOME or (self.keep_menu and stable == MENU):
+                self.home = stable == HOME
+                self.kept_menu = stable == MENU
+                self.finished = True
                 return
             return self._send(ESC, NEXT_PAGE.get(stable, HOME), now)
         if stable == HOME:

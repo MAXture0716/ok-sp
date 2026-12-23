@@ -1,5 +1,5 @@
 from unittest import TestCase
-from src.daily_flow.modules.detective import TRACK, TASKS, verified
+from src.daily_flow.modules.detective import TRACK, TASKS, read_pass, verified
 from src.daily_flow.modules.pc_ui import page
 from src.daily_flow.modules.reward_ui import Target
 
@@ -649,3 +649,31 @@ class DetectiveOrchestratorTests(StageHarness):
         self.assertEqual(calls, [])
         self.assertTrue(report.pending)
         self.assertEqual(self.driver.sent, ['pass_entry', 'pass_tasks_claim'])
+
+
+@unittest.skipUnless(np is not None, 'NumPy required for FrameGate frames')
+class PassPageRecognitionThresholdTests(unittest.TestCase):
+    """实机 1920 行录页各模板得分固定，防止 pass_guard 阈值再次抬到识别不到。"""
+
+    def test_real_page_scores_require_pass_guard_at_most_086(self):
+        # 2026-12-21 20:08 v0.0.33 实机行录截图的 FeatureSet 得分
+        scores = {
+            'pass_title': .993, 'pass_track_title': .998, 'pass_tasks_title': .386,
+            'pass_track_on': .902, 'pass_lane': .989, 'pass_tasks_tab': .997,
+            'pass_guard': .869, 'pass_collect': .424,
+        }
+        seen = {}
+
+        def hit(name, x, y, r, b, threshold=.90):
+            seen[name] = threshold
+            return (1, 1) if scores.get(name, 0) >= threshold else None
+
+        task = SimpleNamespace(ocr=lambda **_: None)
+        view = read_pass(np.zeros((1080, 1920, 3), dtype=np.uint8), task, hit)
+        self.assertEqual(view.page, TRACK)
+        self.assertIn('pass_tasks_tab', [t.key for t in view.targets])
+        self.assertLessEqual(seen['pass_guard'], .86)
+
+        scores['pass_guard'] = .83
+        self.assertEqual(read_pass(np.zeros((1080, 1920, 3), dtype=np.uint8), task, hit),
+                         Snapshot())

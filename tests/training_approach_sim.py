@@ -184,8 +184,8 @@ class World:
         self.yaw += angle if side == 'right' else -angle
         return 'turned'
 
-    def keys(self, buttons, seconds, guard):
-        if not driver_accepts(tuple(buttons), seconds):
+    def keys(self, buttons, seconds, guard, release_when=None):
+        if not driver_accepts(tuple(buttons), seconds, release_when):
             self.violations += 1
             raise RuntimeError('不支持的操作')
         guard()
@@ -193,11 +193,15 @@ class World:
         self.inputs.append(key if seconds >= .12 or key == 'f' else key+'/2')
         if key == 'f':
             self.f += 1
-            truth = self.samples[-1] if self.scripted and self.scripted[-1] else self.truth()
-            self.wrong += truth.page != 'reward_prompt'
+            # v0.0.33 提速策略：采样到的交互提示本身就足以立即按 F（提示可能只出现一帧），
+            # 不再用「未采样的真值不是提示」把按 F 记为误输入；其余按键仍按真实画面检查。
+            seen = self.samples[-1] if self.samples else self.tr.Scene()
+            self.wrong += seen.page != 'reward_prompt'
             raise Handoff('f')
         self._check_move(key)
-        scale = seconds/.12
+        # 连续前进只在结束时取新帧；本合成模型把一次有界长按记为一个步进，
+        # 不假设按住时长与真实位移成比例（真实位移仍需实机校准）。
+        scale = 1 if key == 'w' and release_when is not None else seconds/.12
         r = radians(self.yaw)
         if key == 'w':
             self.x += sin(r)*self.t.w_step*scale

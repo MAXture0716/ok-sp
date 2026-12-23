@@ -31,7 +31,9 @@ class TrainingRunTest(unittest.TestCase):
              direct_only=True, guard=lambda: None):
         state = [start]
         def one():
-            return tr.Scene('single',(1132,762),180 if outcome == 'changed' else energy,alternate=(1314,611))
+            return tr.Scene('single',(1132,762),
+                            180 if outcome == 'changed' else energy + (1 if outcome == 'natural_regen' else 0),
+                            alternate=(1314,611))
         def two():
             return tr.Scene('double',(1132,762),energy,alternate=(1314,477))
         badge = (self.task.config.get(tr.RATE) == tr.DOUBLE and outcome != 'no_badge') or outcome == 'conflict'
@@ -66,9 +68,15 @@ class TrainingRunTest(unittest.TestCase):
                             retry_label_cost=30 if outcome in ('retry','retry_charged','retry_uncertain') else None),
                         'training_result': tr.Scene('open_prompt')}[name]
 
-        def keys(buttons, seconds, guard):
+        def keys(buttons, seconds, guard, release_when=None):
             guard()
             self.moves.append(buttons[0])
+            if outcome == 'flash_walk' and buttons[0] == 'w':
+                state[0]=tr.Scene('reward_prompt')
+                return
+            if outcome == 'prompt_flash' and buttons[0] == 'f':
+                state[0] = one()
+                return
             state[0] = {'gate_walk': tr.Scene('open_prompt'),
                         'open_prompt': tr.replace(self.first, energy=energy) if policy else self.first,
                         'reward_walk': tr.Scene('reward_prompt'),
@@ -82,7 +90,8 @@ class TrainingRunTest(unittest.TestCase):
                 self.task.config[tr.RATE] = tr.DOUBLE
             state[0] = tr.Scene({'turn':'reward_right','sweep':'reward_world','sweep_cap':'reward_search_world',
                                  'sweep_prompt':'reward_world','sweep_edge':'reward_world',
-                                 'sweep_flash':'reward_world','unknown_after_combat':'unknown',
+                                 'sweep_flash':'reward_world','flash_walk':'reward_right_edge',
+                                 'unknown_after_combat':'unknown',
                                  'retry_left':'reward_left_edge','retry_unknown':'reward_left_edge'
                                  }.get(outcome,'reward_walk'))
             if outcome in ('halve','halve_limit','halve_center'):
@@ -127,6 +136,13 @@ class TrainingRunTest(unittest.TestCase):
                 if self.moves.count(direction) == 2:
                     state[0]=tr.Scene('reward_prompt')
                 return 'turned'
+            if outcome == 'flash_walk':
+                if direction == 'right_edge':
+                    state[0]=tr.Scene('reward_right_far',reward_marker=(1384,252))
+                    return 'turned'
+                self.assertEqual(direction,'right_far')
+                state[0]=tr.Scene('reward_walk',reward_marker=(896,282))
+                return 'turned'
             if outcome in ('sweep','sweep_cap','sweep_prompt'):
                 self.assertEqual(direction,'right_far')
                 count=self.moves.count(direction)
@@ -152,6 +168,16 @@ class TrainingRunTest(unittest.TestCase):
             if outcome == 'sweep_flash' and self.moves.count('right_far') == 1 and not flashed[0]:
                 flashed[0] = True
                 return tr.Scene('reward_walk',reward_marker=(950,330))
+            if (outcome == 'flash_walk' and state[0].page == 'reward_walk'
+                    and state[0].reward_marker is not None):
+                flash=state[0]
+                state[0]=tr.Scene('reward_world')
+                return flash
+            if outcome == 'prompt_flash' and state[0].page == 'reward_walk' and not flashed[0]:
+                # 战后直接出现一帧 F 提示、下一帧退回 reward_world：不要求先看到宝箱中线。
+                flashed[0] = True
+                state[0] = tr.Scene('reward_world')
+                return tr.Scene('reward_prompt')
             page = state[0].page
             seen[page] = seen.get(page, 0)+1
             if outcome == 'approach' and seen[page] == 3:
@@ -208,7 +234,7 @@ class TrainingRunTest(unittest.TestCase):
                         scene[0]=tr.Scene('world')
                     else:
                         self.fail(name)
-                def keys(keys, duration, guard):
+                def keys(keys, duration, guard, release_when=None):
                     guard()
                     if keys == ('w',):
                         advances.append(keys)
@@ -258,7 +284,7 @@ class TrainingRunTest(unittest.TestCase):
                             reward_distance=dist)
         keys_ = 'aaaaawdddddw'
         route = [(key,13,i%6) for i,key in enumerate(keys_)] + [(key,4,i%6) for i,key in enumerate(keys_)]
-        durations = [.12]*len(route)
+        durations = [tr.CONTINUOUS_HOLD_SECONDS if key == 'w' else .12 for key, *_ in route]
         def click(name, point, guard):
             guard()
             state[0] = {'training_enter': tr.Scene('battle'),
@@ -266,7 +292,7 @@ class TrainingRunTest(unittest.TestCase):
                         'training_result': tr.Scene('world')}[name]
         def combat(*args, **kw):
             state[0] = marker(*route[0])
-        def keys(keys, duration, guard):
+        def keys(keys, duration, guard, release_when=None):
             guard()
             key = keys[0]
             if key == 'f':
@@ -319,6 +345,13 @@ class TrainingRunTest(unittest.TestCase):
         with patch.object(tr,'monotonic',side_effect=lambda:clock[0]):
             self.play(self.first,'sweep_flash')
         self.assertEqual(self.moves[:5], ['training_enter','combat','right_far','right_far','f'])
+
+    def test_post_combat_single_frame_prompt_claims_without_icon_alignment(self):
+        self.play(self.first, 'prompt_flash')
+        self.assertEqual(self.moves[:3], ['training_enter', 'combat', 'f'])
+        self.assertNotIn('w', self.moves)
+        self.assertIn('training_single', self.moves)
+        self.assertFalse(self.journal.has_pending())
 
     def test_post_turn_retries_transient_miss_and_persistent_unknown_has_no_input(self):
         for mode in ('retry_left','retry_unknown'):
@@ -428,6 +461,14 @@ class TrainingRunTest(unittest.TestCase):
         self.play(self.first, 'turn')
         self.assertEqual(self.moves[:6], ['training_enter','combat','right','right_small','w','f'])
         self.assertEqual(self.moves.count('training_confirm'), 1)
+
+    def test_turn_then_one_frame_walk_advances_once_and_rechecks(self):
+        result = self.play(self.first, 'flash_walk')
+        self.assertIn('已显示双倍奖励', result)
+        self.assertEqual(self.moves[:7], ['training_enter','combat','right_edge','right_far',
+                                          'w','f','training_single'])
+        self.assertEqual(self.moves.count('w'), 1)
+        self.assertTrue(any('仅一帧' in str(call) for call in self.task.info_set.call_args_list))
 
     def test_low_contrast_right_arrow_requires_shape_and_strong_side_icon(self):
         import numpy as np
@@ -607,7 +648,7 @@ class TrainingRunTest(unittest.TestCase):
     def test_cost_estimate_never_exceeds_budget_and_matches_run_policy(self):
         target = {tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.ALLOW: True}
         cases = (  # 倍率、场数、预算 -> 预计最多场数、精力
-            (tr.SINGLE, 3, 180, 3, 90), (tr.DOUBLE, 3, 180, 3, 180), (tr.DOUBLE, 3, 100, 1, 60),
+            (tr.SINGLE, 3, 180, 3, 90), (tr.DOUBLE, 3, 180, 3, 180), (tr.DOUBLE, 3, 100, 2, 90),
             (tr.SINGLE, 3, 100, 3, 90), (tr.DOUBLE, 8, 480, 8, 480), (tr.SINGLE, 1, 0, 1, 30),
             (tr.DOUBLE, 1, 0, 1, 60), (tr.SINGLE, 8, 45, 1, 30))
         for rate, runs, budget, count, energy in cases:
@@ -637,6 +678,35 @@ class TrainingRunTest(unittest.TestCase):
             self.assertEqual((plan.runs, plan.max_runs, plan.max_energy), (1, 1, energy))
             self.assertIn(f'最多 1 场、{energy} 精力', plan.text())
 
+    def test_daily_double_falls_back_to_single_when_remaining_energy_is_54(self):
+        self.task.config.update({tr.ALLOW: True, tr.RATE: tr.DOUBLE, tr.RUNS: 8, tr.BUDGET: 480})
+        policy = tr.RunPolicy.read(self.task, daily=True)
+        self.assertTrue(policy.fallback_single)
+        self.assertEqual(policy.cost, 60)
+        self.assertEqual(policy.next_cost(1, 60, 54), 30)
+        self.assertIsNone(policy.next_cost(2, 90, 24))
+        plan = tr.estimate({**self.task.config, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE}, daily=True)
+        self.assertIn('余额不足60但不少于30时自动改用单倍30', plan.text())
+        calls = []
+
+        def done(*args, **kwargs):
+            receipt = kwargs['receipt']
+            cost = kwargs['round_cost']
+            calls.append((cost, kwargs['daily_fallback']))
+            receipt.submitted = receipt.verified = receipt.exited = True
+            receipt.energy_before = 114 if len(calls) == 1 else 54
+            receipt.charged_cost = cost
+            return '模拟结算'
+
+        with patch.object(tr, 'execute', side_effect=done):
+            result = tr.run_rounds(policy, self.task, Mock(), Mock(), self.journal, Mock(), lambda: None,
+                                   target=tr.EXERCISE, direct_only=True, receipt=tr.TrainingReceipt())
+        self.assertEqual(calls, [(60, True), (30, True)])
+        self.assertIn('第 1 场：模拟结算', result)
+        self.assertIn('第 2 场：模拟结算', result)
+        self.assertIn('预算或剩余精力不足以领取下一场，已停止', result)
+        self.assertFalse(self.journal.has_pending())
+
     def test_standalone_policy_reads_runs_and_old_config_stays_single(self):
         task = SimpleNamespace(default_config={}, config_type={}, config_description={})
         tr.configure(task)
@@ -657,6 +727,12 @@ class TrainingRunTest(unittest.TestCase):
         # 未授权时不消费，场数设置不影响原有的战斗接手。
         self.task.config.update({tr.ALLOW: False, tr.RUNS: 3, tr.BUDGET: 0})
         self.assertEqual(tr.RunPolicy.read(self.task), tr.RunPolicy(30, 1, 30))
+
+    def test_daily_default_uses_full_stamina_capacity(self):
+        task = SimpleNamespace(default_config={}, config_type={}, config_description={})
+        tr.configure(task, daily=True)
+        self.assertEqual((task.default_config[tr.RUNS], task.default_config[tr.BUDGET]), (8, 480))
+        self.assertIn('余额不足一场即停', task.config_description[tr.BUDGET])
 
     def test_standalone_estimate_follows_runs_and_budget(self):
         for rate, runs, budget, count, energy in ((tr.SINGLE, 3, 60, 2, 60), (tr.DOUBLE, 3, 120, 2, 120),
@@ -713,6 +789,12 @@ class TrainingRunTest(unittest.TestCase):
         self.assertEqual(self.moves.count('training_retry'), 0)
         self.assertEqual(self.moves.count('training_confirm'), 1)
 
+    def test_standalone_allows_one_point_of_natural_recovery_before_claim(self):
+        result, receipt = self.standalone(tr.SINGLE, 1, 30, outcome='natural_regen')
+        self.assertEqual(self.moves.count('training_confirm'), 1)
+        self.assertTrue(receipt.verified)
+        self.assertIn('已按单倍提交', result)
+
     def test_standalone_takeover_mid_battle_never_claims_or_continues(self):
         result, receipt = self.standalone(tr.SINGLE, 3, 90, start=tr.Scene('battle'))
         self.assertEqual(self.moves, ['combat'])
@@ -757,7 +839,7 @@ class TrainingRunTest(unittest.TestCase):
             ({tr.TARGET: tr.OFF}, '未启用'), ({tr.ALLOW: False}, '未授权'), ({tr.ALLOW: 'true'}, '未授权'),
             ({tr.RATE: '60'}, '倍率'), ({tr.RATE: 0}, '倍率'), ({tr.TARGET: '重案回顾', '重案回顾': '永恒与瞬息'}, '重案回顾'),
             ({'日常筹备': '请选择副本'}, '副本'), ({tr.RUNS: 9}, '无效'), ({tr.RUNS: '3'}, '无效'),
-            ({tr.BUDGET: -1}, '无效'), ({tr.BUDGET: 0}, '总精力预算'), ({tr.RATE: tr.DOUBLE, tr.BUDGET: 30}, '低于单场'))
+            ({tr.BUDGET: -1}, '无效'), ({tr.BUDGET: 0}, '总精力预算'), ({tr.RATE: tr.DOUBLE, tr.BUDGET: 29}, '低于单场'))
         for change, reason in cases:
             with self.subTest(change=change):
                 plan = tr.estimate({**base, **change}, daily=True)

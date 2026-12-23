@@ -39,10 +39,12 @@ class DailyTrainingTests(TestCase):
         self.assertEqual(self.task.default_config[tr.TARGET], tr.OFF)
         self.assertEqual(self.task.config_type[tr.TARGET]['options'], [tr.OFF,*tr.training_options.GROUPS])
         self.assertEqual(self.task.config[tr.RATE], tr.SINGLE)
-        self.assertEqual(self.task.default_config[tr.RUNS],3)
-        self.assertEqual(self.task.default_config[tr.BUDGET],180)
+        self.assertEqual(self.task.default_config[tr.RUNS],8)
+        self.assertEqual(self.task.default_config[tr.BUDGET],480)
         self.assertIs(self.task.config[tr.ALLOW], False)
         self.assertIs(self.task.config[tr.combat.OPTIONAL['parry']], False)
+        self.assertIs(self.task.config[tr.combat.OPTIONAL['dodge']], False)
+        self.assertIn('短按一次 Shift', self.task.config_description[tr.combat.OPTIONAL['dodge']])
         for name in (tr.TARGET, tr.ALLOW, tr.RATE):
             self.task.config.pop(name, None)
         self.assertNotIn('training', [m.module_id for m in self.task.build_modules()])
@@ -54,18 +56,25 @@ class DailyTrainingTests(TestCase):
             self.assertIn('roam', modules)
         self.task.executor.interaction.foreground_input.assert_not_called()
 
+    def test_weekly_review_options_are_available_only_when_chosen(self):
+        self.assertIs(self.task.default_config['重案回顾（每周）'], False)
+        self.assertEqual(self.task.config_type['重案回顾副本']['options'], ['永恒与瞬息', '告别与焚毁'])
+        self.assertEqual(self.task.config['重案回顾阶段'], '最高已解锁')
+        self.assertIn('周本', self.task.config_description['重案回顾（每周）'])
+
     def test_offscreen_description_and_estimate_follow_saved_config(self):
         """不开界面：读取任务说明、选项说明和运行前写入的预计消耗，核对数字与实际策略同源。"""
         self.assertIn('单倍 30', self.task.description)
         self.assertNotIn('三场双倍', self.task.description)
-        self.assertIn('单场可填 0，多场必填', self.task.config_description[tr.BUDGET])
-        self.assertNotIn('填 0 只打一场', self.task.config_description[tr.BUDGET])
+        self.assertIn('余额不足一场即停', self.task.config_description[tr.BUDGET])
+        self.assertIn('默认 8 场、480', self.task.config_description[tr.BUDGET])
+        self.assertNotIn('单场可填 0，多场必填', self.task.config_description[tr.BUDGET])
         shown = lambda: dict(c.args for c in self.task.info_set.call_args_list)[tr.ESTIMATE]
         self.task.build_modules()
         self.assertIn('未启用', shown())
         selected = {tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE}
-        for change, expected in (({tr.ALLOW:True}, '单倍 30 精力/场 · 计划 3 场 · 预算 180 · 本轮预计最多 3 场、90 精力'),
-                                 ({tr.ALLOW:True, tr.RATE:tr.DOUBLE}, '最多 3 场、180 精力'),
+        for change, expected in (({tr.ALLOW:True}, '单倍 30 精力/场 · 计划 8 场 · 预算 480 · 本轮预计最多 8 场、240 精力'),
+                                 ({tr.ALLOW:True, tr.RATE:tr.DOUBLE}, '最多 8 场、480 精力'),
                                  ({tr.ALLOW:True, tr.RATE:tr.DOUBLE, tr.BUDGET:100}, '最多 1 场、60 精力'),
                                  ({tr.ALLOW:True, tr.RUNS:1, tr.BUDGET:0}, '最多 1 场、30 精力')):
             self.task.config = {**self.task.default_config, '自动执行授权': True, **selected, **change}

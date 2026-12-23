@@ -96,6 +96,27 @@ class RewardApproachTrajectoryTest(unittest.TestCase):
             with self.subTest(positive=label):
                 self.assertReached(r)
 
+    def test_forward_motion_reacquires_marker_that_rises_with_perspective(self):
+        # 实机 23:50:36→41：核验 W 后标记从 (8xx,354) 移到 (904,178)，距离读数缺失。
+        # 旧逻辑仍用锚点纵向 140px 门限，把这个仍在同一横向的目标误当成新目标，
+        # 5 秒后报「未重获同一领奖标记」。前进后的纵向变化应放宽，但横向门限不能放宽。
+        S = tr.Scene
+        walk = S('reward_walk', reward_marker=(960, 330), reward_distance=6)
+        lifted = S('reward_walk', reward_marker=(950, 100), reward_distance=None)
+        prompt = S('reward_prompt')
+        script = [walk]*3 + [lifted]*55 + [prompt]*20
+        r = sim.run(tr, sim.Trajectory('前进后标记因透视上移', (0., 7.), script=script))
+        self.assertReached(r)
+        self.assertGreater(r['moves'], 1)
+        # 同高度大幅横移仍不是同一目标；无遮挡时也不能借放宽纵向去追侧面提示。
+        far = S('reward_right_far', reward_marker=(1500, 330))
+        r = sim.run(tr, sim.Trajectory('前进后横移远跳', (0., 7.),
+                                      script=[walk]*3 + [far]*400))
+        self.assertSafe(r)
+        self.assertEqual(r['f'], 0)
+        self.assertEqual(r['moves'], 1)
+        self.assertIn('未重获同一领奖标记', r['error'])
+
     def test_driver_contract_matches_both_input_drivers(self):
         from src.child_session_runtime import ChildInputBase
         for keys, seconds in ((('a',), .12), (('d',), .12), (('w',), .12), (('f',), .06)):
@@ -157,23 +178,23 @@ class RewardApproachTrajectoryTest(unittest.TestCase):
                         texts = ' '.join(str(c) for c in info.return_value.call_args_list)
                         self.assertIn('距离读数跳变', texts)
 
-    def test_single_frame_prompt_interrupts_without_f(self):
-        # 闪现帧为注入帧：若据此按 F 或紧接着移动，误输入计数会增加。
+    def test_single_frame_prompt_is_accepted_immediately(self):
+        # 提速策略：交互提示只出现一帧也立即按 F；由结果页再核对是否真正领取。
         for label in ('右', '左'):
             with self.subTest(side=label):
                 with patch.object(sim, 'Mock') as info:
                     r = sim.run(tr, self.named(f'单帧交互提示（{label}）'))
-                self.assertReached(r)  # 唯一一次 F 发生在真实连续提示之后
+                self.assertReached(r)
                 texts = ' '.join(str(c) for c in info.return_value.call_args_list)
-                self.assertIn('交互提示仅一帧', texts)
+                self.assertIn('交互提示出现，立即确认领取', texts)
 
-    def test_prompt_vanishing_before_f_cancels_without_claim(self):
+    def test_prompt_vanishing_after_first_frame_still_claims_immediately(self):
+        # 不再等待第三帧才复核；首帧看到提示就按 F，随后由 single/double 画面核验。
         for label, r in self.mirrored('F 前提示消失'):
             with self.subTest(side=label):
-                self.assertSafe(r)
+                self.assertReached(r)
                 self.assertTrue(r['arrived'])        # 到达提示出现过
-                self.assertEqual(r['f'], 0)          # 但没有发送 F
-                self.assertIn('未发送', r['error'])
+                self.assertEqual(r['f'], 1)
 
     def test_f10_stops_without_further_input(self):
         for label, r in self.mirrored('F10 紧急停止'):

@@ -237,5 +237,61 @@ class SearchBudgetTest(unittest.TestCase):
         self.assertFalse(rs.conflicting(S('reward_world'), S('reward_right_small')))
 
 
+class MaskedRewardMarkerTests(unittest.TestCase):
+    def test_masked_fallback_recovers_low_contrast_reward_marker(self):
+        from src.daily_flow.modules.training_reward_vision import observe_reward_marker
+
+        def hit(key, *args):
+            return (1, 1) if key in ('hud_h', 'hud_alt') else None
+
+        def masked(key, x1, y1, x2, y2, threshold):
+            if key == 'training_mark' and (x1, y1, x2, y2) == (360, 140, 1560, 435):
+                return (1000, 300)
+            return None
+
+        evidence = {}
+        view = observe_reward_marker(None, hit, evidence=evidence, masked_hit=masked)
+        self.assertEqual(view.page, 'reward_walk')
+        self.assertEqual(view.reward_marker, (1000, 300))
+        self.assertEqual(evidence.get('in_frame_mark'), (1000, 300))
+
+        without_fallback = observe_reward_marker(None, hit, evidence={})
+        self.assertEqual(without_fallback.page, 'reward_world')
+
+    def test_unique_hit_masked_passes_shape_mask_to_feature_matcher(self):
+        from types import SimpleNamespace
+        import numpy as np
+        from src.daily_flow.template_match import Feature, unique_hit
+
+        feature_name = 'sp_auto_training_mark'
+        template = SimpleNamespace(mat=np.zeros((33, 45, 3), dtype=np.uint8))
+        template.mat[5:28, 6:39] = 220
+        seen = []
+
+        class Features:
+            feature_dict = {feature_name: template}
+
+            def check_size(self, frame):
+                return True
+
+            def feature_exists(self, name):
+                return name == feature_name
+
+            def find_feature(self, frame, name, threshold, x, y, to_x, to_y, limit, **kwargs):
+                seen.append(kwargs)
+                return [SimpleNamespace(x=0.4 * frame.shape[1], y=0.2 * frame.shape[0],
+                                        width=45, height=33)]
+
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        point = unique_hit(frame, Features(), Feature(feature_name, (0.0, 0.0, 1.0, 1.0)),
+                           .84, gray=True, masked=True)
+        self.assertIsNotNone(point)
+        self.assertTrue(seen and callable(seen[0].get('mask_function')))
+        mask = seen[0]['mask_function'](template.mat)
+        self.assertEqual(mask.shape, (33, 45))
+        self.assertEqual(int(mask[10, 10]), 255)
+        self.assertEqual(int(mask[2, 2]), 0)
+
+
 if __name__ == '__main__':
     unittest.main()

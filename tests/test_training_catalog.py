@@ -24,7 +24,7 @@ class CatalogTest(unittest.TestCase):
         return pt if pt and x <= pt[0] < r and y <= pt[1] < b else None
 
     def test_all_categories_and_unknown(self):
-        self.assertEqual([len(items) for items in GROUPS.values()], [3,7,4,6,1])
+        self.assertEqual([len(items) for items in GROUPS.values()], [3,7,4,6,2])
         for group, items in GROUPS.items():
             for item in items:
                 self.assertEqual(category(item), group)

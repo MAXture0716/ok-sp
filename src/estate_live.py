@@ -380,6 +380,78 @@ class LiveInput(PynputInteraction):
             raise RuntimeError('历练视角方向、步长或尺寸不明')
         return self._turn_relative(round(step/divisor), guard)
 
+    def weekly_scan_turn(self, guard, units=600):
+        """周本战后转动视角：真正连续按住右键，每 6ms 发 20 单位。
+
+        用户手动验证过的连续转动手感来自旧调试脚本：RightDown 后持续发相对
+        位移，而不是 ``hotel_turn_step`` 那样拆成分片。这里复用同样的输入，
+        但每次发事件前都调用 guard，并在 finally 中确保右键松开。默认 600
+        单位是扫视一段；找光球偏轴时也按实测偏差传入更短的同向连续位移，
+        让镜头一次平滑滑到位，而非按固定档位分段跳转。
+        """
+        if not supported_size(self.size):
+            raise RuntimeError('周本平滑转向尺寸不明')
+        if not isinstance(units, int) or not units or abs(units) > 900 or units % 20:
+            raise RuntimeError('周本平滑转向步长无效')
+        import win32api
+        import win32con
+        import win32gui
+        w, h = self.size
+        center = (w // 2, h // 2)
+        self.point = None
+        guard()
+        self._wait_keys_clear(guard)
+        self.move(*center)
+        time.sleep(.05)
+        dest = win32gui.ClientToScreen(self.target, center)
+        if (self.capture.hwnd_window is not self.hwnd_window
+                or win32gui.WindowFromPoint(dest) != self.target):
+            raise RuntimeError('周本平滑转向起点被遮挡，未调整视角')
+        if win32gui.GetCursorPos() != dest:
+            raise RuntimeError('周本平滑转向鼠标未回中，未调整视角')
+        guard()
+        win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+        try:
+            for _ in range(abs(units) // 20):
+                guard()
+                win32api.mouse_event(win32con.MOUSEEVENTF_MOVE,
+                                     20 if units > 0 else -20, 0, 0, 0)
+                time.sleep(.006)
+        finally:
+            win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+        guard()
+        time.sleep(.12)
+        return 'turned'
+
+    def weekly_look_up(self, guard):
+        """周本战后稍抬视角：两次共约 1400 像素；仍能看见地板和屋顶缺口，不把镜头抬到只见天花板。"""
+        if not supported_size(self.size):
+            raise RuntimeError('周本抬头尺寸不明')
+        import win32api
+        import win32con
+        w, h = self.size
+        step = round(700 * h / 1080)
+        tol = max(5, round(10 * w / 1920))
+        self.point = None
+        for _ in range(2):
+            guard()
+            self._wait_keys_clear(guard)
+            launch = (w // 2, round(h * .68))
+            dest = win32gui.ClientToScreen(self.target, launch)
+            if (self.capture.hwnd_window is not self.hwnd_window
+                    or tuple(self.capture.get_abs_cords(*launch)) != dest
+                    or win32gui.WindowFromPoint(dest) != self.target):
+                raise RuntimeError('周本抬头回中坐标核对失败或被遮挡，未调整视角')
+            self.move(*launch)
+            time.sleep(.05)
+            actual = win32gui.GetCursorPos()
+            if any(abs(a - b) > tol for a, b in zip(actual, dest)):
+                raise RuntimeError('周本抬头鼠标回中未确认，未调整视角')
+            win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, 0, -step, 0, 0)
+            guard()
+            time.sleep(.1)
+        return 'looked_up'
+
     def hotel_turn(self, direction, guard):
         return self._turn_relative(hotel_turn_delta(direction), guard)
 
@@ -628,13 +700,27 @@ class LiveInput(PynputInteraction):
             allowed = seconds == .06 and release_when is None
         elif keys in (('a',), ('d',)):
             allowed = seconds == .12 and release_when is None
-        elif keys in (('w',), ('w', 'a'), ('w', 'd')) and release_when is not None:
+        elif keys in (('w',), ('w', 'a'), ('w', 'd'), ('w', 'shift')) and release_when is not None:
             allowed = callable(release_when) and 0 < seconds <= 6.
         else:
             allowed = keys in (('w',), ('w', 'a'), ('w', 'd'), ('w', 'shift')) and 0 < seconds <= .12
         if not allowed:
             raise RuntimeError('不支持的操作')
         LiveInput._guarded_activity_keys(self, keys, seconds, guard, release_when)
+
+    def activity_tap_during_hold(self, key, guard, *, down_time=.06):
+        """在本模块自己用 activity_keys 长按期间点按一个独立键。
+
+        普通 activity_keys(('f',)) 会先走 _wait_keys_clear；它会把本模块仍按着的
+        W/Shift 当成人为输入拒绝。实机手动操作（2026-12-22 21:39:43）确认：
+        持续按住 W+Shift 时连续点 F 可以先出现领奖面板。这里使用同一套带回收的
+        hold_keys，仍逐次执行 guard，但不要求先松开正在用于冲刺的 W/Shift。
+        """
+        if key not in ('f', '1', '2', '3') or down_time != .06:
+            raise RuntimeError('不支持的并发活动点按')
+        from src.daily_flow.key_runtime import hold_keys
+        guard()
+        hold_keys(self._key_controller, (key,), down_time, guard)
 
     def _guarded_activity_keys(self, keys, seconds, guard, release_when):
         self.point = None

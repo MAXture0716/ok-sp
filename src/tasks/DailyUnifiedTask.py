@@ -13,6 +13,7 @@ from src.daily_flow.modules.mail import MailModule
 from src.daily_flow.modules.roam import RoamModule
 from src.daily_flow.modules import combat, training_run
 from src.daily_flow.modules.daily_training import DailyTraining
+from src.daily_flow.modules.weekly_review_runner import WeeklyReviewModule
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
 from src.daily_flow.report import PENDING_ROW, RESULT_COUNTS, RESULT_PREFIX, insert_skipped, result_rows
@@ -30,15 +31,27 @@ class DailyUnifiedTask(BaseTask):
         self.icon = icon('scan')
         self.name = '一键日常'
         self.description = ('从大世界或主菜单开始。历练可按分类选择直达副本，选定副本并授权后，默认最高已解锁难度单倍 30 精力，'
-                            '最多连续三场，预算 180 精力，可选双倍 60，可设预留精力。运行开始时显示本轮预计最多消耗。')
+                            '默认最多连续八场、预算上限 480 精力，可选双倍 60，可设预留精力。运行开始时显示本轮预计最多消耗。')
         self.default_config.update({
             '城市地产': True,
             '邮件': True,
         })
         training_run.configure(self, daily=True)
+        from src.daily_flow.modules.weekly_review import DUNGEONS
+        self.default_config.update({
+            '重案回顾（每周）': False,
+            '重案回顾副本': DUNGEONS[0],
+            '重案回顾阶段': '最高已解锁',
+            '周本自动一键装配': False,
+        })
+        self.config_type.update({
+            '重案回顾副本': {'type': 'drop_down', 'options': list(DUNGEONS)},
+            '重案回顾阶段': {'type': 'drop_down', 'options': ['最高已解锁', '一阶', '二阶', '三阶', '四阶', '五阶', '六阶']},
+        })
         self.default_config.update({
             combat.ATTACK: True,
             combat.OPTIONAL['parry']: False,
+            combat.OPTIONAL['dodge']: False,
             '城中漫游/足迹': True,
             '侦探行令': False,
             '保存执行报告': True,
@@ -47,6 +60,11 @@ class DailyUnifiedTask(BaseTask):
         self.config_type['总超时（秒）'] = {'min': 60, 'max': 3600}
         if hasattr(self, 'config_description'):
             self.config_description[combat.ATTACK] = '仅在本轮主动选择并授权历练时生效。'
+            self.config_description[combat.OPTIONAL['dodge']] = combat.DODGE_DESCRIPTION
+            self.config_description['重案回顾（每周）'] = '每日刷体力前先检查周本的本周可收取奖励次数；用尽时跳过并记到本周结束。'
+            self.config_description['重案回顾副本'] = '选择每周要刷的重案回顾副本；使用当前大世界编队。'
+            self.config_description['重案回顾阶段'] = '选择要挑战的阶段；最高已解锁需要进入副本后确认。'
+            self.config_description['周本自动一键装配'] = '默认不改反应釜。此项目前尚未适配：开启时周本会拒绝执行，不会点击「一键装配」。'
 
     def build_modules(self):
         try:
@@ -57,6 +75,7 @@ class DailyUnifiedTask(BaseTask):
         config = getattr(self, 'config', None) or self.default_config
         self.info_set(training_run.ESTIMATE, training_run.estimate(config, daily=True).text())
         target = training_run.training_options.selected(config, daily=True)
+        weekly = config.get('重案回顾（每周）') is True
         self._build_skips = []
         if target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
             reason = ('跳过重案回顾，尚未适配编队' if target == '永恒与瞬息'
@@ -70,6 +89,7 @@ class DailyUnifiedTask(BaseTask):
         return [
             EstateModule(),
             MailModule(profiles.get('mail')),
+            *([WeeklyReviewModule()] if weekly else []),
             *([DailyTraining(target)] if target != training_run.OFF else []),
             RoamModule(profiles.get('roam')),
             DetectiveModule(profiles.get('detective')),

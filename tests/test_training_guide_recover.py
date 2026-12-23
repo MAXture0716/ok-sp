@@ -101,8 +101,8 @@ class Replay:
         self.index = 0
         return outcome
 
-    def keys(self, buttons, seconds, guard):
-        if not driver_accepts(tuple(buttons), seconds):
+    def keys(self, buttons, seconds, guard, release_when=None):
+        if not driver_accepts(tuple(buttons), seconds, release_when):
             self.violations += 1
             raise RuntimeError('不支持的操作')
         guard()

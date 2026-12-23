@@ -22,7 +22,8 @@ def _right_chevron(mask):
                 and lower.mean() <= middle.mean()-2.5)
 
 
-def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint=None):
+def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint=None,
+                          masked_hit=None):
     def observed(source, point):
         if evidence is not None and point:
             evidence[source] = tuple(map(int, point))
@@ -45,6 +46,13 @@ def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint
             or (edge_hit('hud_h',310,25,365,88,.70) and edge_hit('hud_alt',1780,77,1895,135,.75))):
         front = edge_hit('training_mark', 780,140,1140,330,.79)
         close = edge_hit('training_mark_close', 780,140,1140,330,.75) if front else None
+        if front and close and max(abs(a-b) for a,b in zip(front,close)) <= 4:
+            center = observed('in_frame_confirmed', front)
+    if (not center and masked_hit is not None and (gray_world or weak_edge_world)):
+        # 普通模板含深色背景，换到亮天空就成了低分。掩码只取模板里的亮色
+        # 字形；仍需两个形态同时命中，且继续依赖主界面 HUD 锚点。
+        front = masked_hit('training_mark', 780,140,1140,330,.84)
+        close = masked_hit('training_mark_close', 780,140,1140,330,.79) if front else None
         if front and close and max(abs(a-b) for a,b in zip(front,close)) <= 4:
             center = observed('in_frame_confirmed', front)
     if not gray_world and not weak_edge_world:
@@ -75,7 +83,13 @@ def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint
 
     def inner():
         point = observed('in_frame_mark', hit('training_mark', 360,140,1560,435,.88))
-        return point or observed('in_frame_close', hit('training_mark_close', 360,140,1560,435,.90))
+        if point:
+            return point
+        if masked_hit is not None:
+            point = observed('in_frame_mark', masked_hit('training_mark', 360,140,1560,435,.84))
+            if point:
+                return point
+        return observed('in_frame_close', hit('training_mark_close', 360,140,1560,435,.90))
 
     # Evidence only: a screen-edge vote can otherwise hide an in-frame match.
     # Do not use this extra observation to alter control decisions.

@@ -88,22 +88,23 @@ class EstateRunTests(unittest.TestCase):
         self.assertEqual(self.keys[3:-3], [INCOME])
         self.assertIn('一栏多 1', self.runflow.report())
 
-    def test_status_only_income_accepts_real_nine_difference_and_balance_ocr_drop(self):
+    def test_status_only_income_accepts_partial_toggle_and_balance_ocr_drop(self):
         self.runflow.income_status_only = True
         before = replace(self.mid, amount=(6293,548), balance=(90850,112146), rate=(540,10))
-        after = replace(before, amount=(0,0), available=False, balance=(97152,112694), cooldown=297)
+        after = replace(before, amount=(0,548), available=False, balance=(97152,112694), cooldown=300)
         self.show(before, replace(after, amount=(0,None)))
-        self.assertEqual(self.runflow.pending,INCOME)
-        self.assertIsNone(self.runflow.tick(after,self.time+.2))
-        self.assertEqual(self.runflow.pending,INCOME)
-        self.assertEqual(self.runflow.tick(replace(after,balance=EMPTY,cooldown=296),self.time+.4),ESC)
+        self.assertEqual(self.runflow.pending, INCOME)
+        self.assertEqual(self.runflow.tick(replace(after,balance=EMPTY),self.time+.2),ESC)
         self.keys.append(ESC)
         self.back()
-        self.assertEqual(self.keys.count(INCOME),1)
-        self.assertIn('未逐笔核对金额',self.runflow.report())
+        self.assertEqual(self.keys.count(INCOME), 1)
+        self.assertIn('6,293 / 548', self.runflow.report())
+        self.assertIn('0 / 548', self.runflow.report())
+        self.assertIn('未逐笔核对金额', self.runflow.report())
 
     def test_status_only_still_needs_clear_in_same_estate_and_new_cooldown(self):
         for wrong in (replace(self.paid, cooldown=None), replace(self.paid, amount=(0,None)),
+                      replace(self.paid, amount=(34,0)), replace(self.paid, amount=(33,1)),
                       replace(self.paid, stage=2), replace(self.paid, available=True)):
             self.setUp()
             self.runflow.income_status_only = True

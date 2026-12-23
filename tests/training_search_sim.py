@@ -148,7 +148,7 @@ class World:
                 self.event = self.tr.Scene(kind)
         return 'turned'
 
-    def keys(self, buttons, seconds, guard):
+    def keys(self, buttons, seconds, guard, release_when=None):
         guard()
         self._judge('key')
         self.inputs.append(buttons[0])

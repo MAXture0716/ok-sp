@@ -101,8 +101,10 @@ class FakeExecutor:
 class FakeEstateRun:
     last_income_status_only = None
 
-    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *, income_status_only=False):
+    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *,
+                 income_status_only=False, keep_menu=False):
         FakeEstateRun.last_income_status_only = income_status_only
+        self.keep_menu = keep_menu
         self.finished = False
         self.home = False
         self.pending = None

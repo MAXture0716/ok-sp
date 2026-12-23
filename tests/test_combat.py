@@ -220,6 +220,15 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(evidence.unknown['ultimate_ready'], 1)
         self.assertIn('回执不明1', evidence.report())
 
+    def test_training_clock_holds_attack_when_other_hud_is_missing(self):
+        # 实机 21:44–21:45：计时仍在而 page=unknown，旧逻辑松开普攻 5–7 秒。
+        keep = self.c.should_hold_training_attack
+        self.assertTrue(keep(True, True, None, True))
+        self.assertFalse(keep(False, True, None, True))
+        self.assertFalse(keep(True, False, None, True))
+        self.assertFalse(keep(True, True, 'parry', True))
+        self.assertFalse(keep(True, True, None, False))
+
     def test_pending_window_and_template_misses_do_not_rearm(self):
         for flag, option in self.c.SkillEvidence.FLAGS.items():
             step = self.c.Decision().next_action
@@ -450,6 +459,8 @@ class DecisionTests(unittest.TestCase):
             calls[0]()
             self.assertFalse(hold.start(None, lambda: None))
             clock.return_value = 1.05
+            self.assertFalse(hold.start(None, lambda: None))
+            clock.return_value = 1.13
             self.assertTrue(hold.start(None, lambda: None))
             calls[0]()
             self.assertEqual(device.release.call_count, 1)

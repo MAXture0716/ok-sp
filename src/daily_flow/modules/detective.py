@@ -24,7 +24,9 @@ def read_pass(frame, task, hit):
     # 动机预览、转场、仅有页签的画面均不给出动作。
     if bool(track) == bool(tasks):
         return Snapshot()
-    if not hit('pass_guard', 1574, 950, 1858, 1020):
+    # 实机行录/纪事页的右下“解锁「真理的信标」”参照在 v0.0.33 模板实测约 0.87–0.88；
+    # 原先沿用 0.90 会让整页落入 unknown。这里与页签相同的 0.84，仍只把它作布局参照。
+    if not hit('pass_guard', 1574, 950, 1858, 1020, threshold=.84):
         return Snapshot()  # 只检查右侧解锁按钮作布局参照，绝不输出该坐标。
     track_dot = _red(frame, 833, 28)
     tasks_dot = _red(frame, 923, 28)

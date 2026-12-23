@@ -71,6 +71,11 @@ class DailyTraining:
 
         lease.assert_valid()
         gateway.journal.assert_clear()
+        from src.daily_flow.modules.weekly_review import DUNGEONS
+        if self.target in DUNGEONS:
+            # 周本走独立的 WeeklyReviewModule（重案回顾（每周）开关），不能当普通历练直接开战。
+            return result(ModuleStatus.NOT_IMPLEMENTED,
+                          '重案回顾是周本，请使用「重案回顾（每周）」开关并入队周本模块，未发送输入')
         if (self.target not in training_run.TARGETS
                 or training_run.training_options.selected(task.config, daily=True) != self.target
                 or not training_run.authorized(task)):

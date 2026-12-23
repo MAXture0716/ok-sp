@@ -360,7 +360,12 @@ class DailyOrchestrator:
                     result.returned_home = False
                 can_follow = next((m for m in enabled[index+1:] if self._evidence(m) in AUTO_EVIDENCE), None)
                 recover = getattr(self.task, 'recover_daily', None)
-                if (can_follow is not None and callable(recover) and not stop_round
+                halt = (getattr(module, 'halt_on_failure', False) is True
+                        and result.status in (ModuleStatus.FAILED, ModuleStatus.PARTIAL,
+                                              ModuleStatus.UNCONFIRMED, ModuleStatus.NOT_RETURNED,
+                                              ModuleStatus.UNCERTAIN, ModuleStatus.NOT_IMPLEMENTED,
+                                              ModuleStatus.NOT_AUTHORIZED))
+                if (can_follow is not None and callable(recover) and not stop_round and not halt
                         and result.status in (ModuleStatus.FAILED, ModuleStatus.PARTIAL,
                                               ModuleStatus.UNCONFIRMED, ModuleStatus.NOT_RETURNED,
                                               ModuleStatus.NOT_AUTHORIZED, ModuleStatus.NOT_IMPLEMENTED)
@@ -387,6 +392,12 @@ class DailyOrchestrator:
                     report.pending = True
                     stopped = True
                     report.notes.append(f'{result.display_name()} 结果不明，停止后续自动输入。')
+                elif halt:
+                    # 模块声明失败即硬停（例如周本已点击开战但战后未确认）：即使本项已回到
+                    # 主界面、也不走上面的 recover 恢复续跑，后续模块全部保持未执行。
+                    stopped = True
+                    report.notes.append(
+                        f'{result.display_name()} 未完成，按该模块要求停止后续自动输入。')
                 elif result.returned_home is not True and not result.returned_menu:
                     stopped = True
                     report.notes.append(
