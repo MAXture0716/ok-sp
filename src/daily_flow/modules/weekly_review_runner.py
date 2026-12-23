@@ -568,6 +568,18 @@ def _claim_panel(task, frame):
     return ClaimPanel(energy=energy, cost=cost)
 
 
+def _claim_exhausted_notice(task, frame):
+    """F 打开了奖励耗尽提示（不是可确认的领奖面板）；必须就此停手。
+
+    2026-12-24 两个周本的实机：次数用尽后按 F 会出现「领取奖励」标题，
+    正文却是「可获取奖励次数已达上限，暂无法获取奖励」，按钮是「退出历练／
+    再来一次」。它不在旧 PANEL_* 区域内，也不是普通领奖确认。F 已经产生了
+    界面变化，不能再用开窗前的一帧去找白光，更不能继续按 F／冲刺。
+    """
+    notice = _compact_text(_joined(task, frame, DIAG_REGION))
+    return '可获取奖励次数已达上限' in notice or '暂无法获取奖励' in notice
+
+
 def _claim_result_visible(task, frame):
     """领奖确认后的结算页：必须同时读到「历练成功」「获得」和底部「确认」。"""
     title = _compact_text(_joined(task, frame, CLAIM_RESULT_TITLE_REGION))
@@ -833,26 +845,33 @@ class WeeklyReviewModule:
         steer_count = 0
         glow_misses = 0
         glow_lost_near = False
+        exhausted_notice = False
 
         def tap_f_while_walking():
             nonlocal panel, f_taps, f_error, steer_to, glow_misses, glow_lost_near
+            nonlocal exhausted_notice
             try:
                 guard()
                 native.activity_tap_during_hold('f', guard)
                 f_taps += 1
                 task.sleep(.035)
                 guard()
-                found = _claim_panel(task, capture())
+                after_f = capture()
+                found = _claim_panel(task, after_f)
             except RuntimeError as error:
                 f_error = str(error)
                 return False
             if isinstance(found, ClaimPanel):
                 panel = found
                 return True
+            if _claim_exhausted_notice(task, after_f):
+                # F 已打开耗尽提示：立刻释放 Shift+W，不再把它当作路上白光去校向。
+                exhausted_notice = True
+                return True
             # 抬头朝屋顶前进只负责“走到能看见白光”。白光在前进途中出现
             # 且偏出中轴时，立即停止前进，先按白光实际方位重新对中；
             # 不再继续沿屋顶盲走。居中的白光不打断连续冲刺。
-            bearing = locate_glow(capture())
+            bearing = locate_glow(after_f)
             if bearing is None and dungeon == DUNGEONS[0]:
                 # 新副本没有远处不加载问题；已经见光并在冲刺中突然连续漏检，
                 # 说明贴近后整幅画面被光幕盖住。不能把 None 当作“继续盲冲”；
@@ -891,6 +910,9 @@ class WeeklyReviewModule:
             if glow_lost_near:
                 walked += elapsed if elapsed > .05 else min(remaining, .2)
                 break
+            if exhausted_notice:
+                walked += elapsed if elapsed > .05 else min(remaining, .2)
+                break
             if f_taps == 0 and f_error is not None:
                 raise RuntimeError(f'周本持键前进期间连点 F 失败：{f_error}')
             if steer_to is not None:
@@ -910,6 +932,13 @@ class WeeklyReviewModule:
                 break
         if panel is None and f_taps == 0 and f_error is not None:
             raise RuntimeError(f'周本持键前进期间连点 F 失败：{f_error}')
+
+        if exhausted_notice:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'已确认「历练完成」，按住 Shift+W 接近并连按 F {f_taps} 次；'
+                        '按 F 后出现「可获取奖励次数已达上限，暂无法获取奖励」提示。'
+                        '这只能证明到达了领奖交互点，不能证明领取成功；已立即松开移动键，'
+                        '未继续校向、未点击任何按钮、未发送其他输入，需人工核对。')
 
         # 最后一次 F 的回执可能稍晚一帧；松键后只复核一次面板，不额外走路或点击。
         if panel is None:

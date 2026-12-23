@@ -42,7 +42,7 @@ class _FakeGameCase(TestCase):
                                     result_returns_detail=True, claim_return_esc_works=True,
                                     diag_text='', glow=(960, 300), roof=None, turn_reveals=False,
                                     look_reveals=False, raised_scan_reveals=False,
-                                    walking=False, during_walk_f=0)
+                                    walking=False, during_walk_f=0, f_exhausts=False)
         self.window = SimpleNamespace(hwnd=7, visible_monitors=[])
         self.native = SimpleNamespace(
             target=7, size=(1920, 1080), hwnd_window=self.window,
@@ -116,7 +116,7 @@ class _FakeGameCase(TestCase):
             if self.game.walking:
                 self.game.during_walk_f += 1
             if self.game.state == 'victory' and self.game.prompt and self.game.f_works:
-                self.game.state = 'panel'
+                self.game.state = 'exhausted' if self.game.f_exhausts else 'panel'
         elif tuple(keys) in (('w',), ('w', 'shift')):
             self.game.walking = True
             try:
@@ -139,7 +139,7 @@ class _FakeGameCase(TestCase):
             if self.game.walking:
                 self.game.during_walk_f += 1
             if self.game.state == 'victory' and self.game.prompt and self.game.f_works:
-                self.game.state = 'panel'
+                self.game.state = 'exhausted' if self.game.f_exhausts else 'panel'
 
     def _escape(self, guard):
         guard()
@@ -241,6 +241,9 @@ class _FakeGameCase(TestCase):
                 return self._words('确认')
             if tuple(region) == runner.DIAG_REGION and self.game.diag_text:
                 return self._words(self.game.diag_text)
+        if state == 'exhausted' and tuple(region) == runner.DIAG_REGION:
+            return self._words('领取奖励', '可获取奖励次数已达上限，暂无法获取奖励',
+                               '退出历练', '再来一次')
         return []
 
     def _read_pc(self, frame, task, features, mode):
@@ -786,6 +789,34 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertLess(self.game.walked, .8)
         self.assertEqual(self.game.state, 'victory')
         self.assertEqual(self.game.claim_clicks, 0)
+        self.assertFalse(self.gateway.journal.has_pending())
+
+    def test_eternal_f_exhausted_notice_stops_at_once_without_steering_or_click(self):
+        """实机回归：按 F 只打开次数耗尽提示；不能追旧白光、再按 F 或点确认。"""
+        self.game.title = wr.DUNGEONS[0]
+        self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
+        self.game.f_exhausts = True
+        def moving(_frame):
+            turned = sum(c[1] for c in self.native.calls if c[0] == 'smooth_turn')
+            return (1600 - turned * .7, 460)
+
+        with patch.object(runner, '_eternal_glow_point', side_effect=moving):
+            result = self._run_claim(glow=None, roof=None, prompt=True, prompt_at=.3)
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('可获取奖励次数已达上限', result.note)
+        self.assertIn('不能证明领取成功', result.note)
+        self.assertEqual(self.game.state, 'exhausted')
+        self.assertEqual(len(self._activities('f')), 1)
+        self.assertEqual(self._activities('w')[0][2], 6.0)
+        presses = self._activities('f')
+        self.assertEqual(len(presses), 1)
+        # 初始对中允许转视角；F 打开耗尽提示之后必须一个输入也不再发。
+        last_f = self.native.calls.index(presses[0])
+        self.assertEqual(self.native.calls[last_f + 1:], [])
+        self.assertFalse([c for c in self.native.calls if c[0] == 'click'
+                          and c[1].startswith('weekly_claim')])
+        self.assertEqual(self.game.claim_clicks, 0)
+        self.assertEqual(self.game.result_clicks, 0)
         self.assertFalse(self.gateway.journal.has_pending())
 
     def test_roof_opening_fallback_aligns_and_approaches_when_glow_is_not_visible(self):
