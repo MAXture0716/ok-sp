@@ -70,8 +70,7 @@ class _FakeGameCase(TestCase):
         self.ocr2 = patch.object(wr, '_read', side_effect=self._read)
         self.pc = patch.object(runner, 'read_pc', side_effect=self._read_pc)
         self.glow = patch.object(runner, '_glow_point', side_effect=lambda frame: self.game.glow)
-        self.roof = patch.object(runner, '_roof_point', side_effect=lambda frame: self.game.roof)
-        for item in (self.ocr, self.ocr2, self.pc, self.glow, self.roof):
+        for item in (self.ocr, self.ocr2, self.pc, self.glow):
             item.start()
             self.addCleanup(item.stop)
 
@@ -641,10 +640,10 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self.game.claim_clicks, 0)
         self.assertFalse(self.gateway.journal.has_pending())
 
-    def test_no_glow_or_roof_stops_after_scan_without_walking_or_f(self):
+    def test_no_glow_stops_after_one_circle_without_looking_up_or_walking(self):
         result = self._run_claim(glow=None, roof=None)
         self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
-        self.assertIn('屋顶圆形缺口', result.note)
+        self.assertIn('水平旋转一圈', result.note)
         self.assertEqual(self.game.state, 'victory')
         self.assertEqual(self.game.walked, 0.0)
         self.assertEqual(self._activities('w'), [])
@@ -652,7 +651,7 @@ class WeeklyClaimTests(_FakeGameCase):
         turns = [c for c in self.native.calls if c[0] == 'smooth_turn']
         self.assertEqual(len(turns), runner.CLAIM_SCAN_TURNS)
         self.assertTrue(all(c[1] == 600 for c in turns))
-        self.assertIn(('look_up',), self.native.calls)
+        self.assertNotIn(('look_up',), self.native.calls)
 
     def test_scan_turns_to_reveal_glow_then_aligns_and_approaches(self):
         result = self._run_claim(glow=None, roof=None, turn_reveals=True)
@@ -700,26 +699,40 @@ class WeeklyClaimTests(_FakeGameCase):
                                   -runner.CLAIM_OCCLUSION_STEP_UNITS])
         self.assertFalse([c for c in self.native.calls if c[0] == 'turn'])
 
-    def test_roof_opening_fallback_aligns_and_approaches_when_glow_is_not_visible(self):
+    def test_roof_candidate_is_not_a_reward_fallback(self):
+        """用户实机确认：一圈找不到白光就停手，不把屋顶 / 天空当目标。"""
         result = self._run_claim(glow=None, roof=(960, 200), prompt_at=2.0)
-        self.assertIs(result.status, ModuleStatus.COMPLETED)
-        self.assertIn('已领取周本奖励', result.note)
-        walks = self._activities('w')
-        self.assertTrue(walks)
-        self.assertGreaterEqual(self.game.walked, 2.0)
-        self.assertLess(self.game.walked, 2.1)
-        self.assertEqual(self.game.claim_clicks, 1)
-        self.assertEqual(self.game.result_clicks, 1)
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertEqual(self.game.state, 'victory')
+        self.assertEqual(self.game.walked, 0.0)
+        self.assertNotIn(('look_up',), self.native.calls)
+        self.assertEqual(self._activities('w'), [])
+        self.assertEqual(self._activities('f'), [])
+        self.assertEqual(self.game.claim_clicks, 0)
+        self.assertEqual(self.game.result_clicks, 0)
         self.assertFalse(self.gateway.journal.has_pending())
 
-    def test_auto_look_up_reveals_roof_then_approaches_and_claims(self):
-        result = self._run_claim(glow=None, roof=None, look_reveals='roof')
-        self.assertIs(result.status, ModuleStatus.COMPLETED)
-        self.assertIn(('look_up',), self.native.calls)
-        self.assertIn('已领取周本奖励', result.note)
-        self.assertTrue(self._activities('w'))
-        self.assertEqual(self.game.claim_clicks, 1)
-        self.assertEqual(self.game.result_clicks, 1)
+    def test_glow_lost_during_aim_does_not_start_a_second_scan_circle(self):
+        """对中时白光被角色挡住：只允许两小步侧转恢复，不转第二整圈。"""
+        reads = [0]
+
+        def vanishing_glow(_frame):
+            reads[0] += 1
+            return (520, 400) if reads[0] == 1 else None
+
+        with patch.object(runner, '_glow_point', side_effect=vanishing_glow):
+            result = self._run_claim(glow=(520, 400))
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('未能把它稳定对准', result.note)
+        self.assertEqual(self.game.state, 'victory')
+        self.assertEqual(self.game.walked, 0.0)
+        self.assertEqual(self._activities('w'), [])
+        self.assertEqual(self._activities('f'), [])
+        smooth = [c[1] for c in self.native.calls if c[0] == 'smooth_turn']
+        self.assertEqual(smooth, [-runner.CLAIM_OCCLUSION_STEP_UNITS] * 2)
+        self.assertNotIn(600, smooth)
+        self.assertNotIn(('look_up',), self.native.calls)
+        self.assertEqual(self.game.claim_clicks, 0)
         self.assertFalse(self.gateway.journal.has_pending())
 
     def test_transient_frame_error_during_hold_is_surfaced_after_the_short_hold(self):

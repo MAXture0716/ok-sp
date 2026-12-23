@@ -83,9 +83,7 @@ CLAIM_COST = 60  # 本版只由离线截图确认了「x1 / 消耗 x60」这一�
 CLAIM_POINT = (1133, 762)  # 面板底部右侧「领取奖励」（1708x961 截图 (1008,678) 换算）
 # 实机：对中 980 后连续 Shift+W 约 6.5 秒才出现 F 提示；2.9 秒在半路就停了。
 # 中途一次走完，不因 960±24 的微小透视漂移松开 W（用户明确要求）。
-CLAIM_WALK_SECONDS = 6.0  # activity_keys 的长按 W 上限是 6 秒；多段由 CLAIM_APPROACH_BURSTS 控制
-CLAIM_ROOF_WALK_SECONDS = 6.0
-CLAIM_APPROACH_BURSTS = 8  # 最多 8 段连续 W；每段看见白光偏出中轴就立即松开重对中
+CLAIM_WALK_SECONDS = 6.0  # activity_keys 的长按 W 上限是 6 秒
 # 扫描必须是小步闭环：实拍 500 单位约 1/24 圈，24 步才覆盖整圈；
 # right_far=1500 的跨步会直接跳漏光球可见区，不能拿它充当“原地一圈”。
 CLAIM_SCAN_TURNS = 28
@@ -127,8 +125,6 @@ GLOW_EDGE_S_MAX = 90
 GLOW_EDGE_H_MIN = 90
 GLOW_EDGE_H_MAX = 170
 GLOW_LINE_MIN_RUN = 18  # 远处实拍中央竖线约 34px、近处更长；横线/文字达不到
-ROOF_REGION = (200, 0, 1700, 610)
-ROOF_MIN_AREA = 20000
 CLAIM_VICTORY_FRAMES = 14
 CLAIM_PROMPT_FRAMES = 12
 CLAIM_PANEL_FRAMES = 10
@@ -387,44 +383,6 @@ def _glow_point(frame):
     return int(round(cx)), int(round(cy))
 
 
-def _roof_point(frame):
-    """返回抬头后画面中大块冷色天空（屋顶圆形缺口）的像素质心。
-
-    实拍 1920x1080「历练完成」抬头画面：蓝紫色天空是连续大区域，橙色场景
-    与高亮白光不满足 conditions。只用连通域门槛与宽高过滤，不依赖模板。
-    """
-    if getattr(frame, 'dtype', None) is None or getattr(frame, 'shape', None) is None:
-        return None
-    if tuple(frame.shape[:2]) != (1080, 1920) or len(frame.shape) != 3:
-        return None
-    import cv2
-    import numpy as np
-    blue, green, red = cv2.split(frame)
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    value = hsv[:, :, 2]
-    mask = ((blue.astype(np.int16) - red.astype(np.int16) > 10)
-            & (blue.astype(np.int16) - green.astype(np.int16) > 5)
-            & (value > 40) & (value < 190)).astype(np.uint8) * 255
-    x0, y0, x1, y1 = ROOF_REGION
-    mask[:y0, :] = 0
-    mask[y1:, :] = 0
-    mask[:, :x0] = 0
-    mask[:, x1:] = 0
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
-    best = None
-    for index in range(1, count):
-        area = int(stats[index, cv2.CC_STAT_AREA])
-        width = int(stats[index, cv2.CC_STAT_WIDTH])
-        height = int(stats[index, cv2.CC_STAT_HEIGHT])
-        if area >= ROOF_MIN_AREA and width >= 150 and height >= 100:
-            if best is None or area > best[0]:
-                best = (area, index)
-    if best is None:
-        return None
-    return int(round(centroids[best[1]][0])), int(round(centroids[best[1]][1]))
-
-
 @dataclass(frozen=True)
 class ClaimPanel:
     """领奖面板上读到的当前精力与精力消耗；None 表示该字段没读清。"""
@@ -531,28 +489,13 @@ class WeeklyReviewModule:
                     return None
                 task.sleep(.12)
 
-        def turn(direction, divisor=1):
-            """一次“转向”必须真的发出鼠标位移。
-
-            `training_turn` 在光标＋位移会越出客户区时，会先把光标放到可行区间的
-            中点并返回 `'recentered'`，这一调用本身不产生视觉转向。调用方若直接
-            数次数，就会把 12 次当成 12 步，实际只转了一半（实机 19:59/20:00
-            用户指出“根本没转完一圈”）。这里最多补发一次，直到收到真实转向。
-            """
-            result = None
-            for _ in range(2):
-                result = native.training_turn(direction, guard, divisor=divisor)
-                if result != 'recentered':
-                    break
-            return result
-
         def aim_glow(limit=CLAIM_ALIGN_TURNS):
             """用同一段按住右键的平滑位移闭环对中，不再按固定档位一段段跳。
 
             光球从边缘进入或偏轴时，按实测像素/鼠标单位比例一次算出要走的整段
             位移，连续按住右键走完，再取一帧校准。光球被角色挡住时 _glow_point
-            会漏检：先向左连续转两小段（实机用户验证的两段）把它露出来；只有
-            两次都没恢复，才退回原地向右找一圈。
+            会漏检：向左连续转两小段（实机用户验证的两段）把它露出来。仍无法
+            确认时停手，不再转第二圈找光。
             """
             missed = 0
             for _ in range(limit):
@@ -574,15 +517,6 @@ class WeeklyReviewModule:
                         if glow_now is not None:
                             break
                     if glow_now is None:
-                        # 不是角色遮挡：保留原地朝右找一圈的兜底；找到后继续收口。
-                        for _ in range(CLAIM_SCAN_TURNS):
-                            guard()
-                            native.weekly_scan_turn(guard)
-                            task.sleep(.18)
-                            glow_now = wait_glow(1.0)
-                            if glow_now is not None:
-                                break
-                    if glow_now is None:
                         return False
                 missed = 0
                 dx = glow_now[0] - 960
@@ -600,52 +534,20 @@ class WeeklyReviewModule:
             final = _glow_point(capture())
             return final is not None and abs(final[0] - 960) <= CLAIM_GLOW_CENTER_PX
 
-        def aim_roof(limit=CLAIM_ALIGN_TURNS):
-            """与 aim_glow 相同的自适应收口：500→250→125→62→31 鼠标单位。"""
-            missed = 0
-            for _ in range(limit):
-                point = _roof_point(capture())
-                if point is None:
-                    missed += 1
-                    if missed <= 3:
-                        task.sleep(.12)
-                        continue
-                    return False
-                missed = 0
-                dx = point[0] - 960
-                if abs(dx) <= CLAIM_GLOW_CENTER_PX:
-                    return True
-                magnitude = abs(dx)
-                if magnitude > 320:
-                    divisor = 1
-                elif magnitude > 160:
-                    divisor = 2
-                elif magnitude > 80:
-                    divisor = 4
-                elif magnitude > 40:
-                    divisor = 8
-                else:
-                    divisor = 16
-                side = 'right' if dx > 0 else 'left'
-                guard()
-                turn(side + '_small', divisor=divisor)
-                task.sleep(.18)
-            final = _roof_point(capture())
-            return final is not None and abs(final[0] - 960) <= CLAIM_GLOW_CENTER_PX
-
         # 实机 21:25 的 F20 失败说明 OCR 可能提前/误报「领取奖励」；提示文字
         # 不能作为跳过白光对准或开始前进的门槛。始终先找光球并对中。
         prompt_found = False
         walked = 0.0
         walk_limit = CLAIM_WALK_SECONDS
         if not prompt_found:
-            # 先找当前视角里的真实白光；看不到不止步，水平转一圈逐帧找。
+            # 先找当前视角里的真实白光；看不到不止步，只水平转一圈逐帧找。
+            # 用户 2026-12-24 实机：距离足够时一圈必能看到白光，不再转第二圈
+            # 或抬头找屋顶。对中时短暂被角色挡住只允许 8.3 的两小步恢复；
+            # 仍未找到就停手返回，不把屋顶/天空误当领奖目标。
             glow = _glow_point(capture())
-            roof = None
             if glow is None:
                 for _ in range(CLAIM_SCAN_TURNS):
                     guard()
-                    # 实机 22:19：分片转向已能跑通；但用户明确要真正连续的转动。
                     # 与手动验证一致的 RightDown + 每 6ms 20 单位，共 600 单位。
                     native.weekly_scan_turn(guard)
                     task.sleep(.18)
@@ -653,29 +555,13 @@ class WeeklyReviewModule:
                     if glow is not None:
                         break
             if glow is None:
-                # 整圈都没看到白光，再抬头用屋顶圆形缺口兜底；
-                # 屋顶候选不能短路白光扫描（此前误把墙面当缺口，原地卡死）。
-                guard()
-                native.weekly_look_up(guard)
-                task.sleep(.25)
-                roof = _roof_point(capture())
-                if roof is None:
-                    glow = wait_glow(1.0)
-            if glow is None and roof is None:
                 return stop(ModuleStatus.UNCONFIRMED,
-                            '已确认「历练完成」，但抬头后及原地旋转一圈内既未识别到屋顶圆形缺口，'
-                            '也未找到白色领奖光点；未向前走、未按 F、未发送其他输入，需人工核对。')
-            if glow is not None:
-                if not aim_glow():
-                    return stop(ModuleStatus.UNCONFIRMED,
-                                '已确认「历练完成」并看见白色领奖光点，但未能把它稳定对准到屏幕中线；'
-                                '未向前走、未按 F、未发送其他输入，需人工核对。')
-            elif roof is not None:
-                walk_limit = CLAIM_ROOF_WALK_SECONDS
-                if not aim_roof():
-                    return stop(ModuleStatus.UNCONFIRMED,
-                                '已确认「历练完成」并识别到屋顶圆形缺口，但未能把缺口中心稳定对准屏幕中线；'
-                                '未向前走、未按 F、未发送其他输入，需人工核对。')
+                            '已确认「历练完成」，但原地水平旋转一圈内未找到白色领奖光点；'
+                            '未抬头、未转第二圈、未向前走、未按 F、未发送其他输入，需人工核对。')
+            if not aim_glow():
+                return stop(ModuleStatus.UNCONFIRMED,
+                            '已确认「历练完成」并看见白色领奖光点，但未能把它稳定对准到屏幕中线；'
+                            '未转第二圈、未向前走、未按 F、未发送其他输入，需人工核对。')
             prompt_found = prompt_now()
 
         # ---- 8.3.1 对中后 W+Shift 一直按住冲刺，持键期间连点 F，出现面板才松键 ----
