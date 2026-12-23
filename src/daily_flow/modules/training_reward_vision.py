@@ -1,4 +1,10 @@
-"""历练战后奖励标记判断：仅消费帧和匹配回调，不发输入。"""
+"""历练战后奖励标记判断：仅消费帧和匹配回调，不发输入。
+
+边界：training_mark / training_mark_close / training_reward_side 都是灰白宝箱图标
+（方向标记）；glow_marker 只是宝箱被强光冲白时的同图标轮廓兜底，不是地上蓝白
+光弧，也不是旧版 training_glow 检测。真正领奖看白色星芒+竖直光柱所在处的
+reward_f / interact + take 提示，本模块不凭宝箱或光效发放领奖动作。
+"""
 from src.daily_flow.modules.training_vision import Scene
 
 
@@ -22,6 +28,7 @@ def _right_chevron(mask):
                 and lower.mean() <= middle.mean()-2.5)
 
 
+# 两种形态都是灰白宝箱图标；与星芒、光柱和地面蓝白弧无关。
 GLOW_SHAPES = ('training_mark_close', 'training_reward_side')
 GLOW_BOX = (360, 140, 1560, 435)
 
@@ -34,7 +41,8 @@ def _outline(image):
 
 
 def glow_marker(frame, templates):
-    """奖励自身强光把图标冲白时，按轮廓找它。两种形态须落在同一处，且明显高于画面其他位置。
+    """奖励强光把宝箱方向图标冲白时，按宝箱轮廓找同一个图标（不识别星芒/光柱）。
+    两种形态须落在同一处，且明显高于画面其他位置；结果仍只用于对中与接近。
 
     实机 6 帧：图标处 0.77～0.89，其余位置最高 0.32，而原匹配只有 0.49～0.72。"""
     import cv2

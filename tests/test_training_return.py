@@ -99,7 +99,8 @@ class ReturnTests(TestCase):
             result = self.run_daily([('world', None)]*2, training=AssertionError)
             self.assertEqual(result.status, ModuleStatus.SKIPPED_NO_WORK)
             self.assertTrue(result.returned_home)
-            self.task.config[tr.ALLOW] = False
+            # 旧 ALLOW 仅归属周本；一键日常由「自动历练」开关授权。
+            self.task.config[tr.training_options.AUTO] = False
             self.assertEqual(self.run_daily([]).status, ModuleStatus.NOT_AUTHORIZED)
         self.assertFalse(self.inputs)
 

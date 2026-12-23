@@ -1,0 +1,1151 @@
+"""重案回顾（周本）的一键日常接入：导航、次数读取、进入编队、开战与领奖。
+
+证据范围（1920x1080 客户区；坐标由实机点击确认，自动流程从未实机闭环）：
+- 大世界按 F2 打开「待办事项」（历练页签）；点左侧「重案回顾」→ 两张副本卡片
+  → 详情页左上「本周可收取奖励次数：n/m」；右下「进入历练」→「搭档」编队页
+  → 右下「开始战斗」进入 Boss 战。
+- 编队保持当前选择，不点「快速编队」「调整反应釜」「一键装配」。
+- 战后领奖：combat.run_combat 返回后，只有新帧 OCR 到「历练完成」才继续；按住 W
+  靠近光球（持键期间每个新帧读「领取奖励」F 提示区，出现即松开），F 打开面板，
+  核对标题/说明/按钮/消耗 x60/当前精力后可点击「领取奖励」确认。确认点击前写入
+  待核记录（ActionJournal）；点击后先确认面板消失，再识别「历练成功／获得」结算页，
+  点结算页「确认」并等待回到大世界。只有走完这条路径后才清除待核记录、
+  返回 COMPLETED 并允许后续模块继续；任何一步没有证据都保留待核并停止，不重试。
+  实机与离线边界（2026-12-24 复核旧现场 v0.0.33-custom 日志）：实机只走到
+  「面板消失、结果页读到『历练成功获得…』」并记待核；从结算页「确认」起的
+  落点判定、必要时 Esc、回大世界与清除待核仅有 Fake/离线测试，无实机成功记录。
+  屋顶圆形缺口的兜底对准也从未实机走到按 F；领奖成功只以结算页文字和回大世界
+  为凭，不重新读取精力/本周次数的数值变化。
+- 阶段支持「最高已解锁」以及一阶至六阶；选择具体阶段时在详情页点左栏阶段行，
+  再用右上标题 OCR 复核。自动一键装配开启、账本异常都在发送任何输入之前停止。
+"""
+from dataclasses import dataclass
+from datetime import datetime
+import os
+import re
+from time import monotonic
+
+from src.daily_flow import battle_mode
+from src.daily_flow.actions import check_task_runtime
+from src.daily_flow.contracts import ActionPlan, EvidenceLevel, ModuleResult, ModuleStatus
+from src.daily_flow.frame_gate import FrameGate
+from src.daily_flow.key_runtime import check_key_runtime
+from src.daily_flow.modules import combat, weekly_review
+from src.daily_flow.modules.pc_ui import TODO_TRAINING, read_pc
+from src.daily_flow.modules.reward_ui import HOME, MENU
+from src.daily_flow.modules.training_vision import _read
+from src.daily_flow.modules.weekly_review import DUNGEONS, WeeklyLedger, WeeklyView, read_weekly_view
+from src.daily_flow.window_retry import INTERRUPTIONS
+from src.resolution import supported_size
+from src.training import _energy
+
+STAGE = '最高已解锁'
+STAGE_NAMES = ('一阶', '二阶', '三阶', '四阶', '五阶', '六阶')
+STAGE_POINTS = {
+    '一阶': (225, 178),
+    '二阶': (225, 256),
+    '三阶': (225, 337),
+    '四阶': (225, 411),
+    '五阶': (225, 490),
+    '六阶': (225, 560),
+}
+ASSEMBLE_KEY = '周本自动一键装配'
+DUNGEON_KEY = '重案回顾副本'
+STAGE_KEY = '重案回顾阶段'
+INTERACTION_KEY = '重案回顾（每周）'
+
+# 实测坐标（1920x1080 客户区）。
+CATEGORY_POINT = (384, 820)
+TODO_TAB_POINT = (665, 238)  # 重启后待办事项默认可能停在「城中漫游」；先切到「历练」页签
+CARD_POINTS = {DUNGEONS[0]: (690, 520), DUNGEONS[1]: (960, 520)}
+ENTER_POINT = (1655, 990)
+START_POINT = (1663, 998)
+
+# OCR 核对区域（x1, y1, x2, y2）。次数区域与 weekly_review.read_weekly_view 一致。
+CATEGORY_REGION = (230, 710, 570, 910)
+CARDS_REGION = (430, 300, 1260, 740)
+FORMATION_HEAD = (30, 30, 520, 180)
+FORMATION_START = (1420, 920, 1890, 1060)
+DETAIL_ENTER = (1420, 920, 1890, 1060)
+STAGE_TITLE_REGION = (1400, 60, 1900, 160)  # 详情页右上「告别与焚毁·一阶」
+
+# 战后领奖（离线用实机截图 08/09/10 核对过 OCR 区域；自动流程尚未实机闭环）。
+VICTORY_REGION = (45, 238, 390, 315)   # 击杀 Boss 后左上角「历练完成」
+PROMPT_REGION = (876, 486, 1270, 656)  # 靠近光球后屏幕中央的「[F] 领取奖励」提示
+PANEL_TITLE_REGION = (450, 250, 760, 335)
+PANEL_DESC_REGION = (530, 340, 1080, 405)
+PANEL_ROW_REGION = (560, 440, 960, 535)
+PANEL_BUTTONS_REGION = (560, 700, 1350, 820)
+PANEL_ENERGY_REGION = (1742, 34, 1841, 83)  # 面板右上角「106/240」
+DIAG_REGION = (420, 160, 1500, 900)  # 确认后只用于把屏幕文字写进待核说明
+CLAIM_ALLOW_KEY = '允许消耗精力领奖'
+CLAIM_COST = 60  # 本版只由离线截图确认了「x1 / 消耗 x60」这一种标价
+CLAIM_POINT = (1133, 762)  # 面板底部右侧「领取奖励」（1708x961 截图 (1008,678) 换算）
+# 实机：对中 980 后连续 Shift+W 约 6.5 秒才出现 F 提示；2.9 秒在半路就停了。
+# 中途一次走完，不因 960±24 的微小透视漂移松开 W（用户明确要求）。
+CLAIM_WALK_SECONDS = 6.0  # activity_keys 的长按 W 上限是 6 秒；多段由 CLAIM_APPROACH_BURSTS 控制
+CLAIM_ROOF_WALK_SECONDS = 6.0
+CLAIM_APPROACH_BURSTS = 8  # 最多 8 段连续 W；每段看见白光偏出中轴就立即松开重对中
+# 扫描必须是小步闭环：实拍 500 单位约 1/24 圈，24 步才覆盖整圈；
+# right_far=1500 的跨步会直接跳漏光球可见区，不能拿它充当“原地一圈”。
+CLAIM_SCAN_TURNS = 28
+# 光点从边缘进入后需多次收口；实机 21:56 已对到 x=927（距中线仅 33px），
+# 但 12 次预算耗尽被判失败。24 次只增加几秒，覆盖大角度进入后的收口。
+CLAIM_ALIGN_TURNS = 24
+CLAIM_GLOW_CENTER_PX = 24  # 1920 宽客户区的严格中线（约 1.25%）；不把 1043 当“居中”
+# 平滑对中：实机上按住右键每 20 单位约移 14px（≈0.7px/单位）。一次按住右键
+# 连续走完按偏差算出的整段，再取一帧校准，不再用 500/250/... 分段跳。
+CLAIM_GLOW_UNITS_PER_PX = 1.5
+CLAIM_AIM_MAX_UNITS = 900  # 从客户区中心 960 出发，±900 后仍在屏内，避免鼠标被边界截断
+# 实机 a26c8d0d：光球被角色遮住时 _glow_point 读 None；用户提示并实测，向左
+# 连续转两段（每段 300 单位）即可让镜头从角色旁滑开，让光球重新露出。
+CLAIM_OCCLUSION_STEP_UNITS = 300
+CLAIM_OCCLUSION_STEPS = 2
+# 2026-12-22 20:48 实机扫描证实：光球会从画面左右边缘进出，旧范围会裁掉整颗球
+# （只留下右侧碎片，把球心报偏到右边）；而地面反光/角色白发在下半屏会误报。
+# 战后光球核心实测落在 y≈358..400，放宽 x 到两侧，同时把搜索带限制在 y≤680。
+GLOW_REGION = (40, 120, 1920, 680)  # 右边缘也保留整条：光球从右侧进入时不能被我们自己的裁剪切掉
+GLOW_HUD_EXCLUSION = (40, 120, 330, 300)  # 只用于白光掩膜：排除左上小地图/任务的亮色 UI
+GLOW_V_MIN = 210  # 远处白光更小更淡；用宽松亮度 + 下方 ∞ 形状过滤共同判真
+GLOW_S_MAX = 70
+GLOW_H_MIN = 95  # 实拍∞亮核是偏蓝白（H≈130）；橙色立柱过曝白芯 H≈10~25，必须排除
+GLOW_H_MAX = 155
+# 2026-12-22 20:48 实机标注的 13 帧（真球 8、地板/白发/反光假警报 5）：
+# 真球最大连通域 area 1885..11771、width 97..291、height 46..178；
+# 假警报（地砖亮线、倒影、白发高光）全部 width<90 或 height<30 或 area<800。
+# 这些门槛宁可漏掉远处一小段、也不把无关高光当光球；转镜后会看到完整球再继续收口。
+GLOW_MIN_AREA = 800
+GLOW_MIN_WIDTH = 90
+GLOW_MIN_HEIGHT = 30
+GLOW_MIN_ASPECT = 0.8  # width >= height*0.8：排除竖直灯柱，保留近处近圆形/∞ 光球
+# 光球贴近左右边缘时会被画面裁掉一半，低饱和的亮核也会被半透明光晕压低亮度到
+# V≈184~206。实拍右缘大光球（21:11 扫描第24帧）在严格掩膜下只剩 78x35 的碎片，
+# 会把整颗可见光球漏掉。严格掩膜找不到候选时，仅对颜色阈值做一次更宽的边缘兜底；
+# 尺寸门槛不降低，且仍必须在收窄后的搜索带内通过同一套形状/近邻约束。
+GLOW_EDGE_V_MIN = 190
+GLOW_EDGE_S_MAX = 90
+GLOW_EDGE_H_MIN = 90
+GLOW_EDGE_H_MAX = 170
+GLOW_LINE_MIN_RUN = 18  # 远处实拍中央竖线约 34px、近处更长；横线/文字达不到
+ROOF_REGION = (200, 0, 1700, 610)
+ROOF_MIN_AREA = 20000
+CLAIM_VICTORY_FRAMES = 14
+CLAIM_PROMPT_FRAMES = 12
+CLAIM_PANEL_FRAMES = 10
+CLAIM_F_TRIES = 20
+CLAIM_DEADLINE_SECONDS = 90  # 战斗控制器有自己的超时；战后领奖阶段单独计时，不挤占导航的 120 秒
+CLAIM_CLOSE_FRAMES = 12
+# 实机 23:24 已确认：点击「领取奖励」后面板消失，出现「历练成功 / 获得」结算页；
+# 点它的「确认」后约数秒回到大世界。结算页读取不到或回世界超时都必须保留 pending。
+CLAIM_RESULT_TITLE_REGION = (600, 150, 1320, 360)
+CLAIM_RESULT_BUTTON_REGION = (760, 920, 1160, 1060)
+CLAIM_RESULT_FRAMES = 30
+CLAIM_RETURN_WORLD_FRAMES = 60
+CLAIM_RESULT_CONFIRM_POINT = (960, 990)
+_PUNCTUATION = re.compile(r'[\s，,。.：:；;、！!？?「」『』\[\]【】()（）"“”\'’]+')
+
+WORLD, MENU_PAGE, TODO, CARDS, DETAIL, FORMATION, UNKNOWN = (
+    'world', 'menu', 'todo', 'cards', 'detail', 'formation', 'unknown')
+ESC_NEXT = {
+    DETAIL: (CARDS, TODO, WORLD, MENU_PAGE),
+    CARDS: (TODO, WORLD, MENU_PAGE),
+    TODO: (WORLD, MENU_PAGE),
+    MENU_PAGE: (WORLD,),
+}
+WAIT_FRAMES = 40
+START_FRAMES = 30
+DEADLINE_SECONDS = 120
+_MISSING = object()
+
+
+def _joined(task, frame, region):
+    return ''.join(word.text.strip().replace(' ', '')
+                   for word in _read(task, frame, region))
+
+
+_BOSS_OBJECTIVE = re.compile(r'击败[\u4e00-\u9fffA-Za-z0-9·・\-]{2,16}')
+
+
+class WeeklyBossObjective:
+    """周本 Boss 目标文字：OCR 区域与普通历练模板不同，带节流和同画面缓存。"""
+
+    def __init__(self, task):
+        self.task = task
+        self.last = None
+        self.checked = -1.0
+
+    def __call__(self, frame):
+        import cv2
+
+        now = monotonic()
+        line = frame[238:315, 45:390, :3]
+        if self.last is not None and now - self.checked < 2:
+            if cv2.matchTemplate(line, self.last, cv2.TM_CCOEFF_NORMED)[0, 0] > .78:
+                return True
+        if now - self.checked < .4:
+            return False
+        self.checked = now
+        self.last = None
+        text = ''.join(word.text for word in _read(self.task, frame, (45, 238, 390, 315)))
+        text = text.replace(' ', '').replace('“', '').replace('”', '').replace('"', '')
+        if _BOSS_OBJECTIVE.fullmatch(text):
+            self.last = line.copy()
+            return True
+        return False
+
+
+def _cards_ready(task, frame):
+    text = _joined(task, frame, CARDS_REGION)
+    return all(name in text for name in DUNGEONS)
+
+
+def _formation_ready(task, frame):
+    return ('搭档' in _joined(task, frame, FORMATION_HEAD)
+            and '开始战斗' in _joined(task, frame, FORMATION_START))
+
+
+def _classify(task, frame):
+    """只读识别当前页面，返回 (state, WeeklyView|None)。
+
+    先让 read_pc 给出大世界/主菜单（这两个页面无需 OCR，且最需要确定性）；
+    其它页面依次用详情次数、编队页、副本卡片、左侧「重案回顾」入口识别。
+    重案回顾卡片页仍属于待办事项窗口，read_pc 的历练页识别可能仍成立，因此绝不
+    直接把 read_pc 的 TODO_TRAINING 当成当前页。
+    """
+    snapshot = read_pc(frame, task, task.executor.feature_set, 'roam')
+    if snapshot.page == HOME:
+        return WORLD, None
+    if snapshot.page == MENU:
+        return MENU_PAGE, None
+    view = read_weekly_view(task, frame)
+    if view is not None:
+        return DETAIL, view
+    if _formation_ready(task, frame):
+        return FORMATION, None
+    if _cards_ready(task, frame):
+        return CARDS, None
+    if '重案回顾' in _joined(task, frame, CATEGORY_REGION):
+        return TODO, None
+    return UNKNOWN, None
+
+
+def _wait_for(task, sample, accept, *, limit=WAIT_FRAMES, sleep=.1):
+    """连续两帧相同且 accept 成立才返回该状态；超时返回 None。"""
+    previous = _MISSING
+    for index in range(limit):
+        state = sample()
+        if state == previous and accept(state):
+            return state
+        previous = state
+        if index + 1 < limit:
+            task.sleep(sleep)
+    return None
+
+
+def _compact_text(text):
+    return _PUNCTUATION.sub('', text)
+
+
+def _victory_visible(task, frame):
+    return '历练完成' in _joined(task, frame, VICTORY_REGION)
+
+
+def _prompt_visible(task, frame):
+    return '领取奖励' in _joined(task, frame, PROMPT_REGION)
+
+
+def _selected_stage(task, frame):
+    """OCR 详情页右上标题中的当前选中阶段；不足或冲突时返回 None。"""
+    if frame is None or frame.shape[:2] != (1080, 1920):
+        return None
+    text = _compact_text(_joined(task, frame, STAGE_TITLE_REGION).replace(' ', ''))
+    found = [name for name in STAGE_NAMES if name in text]
+    return found[0] if len(found) == 1 else None
+
+
+def _glow_line(frame):
+    """找光球中央那根低饱和高亮竖线的精确中心 x。
+
+    ∞ 环在近处会被切成多块，面积质心会左右跳；中央竖线是一条连续窄线，
+    它上下端的背景不同，但线本身仍是低饱和高亮。取最长竖向 run 及其相邻
+    同高度列做加权，返回 (x, y)。不看形状中心，也不依赖整团光晕的面积。
+    """
+    if getattr(frame, 'dtype', None) is None or getattr(frame, 'shape', None) is None:
+        return None
+    if tuple(frame.shape[:2]) != (1080, 1920) or len(frame.shape) != 3:
+        return None
+    import cv2
+    import numpy as np
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = ((hsv[:, :, 2] > GLOW_V_MIN) & (hsv[:, :, 1] < GLOW_S_MAX)
+            & (hsv[:, :, 0] >= GLOW_H_MIN) & (hsv[:, :, 0] <= GLOW_H_MAX)).astype(np.uint8)
+    x0, y0, x1, y1 = GLOW_REGION
+    # 只在中线两侧的中央带找：竖线的位置就是光球方向的校准线。
+    lo, hi = max(x0, 960 - 400), min(x1, 960 + 400)
+    view = mask[y0:y1, lo:hi]
+    width = view.shape[1]
+    runs = np.zeros(width, dtype=np.int32)
+    mids = np.zeros(width, dtype=np.float32)
+    for i in range(width):
+        col = view[:, i]
+        if not col.any():
+            continue
+        changes = np.diff(np.concatenate(([0], col, [0])).astype(np.int8))
+        starts = np.flatnonzero(changes == 1)
+        ends = np.flatnonzero(changes == -1)
+        lengths = ends - starts
+        best = int(lengths.argmax())
+        runs[i] = int(lengths[best])
+        mids[i] = y0 + (starts[best] + ends[best]) / 2.0
+    peak = int(runs.argmax())
+    if int(runs[peak]) < GLOW_LINE_MIN_RUN:
+        return None
+    # 线通常占连续 3~7 列；只合并峰附近达到峰高一半的列，避免把别的亮纹拉进来。
+    chosen = (np.abs(np.arange(width) - peak) <= 12) & (runs >= max(12, int(runs[peak] * 0.5)))
+    weights = runs[chosen].astype(np.float32)
+    xs = np.flatnonzero(chosen).astype(np.float32)
+    cx = lo + float((xs * weights).sum() / weights.sum())
+    cy = float(mids[chosen].mean())
+    return int(round(cx)), int(round(cy))
+
+
+def _glow_parts(mask):
+    """从已裁剪的 8 位二值掩膜里挑出通过几何门槛的亮核（面积/宽/高/宽高比）。"""
+    import cv2
+    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
+    parts = []
+    for index in range(1, count):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        width = int(stats[index, cv2.CC_STAT_WIDTH])
+        height = int(stats[index, cv2.CC_STAT_HEIGHT])
+        if (area >= GLOW_MIN_AREA and width >= GLOW_MIN_WIDTH
+                and height >= GLOW_MIN_HEIGHT and width >= height * GLOW_MIN_ASPECT):
+            left = int(stats[index, cv2.CC_STAT_LEFT])
+            top = int(stats[index, cv2.CC_STAT_TOP])
+            parts.append((area, float(centroids[index][0]), float(centroids[index][1]),
+                          left, top, width, height))
+    return parts
+
+
+def _glow_point(frame):
+    """返回战后白色领奖光球的中心；只认 1920x1080 的 BGR 新帧。
+
+    实机验证（2026-12-22 20:48/20:55）：光球在远处/边缘时是小而扁的蓝白 ∞
+    环；靠近时是更大的圆团。地砖反光、人物白发虽然也低饱和高亮，但只形成
+    又薄又小的亮斑。因此只接受尺寸够大且不呈薄横线的单个连通域；光球从
+    画面边缘进入时也只能按完整亮核定位，不能用画面中央凑巧存在的竖线代替。
+    给测试的假帧不是 ndarray，这里返回 None，测试会 patch 这个函数。
+    """
+    if getattr(frame, 'dtype', None) is None or getattr(frame, 'shape', None) is None:
+        return None
+    if tuple(frame.shape[:2]) != (1080, 1920) or len(frame.shape) != 3:
+        return None
+    import cv2
+    import numpy as np
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = ((hsv[:, :, 2] > GLOW_V_MIN) & (hsv[:, :, 1] < GLOW_S_MAX)
+            & (hsv[:, :, 0] >= GLOW_H_MIN) & (hsv[:, :, 0] <= GLOW_H_MAX)).astype(np.uint8)
+    x0, y0, x1, y1 = GLOW_REGION
+    mask[:y0, :] = 0
+    mask[y1:, :] = 0
+    mask[:, :x0] = 0
+    mask[:, x1:] = 0
+    hud_x0, hud_y0, hud_x1, hud_y1 = GLOW_HUD_EXCLUSION
+    mask[hud_y0:hud_y1, hud_x0:hud_x1] = 0
+    parts = _glow_parts(mask)
+    if not parts:
+        # 边缘被裁切/半透明光晕的兜底：只放宽颜色阈值，几何门槛与搜索带不变。
+        edge = ((hsv[:, :, 2] > GLOW_EDGE_V_MIN) & (hsv[:, :, 1] < GLOW_EDGE_S_MAX)
+                & (hsv[:, :, 0] >= GLOW_EDGE_H_MIN)
+                & (hsv[:, :, 0] <= GLOW_EDGE_H_MAX)).astype(np.uint8)
+        edge[:y0, :] = 0
+        edge[y1:, :] = 0
+        edge[:, :x0] = 0
+        edge[:, x1:] = 0
+        edge[hud_y0:hud_y1, hud_x0:hud_x1] = 0
+        parts = _glow_parts(edge)
+    if not parts:
+        return None
+    # 若光球被自身亮线分成两个都够大的近邻亮核，按面积合成整体中心。
+    # 小的地板亮斑已被上面的门槛排除，不会参与。
+    parts.sort(reverse=True)
+    anchor = parts[0]
+    group = [p for p in parts if abs(p[1] - anchor[1]) <= 280 and abs(p[2] - anchor[2]) <= 200]
+    total = sum(p[0] for p in group)
+    cx = sum(p[0] * p[1] for p in group) / total
+    cy = sum(p[0] * p[2] for p in group) / total
+    line = _glow_line(frame)
+    # 中央竖线可在近处把 ∞ 中心报得更准，但必须是这个已经验收的亮核自己的线；
+    # 旧版任取全画面竖线，曾把白发/远处柱线当作光球中心。
+    if (line is not None
+            and anchor[3] - 8 <= line[0] <= anchor[3] + anchor[5] + 8
+            and anchor[4] - 8 <= line[1] <= anchor[4] + anchor[6] + 8
+            and abs(line[0] - cx) <= 32 and abs(line[1] - cy) <= 24):
+        # 近邻约束很重要：高光晕可能与背景亮线连成很宽的外接框，只查 bbox 仍可能
+        # 被远处竖线劫持（实测把 (678,376) 注入 04/22/23 都会偏出光心）。
+        return line
+    return int(round(cx)), int(round(cy))
+
+
+def _roof_point(frame):
+    """返回抬头后画面中大块冷色天空（屋顶圆形缺口）的像素质心。
+
+    实拍 1920x1080「历练完成」抬头画面：蓝紫色天空是连续大区域，橙色场景
+    与高亮白光不满足 conditions。只用连通域门槛与宽高过滤，不依赖模板。
+    """
+    if getattr(frame, 'dtype', None) is None or getattr(frame, 'shape', None) is None:
+        return None
+    if tuple(frame.shape[:2]) != (1080, 1920) or len(frame.shape) != 3:
+        return None
+    import cv2
+    import numpy as np
+    blue, green, red = cv2.split(frame)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    value = hsv[:, :, 2]
+    mask = ((blue.astype(np.int16) - red.astype(np.int16) > 10)
+            & (blue.astype(np.int16) - green.astype(np.int16) > 5)
+            & (value > 40) & (value < 190)).astype(np.uint8) * 255
+    x0, y0, x1, y1 = ROOF_REGION
+    mask[:y0, :] = 0
+    mask[y1:, :] = 0
+    mask[:, :x0] = 0
+    mask[:, x1:] = 0
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
+    best = None
+    for index in range(1, count):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        width = int(stats[index, cv2.CC_STAT_WIDTH])
+        height = int(stats[index, cv2.CC_STAT_HEIGHT])
+        if area >= ROOF_MIN_AREA and width >= 150 and height >= 100:
+            if best is None or area > best[0]:
+                best = (area, index)
+    if best is None:
+        return None
+    return int(round(centroids[best[1]][0])), int(round(centroids[best[1]][1]))
+
+
+@dataclass(frozen=True)
+class ClaimPanel:
+    """领奖面板上读到的当前精力与精力消耗；None 表示该字段没读清。"""
+    energy: object
+    cost: object
+
+
+def _claim_panel(task, frame):
+    """面板文案达到门槛时返回 ClaimPanel，否则返回 None（不能把别的弹窗当领奖面板）。"""
+    title = _compact_text(_joined(task, frame, PANEL_TITLE_REGION))
+    if '领取奖励' not in title:
+        return None
+    desc = _compact_text(_joined(task, frame, PANEL_DESC_REGION))
+    if '可消耗精力领取对应奖励' not in desc or '请确认是否领取' not in desc:
+        return None
+    buttons = _compact_text(_joined(task, frame, PANEL_BUTTONS_REGION))
+    if '放弃奖励' not in buttons or '领取奖励' not in buttons:
+        return None
+    row = _compact_text(_joined(task, frame, PANEL_ROW_REGION))
+    match = re.search(r'消耗[^0-9]{0,4}(\d+)[^0-9]{0,4}获取奖励', row)
+    cost = int(match.group(1)) if match else None
+    read = _energy(_read(task, frame, PANEL_ENERGY_REGION), ())
+    energy = read[0] if read else None
+    return ClaimPanel(energy=energy, cost=cost)
+
+
+def _claim_result_visible(task, frame):
+    """领奖确认后的结算页：必须同时读到「历练成功」「获得」和底部「确认」。"""
+    title = _compact_text(_joined(task, frame, CLAIM_RESULT_TITLE_REGION))
+    button = _compact_text(_joined(task, frame, CLAIM_RESULT_BUTTON_REGION))
+    return '历练成功' in title and '获得' in title and '确认' in button
+
+
+class WeeklyReviewModule:
+    """在 DailyTraining 之前检查并进入一次周本；失败/未确认时由编排器硬停。
+
+    actions 沿用历练的回执口径：只统计已提交的开战次数（本版仅在点击「开始战斗」
+    后为 1），不含导航点击；只有实机走完领奖成功页、确认并回到大世界后才算已核验。
+    """
+
+    module_id = 'weekly_review'
+    config_key = INTERACTION_KEY
+    order = 34
+    evidence_level = EvidenceLevel.PC_TEST
+    supports_menu = True  # 接受上一项停在主菜单，自己先 Esc 回大世界。
+    halt_on_failure = True  # 失败/未确认时编排器必须停止后续模块，且不再走通用恢复。
+
+    def __init__(self, ledger=None):
+        self.ledger = ledger or WeeklyLedger()
+        self.title = '重案回顾（每周）'
+
+    def _result(self, status, note, *, home, actions=0, verified=0):
+        return ModuleResult(self.module_id, status, self.title, self.evidence_level,
+                            actions=actions, verified_actions=verified,
+                            returned_home=home, returned_menu=False, note=note)
+
+    def _claim(self, task, native, gateway, *, dungeon, guard, guard_inflight, capture,
+               capture_inflight, outcome, actions):
+        """战后领奖状态机：只在 OCR 证据齐全时前进，任何缺口都停在原地。
+
+        actions 沿用开战时的 1。旧现场 v0.0.33-custom 实机 23:24 只走到：点击
+        「领取奖励」确认后，面板消失，出现「历练成功／获得」结算页；当时没有结算页
+        「确认」这一步，流程记为待核验。从结算页「确认」到回到大世界、清除待核并
+        记为已核验，目前只有 Fake/离线测试，尚无实机执行记录。
+        只有这个闭环完整成立，才清除本次 pending 并把本次领奖记为已核验；任何
+        一步缺失证据都保留 pending、返回 UNCERTAIN 且不再输入。仍不写周本账本，
+        因为还没有重新读到「本周可收取奖励次数」或精力数值已变化。
+        """
+        def stop(status, note):
+            return self._result(status, note, home=False, actions=actions)
+
+        # ---- 8.1 胜利确认：只有新帧 OCR 到「历练完成」才继续 ----
+        if _wait_for(task, lambda: _victory_visible(task, capture()),
+                     lambda value: value is True, limit=CLAIM_VICTORY_FRAMES) is not True:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'战斗控制器返回「{outcome}」，但未确认「历练完成」；未再发送输入，'
+                        '未领奖，需人工核对。')
+
+        # ---- 8.2 授权门：不允许消耗精力时，即使之后看到提示也不按 F ----
+        allowed = task.config.get(CLAIM_ALLOW_KEY, False)
+        if allowed is not True:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'已确认战后「历练完成」，但「{CLAIM_ALLOW_KEY}」未开启（{allowed!r}）；'
+                        '未走向光球、未按 F、未领奖，需人工核对。')
+
+        # ---- 8.3 白光优先：当前视野 → 原地转一圈 → 对准中线 → 再按 W 靠近 ----
+        # 战斗结束位置不固定，不能假定角色面向光球；先看当前视野里有没有光点，
+        # 没有就原地环视一圈。只有看见光点并对准中线后才允许前进。屋顶缺口导航
+        # 作为下一步兜底，本轮没有验证前不盲走。
+        def prompt_now():
+            try:
+                return _prompt_visible(task, capture())
+            except RuntimeError:
+                return False
+
+        def wait_glow(seconds=1.2):
+            """光球进入屏幕后还要一小段加载时间；不要拿第一帧就判没有。"""
+            end = monotonic() + seconds
+            while True:
+                point = _glow_point(capture())
+                if point is not None:
+                    return point
+                if monotonic() >= end:
+                    return None
+                task.sleep(.12)
+
+        def turn(direction, divisor=1):
+            """一次“转向”必须真的发出鼠标位移。
+
+            `training_turn` 在光标＋位移会越出客户区时，会先把光标放到可行区间的
+            中点并返回 `'recentered'`，这一调用本身不产生视觉转向。调用方若直接
+            数次数，就会把 12 次当成 12 步，实际只转了一半（实机 19:59/20:00
+            用户指出“根本没转完一圈”）。这里最多补发一次，直到收到真实转向。
+            """
+            result = None
+            for _ in range(2):
+                result = native.training_turn(direction, guard, divisor=divisor)
+                if result != 'recentered':
+                    break
+            return result
+
+        def aim_glow(limit=CLAIM_ALIGN_TURNS):
+            """用同一段按住右键的平滑位移闭环对中，不再按固定档位一段段跳。
+
+            光球从边缘进入或偏轴时，按实测像素/鼠标单位比例一次算出要走的整段
+            位移，连续按住右键走完，再取一帧校准。光球被角色挡住时 _glow_point
+            会漏检：先向左连续转两小段（实机用户验证的两段）把它露出来；只有
+            两次都没恢复，才退回原地向右找一圈。
+            """
+            missed = 0
+            for _ in range(limit):
+                glow_now = _glow_point(capture())
+                if glow_now is None:
+                    # 实测有单帧漏检：x=1006 时画面里白光很清晰，但某一帧 _glow_point
+                    # 返回 None；不能因此放弃已经到手的对中结果，睡一帧重读。
+                    missed += 1
+                    if missed <= 3:
+                        task.sleep(.12)
+                        continue
+                    # 实机 a26c8d0d：对中途中角色挡住光球，原逻辑反向重扫到
+                    # 视界外。用户提示并实测：向左两段即可从角色旁滑开看见球。
+                    for _ in range(CLAIM_OCCLUSION_STEPS):
+                        guard()
+                        native.weekly_scan_turn(guard, -CLAIM_OCCLUSION_STEP_UNITS)
+                        task.sleep(.12)
+                        glow_now = wait_glow(1.0)
+                        if glow_now is not None:
+                            break
+                    if glow_now is None:
+                        # 不是角色遮挡：保留原地朝右找一圈的兜底；找到后继续收口。
+                        for _ in range(CLAIM_SCAN_TURNS):
+                            guard()
+                            native.weekly_scan_turn(guard)
+                            task.sleep(.18)
+                            glow_now = wait_glow(1.0)
+                            if glow_now is not None:
+                                break
+                    if glow_now is None:
+                        return False
+                missed = 0
+                dx = glow_now[0] - 960
+                if abs(dx) <= CLAIM_GLOW_CENTER_PX:
+                    return True
+                units = int(round(dx * CLAIM_GLOW_UNITS_PER_PX / 20.0)) * 20
+                if units == 0:
+                    units = 20 if dx > 0 else -20
+                units = max(-CLAIM_AIM_MAX_UNITS, min(CLAIM_AIM_MAX_UNITS, units))
+                guard()
+                native.weekly_scan_turn(guard, units)
+                task.sleep(.12)
+            # 最后一步转到中线时循环恰好用完，不能把这一帧已对中的结果丢掉；
+            # 实机 19:21 就是最后一步已经居中却按超时失败退出。
+            final = _glow_point(capture())
+            return final is not None and abs(final[0] - 960) <= CLAIM_GLOW_CENTER_PX
+
+        def aim_roof(limit=CLAIM_ALIGN_TURNS):
+            """与 aim_glow 相同的自适应收口：500→250→125→62→31 鼠标单位。"""
+            missed = 0
+            for _ in range(limit):
+                point = _roof_point(capture())
+                if point is None:
+                    missed += 1
+                    if missed <= 3:
+                        task.sleep(.12)
+                        continue
+                    return False
+                missed = 0
+                dx = point[0] - 960
+                if abs(dx) <= CLAIM_GLOW_CENTER_PX:
+                    return True
+                magnitude = abs(dx)
+                if magnitude > 320:
+                    divisor = 1
+                elif magnitude > 160:
+                    divisor = 2
+                elif magnitude > 80:
+                    divisor = 4
+                elif magnitude > 40:
+                    divisor = 8
+                else:
+                    divisor = 16
+                side = 'right' if dx > 0 else 'left'
+                guard()
+                turn(side + '_small', divisor=divisor)
+                task.sleep(.18)
+            final = _roof_point(capture())
+            return final is not None and abs(final[0] - 960) <= CLAIM_GLOW_CENTER_PX
+
+        # 实机 21:25 的 F20 失败说明 OCR 可能提前/误报「领取奖励」；提示文字
+        # 不能作为跳过白光对准或开始前进的门槛。始终先找光球并对中。
+        prompt_found = False
+        walked = 0.0
+        walk_limit = CLAIM_WALK_SECONDS
+        if not prompt_found:
+            # 先找当前视角里的真实白光；看不到不止步，水平转一圈逐帧找。
+            glow = _glow_point(capture())
+            roof = None
+            if glow is None:
+                for _ in range(CLAIM_SCAN_TURNS):
+                    guard()
+                    # 实机 22:19：分片转向已能跑通；但用户明确要真正连续的转动。
+                    # 与手动验证一致的 RightDown + 每 6ms 20 单位，共 600 单位。
+                    native.weekly_scan_turn(guard)
+                    task.sleep(.18)
+                    glow = wait_glow(1.0)
+                    if glow is not None:
+                        break
+            if glow is None:
+                # 整圈都没看到白光，再抬头用屋顶圆形缺口兜底；
+                # 屋顶候选不能短路白光扫描（此前误把墙面当缺口，原地卡死）。
+                guard()
+                native.weekly_look_up(guard)
+                task.sleep(.25)
+                roof = _roof_point(capture())
+                if roof is None:
+                    glow = wait_glow(1.0)
+            if glow is None and roof is None:
+                return stop(ModuleStatus.UNCONFIRMED,
+                            '已确认「历练完成」，但抬头后及原地旋转一圈内既未识别到屋顶圆形缺口，'
+                            '也未找到白色领奖光点；未向前走、未按 F、未发送其他输入，需人工核对。')
+            if glow is not None:
+                if not aim_glow():
+                    return stop(ModuleStatus.UNCONFIRMED,
+                                '已确认「历练完成」并看见白色领奖光点，但未能把它稳定对准到屏幕中线；'
+                                '未向前走、未按 F、未发送其他输入，需人工核对。')
+            elif roof is not None:
+                walk_limit = CLAIM_ROOF_WALK_SECONDS
+                if not aim_roof():
+                    return stop(ModuleStatus.UNCONFIRMED,
+                                '已确认「历练完成」并识别到屋顶圆形缺口，但未能把缺口中心稳定对准屏幕中线；'
+                                '未向前走、未按 F、未发送其他输入，需人工核对。')
+            prompt_found = prompt_now()
+
+        # ---- 8.3.1 对中后 W+Shift 一直按住冲刺，持键期间连点 F，出现面板才松键 ----
+        # 用户明确要求：W 和 Shift 都是持续加速，不能为了按 F 松开或分段停下。
+        # release_when 在 activity_keys 的持键循环内被调用；这里在 W+Shift 仍持有
+        # 的情况下做一次 0.06 秒的 F 点按，然后立即读领奖面板。读到了就让回调返回
+        # True，外层 _hold_keys 随即统一松开 W+Shift；在此之前不松、不改方向。
+        # 不能用 activity_keys(('f',))：其 _wait_keys_clear 会把本模块正按着的
+        # W+Shift 当成手动输入而拒绝。activity_tap_during_hold 只跳过这一项检查，
+        # 仍逐次执行 guard，并用 hold_keys 的 ExitStack 保证异常时也释放 F。
+        panel = None
+        f_taps = 0
+        f_error = None
+
+        def tap_f_while_walking():
+            nonlocal panel, f_taps, f_error
+            try:
+                guard()
+                native.activity_tap_during_hold('f', guard)
+                f_taps += 1
+                task.sleep(.035)
+                guard()
+                found = _claim_panel(task, capture())
+            except RuntimeError as error:
+                f_error = str(error)
+                return False
+            if isinstance(found, ClaimPanel):
+                panel = found
+                return True
+            return False
+
+        # 从起步就开始连点 F；每次回调本身包含 F 持键与面板读取，因此频率约为
+        # 每次 F/OCR 的耗时，不会在 5ms 轮询中空转刷键。
+        native.activity_keys(('w', 'shift'), walk_limit, guard,
+                             release_when=tap_f_while_walking)
+        walked = walk_limit
+        if panel is None and f_taps == 0 and f_error is not None:
+            raise RuntimeError(f'周本持键前进期间连点 F 失败：{f_error}')
+
+        # 最后一次 F 的回执可能稍晚一帧；松键后只复核一次面板，不额外走路或点击。
+        if panel is None:
+            task.sleep(.06)
+            try:
+                found = _claim_panel(task, capture())
+            except RuntimeError:
+                found = None
+            if isinstance(found, ClaimPanel):
+                panel = found
+        if panel is None:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'已确认「历练完成」，持续按住 Shift+W 前进约 {walked:.1f} 秒，'
+                        f'持键期间连按 F {f_taps} 次，仍未确认领奖面板（标题/说明/按钮文字不完整）；'
+                        '未点击确认，未发送其他输入，需人工核对。')
+        if os.environ.get('OK_SP_WEEKLY_DRY_RUN') == '1':
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'已确认领奖面板（消耗 {panel.cost} 精力，当前 {panel.energy}）；'
+                        '测试保护已开启，未点击「领取奖励」确认，需人工核对。')
+
+        # ---- 8.5 核对面板：只认本版离线验证过的「x1 / 消耗 60」；精力必须读清且足够 ----
+        if panel.cost != CLAIM_COST:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'领奖面板已确认，但精力消耗读数为 {panel.cost}（本版只适配 {CLAIM_COST}）；'
+                        '未点击确认，需人工核对。')
+        if panel.energy is None:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        '领奖面板已确认，但右上角当前精力没读清；未点击确认，需人工核对。')
+        if panel.energy < CLAIM_COST:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'领奖面板显示当前精力 {panel.energy}，不足以消耗 {CLAIM_COST}；'
+                        '未点击确认，需人工核对。')
+
+        # ---- 8.6 点击确认前再读一帧；读数变化就停 ----
+        if _claim_panel(task, capture()) != panel:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        '点击「领取奖励」确认前复核面板不一致（精力或消耗读数变化）；'
+                        '未点击确认，需人工核对。')
+
+        # ---- 8.7 写待核记录 → 点「领取奖励」确认（此刻允许自己这条 pending 存在）----
+        plan = ActionPlan('weekly_review', 'weekly_reward', 'weekly_claim_confirm', dungeon,
+                          f'重案回顾「{dungeon}」领奖确认：面板当前精力 {panel.energy}/240、'
+                          f'消耗 {panel.cost} 精力领取 x1 奖励；点击后须核对精力是否减少 '
+                          f'{CLAIM_COST}、本周可收取次数是否减少、是否回到大世界', mutating=True)
+        token = gateway.journal.begin(plan)
+        try:
+            guard_inflight()
+            native.click_client('weekly_claim_confirm', CLAIM_POINT, guard_inflight)
+        except Exception:
+            gateway.journal.mark_uncertain(
+                token, '周本领奖确认点击结果未明；不重试，请核对精力是否扣减与本周可收取奖励次数')
+            raise
+
+        # ---- 8.8 面板消失后识别结算页；仍不落账本、不按 Esc ----
+        gone = _wait_for(task, lambda: _claim_panel(task, capture_inflight()) is None,
+                         lambda value: value is True, limit=CLAIM_CLOSE_FRAMES)
+        if gone is not True:
+            gateway.journal.mark_uncertain(
+                token, '周本领奖确认点击后面板仍未消失；不重试，请核对精力是否扣减与本周可收取奖励次数')
+            return stop(ModuleStatus.UNCERTAIN,
+                        '已点击领奖「领取奖励」确认，但多轮观察面板仍未消失；不重试、未发送其他输入，'
+                        '已保留待核验记录，需人工核对。')
+        settled = _wait_for(
+            task,
+            lambda: _claim_result_visible(task, capture_inflight()),
+            lambda value: value is True,
+            limit=CLAIM_RESULT_FRAMES,
+        )
+        if settled is not True:
+            gateway.journal.mark_uncertain(
+                token, '周本领奖确认点击后面板已消失，但未确认「历练成功／获得」结算页与'
+                       '「确认」按钮；不重试，请人工核对')
+            return stop(ModuleStatus.UNCERTAIN,
+                        '已点击领奖「领取奖励」确认且面板已消失，但未确认领奖成功结算页；'
+                        '不重试、未发送其他输入，已保留待核验记录，需人工核对。')
+
+        # ---- 8.9 结算页「确认」→ 确认回到大世界 → 清 pending → COMPLETED ----
+        try:
+            guard_inflight()
+            native.click_client('weekly_claim_result_confirm',
+                                CLAIM_RESULT_CONFIRM_POINT, guard_inflight)
+        except Exception:
+            gateway.journal.mark_uncertain(
+                token, '周本领奖成功页「确认」点击结果未明；不重试，请人工核对是否回到大世界')
+            raise
+        # 实机 23:24：结算页「确认」后先回到周本难度选择界面（详情页），还要按一次
+        # Esc 才回大世界。只对已经识别到的这几个周本页面按 Esc，绝不对领奖面板按。
+        landing = _wait_for(
+            task,
+            lambda: _classify(task, capture_inflight())[0],
+            lambda value: value in (WORLD, DETAIL, CARDS, TODO),
+            limit=CLAIM_RETURN_WORLD_FRAMES,
+        )
+        if landing is None:
+            gateway.journal.mark_uncertain(
+                token, '周本领奖成功页已点击「确认」，但未确认进入周本难度选择界面或大世界；'
+                       '不重试，请人工核对')
+            return stop(ModuleStatus.UNCERTAIN,
+                        '已点击领奖成功页「确认」，但未确认回到大世界或进入周本难度选择界面；'
+                        '不重试、未发送其他输入，'
+                        '已保留待核验记录，需人工核对。')
+        if landing != WORLD:
+            try:
+                guard_inflight()
+                native.send_reward_esc(guard_inflight)
+            except Exception:
+                gateway.journal.mark_uncertain(
+                    token, '已回到周本难度选择界面，但按 Esc 返回大世界的结果未明；不重试，请人工核对')
+                raise
+            returned = _wait_for(
+                task,
+                lambda: _classify(task, capture_inflight())[0],
+                lambda value: value == WORLD,
+                limit=CLAIM_RETURN_WORLD_FRAMES,
+            )
+            if returned != WORLD:
+                gateway.journal.mark_uncertain(
+                    token, '已点击领奖成功页「确认」并在周本难度选择界面按 Esc，但未确认回到大世界；'
+                           '不重试，请人工核对')
+                return stop(ModuleStatus.UNCERTAIN,
+                            '已点击领奖成功页「确认」并在周本难度选择界面按 Esc，但未确认回到大世界；'
+                            '不重试、未发送其他输入，已保留待核验记录，需人工核对。')
+        gateway.journal.confirm(
+            token, '面板消失后识别到「历练成功／获得」并点击「确认」，回到周本难度界面后按 Esc，'
+                   '已确认回到大世界')
+        return self._result(
+            ModuleStatus.COMPLETED,
+            f'已领取周本奖励并确认返回大世界（面板点击前精力 {panel.energy}、'
+            f'消耗 {panel.cost}；已识别「历练成功／获得」并点击「确认」，'
+            f'回到周本难度界面后按 Esc 返回大世界）。',
+            home=True, actions=actions, verified=actions)
+
+    def run(self, task, lease, gateway, *, keep_menu=False):
+        config = getattr(task, 'config', None) or {}
+        dungeon = config.get(DUNGEON_KEY, DUNGEONS[0])
+        stage = config.get(STAGE_KEY, STAGE)
+        assemble = config.get(ASSEMBLE_KEY, False)
+        ledger = self.ledger
+
+        # ---- 发送任何输入之前的前置检查（返回的 home 表示未发送输入、未改变现场） ----
+        if not isinstance(dungeon, str) or dungeon not in DUNGEONS:
+            return self._result(ModuleStatus.NOT_AUTHORIZED,
+                                f'周本副本配置「{dungeon}」无效，未发送输入。', home=True)
+        if assemble is not False:
+            if assemble is True:
+                return self._result(ModuleStatus.NOT_IMPLEMENTED,
+                                    '「周本自动一键装配」尚未实机验证（确认按钮坐标与替换结果未核对），'
+                                    '周本已停止；未发送输入。', home=True)
+            return self._result(ModuleStatus.NOT_AUTHORIZED,
+                                f'「周本自动一键装配」设置无效（{type(assemble).__name__}），应为开或关；未发送输入。',
+                                home=True)
+        try:
+            problem = ledger.problem()
+        except OSError as error:
+            problem = f'账本无法读取（{type(error).__name__}）'
+        if problem is not None:
+            return self._result(ModuleStatus.FAILED,
+                                f'周本次数账本异常：{problem}；请修复或删除周本账本后再试（未发送输入）。',
+                                home=True)
+        try:
+            exhausted = ledger.exhausted(dungeon, stage)
+        except (OSError, ValueError) as error:
+            return self._result(ModuleStatus.FAILED,
+                                f'周本次数账本异常：{type(error).__name__}；未发送输入。', home=True)
+        if exhausted:
+            return self._result(ModuleStatus.SKIPPED_COOLDOWN,
+                                f'本地账本记录本周「{dungeon}」（{stage}）可收取次数已用尽，跳过；'
+                                '未取新帧、未发送输入（依据：同一 ISO 周的耗尽记录）。', home=True)
+        if stage != STAGE and stage not in STAGE_POINTS:
+            return self._result(ModuleStatus.NOT_IMPLEMENTED,
+                                f'周本阶段「{stage}」无效或未适配：支持「{STAGE}」或 '
+                                f'{"、".join(STAGE_NAMES)}；未发送输入。', home=True)
+
+        lease.assert_valid()
+        gateway.journal.assert_clear()
+        if gateway.expired():
+            return self._result(ModuleStatus.FAILED, '本轮总超时已到，未发送周本输入。', home=True)
+
+        native = task.executor.interaction.foreground_input()
+        gate = FrameGate()
+        deadline = monotonic() + DEADLINE_SECONDS
+        sent_input = [False]  # prepare_daily 也可能发输入：调用过就当作已发输入
+        progress = {'actions': 0}  # 已提交的开战次数（开战点击成功后改为 1）
+        task._training_gateway = gateway
+        try:
+            def guard(clear=True):
+                lease.assert_valid()
+                check_task_runtime(task)
+                check_key_runtime(task)
+                if clear:
+                    gateway.journal.assert_clear()
+                native.check()
+                if monotonic() >= deadline or gateway.expired():
+                    raise RuntimeError('周本流程超时')
+                if (not supported_size(native.size)
+                        or task.executor.method.hwnd_window is not native.hwnd_window
+                        or native.hwnd_window.hwnd != native.target):
+                    raise RuntimeError('周本流程期间窗口或客户区变化')
+
+            def capture(clear=True):
+                guard(clear)
+                frame = gate.accept(task.next_frame(), task.executor, client_size=native.size)
+                if frame.shape[:2] != (1080, 1920):
+                    raise RuntimeError('周本流程只验证了 1920x1080 客户区')
+                guard(clear)
+                return frame
+
+            def classify(frame):
+                return _classify(task, frame)
+
+            def wait_state(accept, *, limit=WAIT_FRAMES, classify_frame=classify):
+                return _wait_for(task, lambda: classify_frame(capture())[0], accept, limit=limit)
+
+            def escape_to_world():
+                """从已确认的页面按 Esc 逐级回退，确认到大世界为止。
+
+                同一页面只按一次 Esc；出现不在预期内的页面立即返回 False。
+                只读前两次确认后才按键；任何异常都会向上抛出。
+                """
+                allowed = None  # 首次 Esc 前，接受任何能识别的可回退页面（由调用方确认已在详情页）
+                previous = _MISSING
+                for _ in range(30):
+                    state, _view = classify(capture())
+                    if state == WORLD:
+                        return True
+                    if (state == previous and state in ESC_NEXT
+                            and (allowed is None or state in allowed)):
+                        guard()
+                        native.send_reward_esc(guard)
+                        allowed = ESC_NEXT[state]
+                        previous = _MISSING
+                        task.sleep(.1)
+                        continue
+                    previous = state if (state in ESC_NEXT and
+                                         (allowed is None or state in allowed)) else _MISSING
+                    task.sleep(.1)
+                return False
+
+            # ---- 1. 确认起点：只接受大世界；主菜单允许一次 Esc 回大世界 ----
+            state = wait_state(lambda value: value in (WORLD, MENU_PAGE), limit=START_FRAMES)
+            if state is None:
+                return self._result(ModuleStatus.FAILED,
+                                    '周本只支持从大世界（或主菜单）开始：未确认起点，未发送输入。',
+                                    home=False)
+            if state == MENU_PAGE:
+                sent_input[0] = True
+                guard()
+                native.send_reward_esc(guard)
+                if wait_state(lambda value: value == WORLD) is None:
+                    return self._result(ModuleStatus.FAILED,
+                                        '主菜单按 Esc 后未确认回到大世界，已停止。', home=False)
+
+            # ---- 2. 简化模式：与历练相同的确认步骤；未确认时不进入周本 ----
+            simple = getattr(task, '_daily_simple_confirmed', False)
+            prepared = False
+            if not simple and battle_mode.available():
+                prepare = getattr(task, 'prepare_daily', None)
+                if not callable(prepare):
+                    return self._result(ModuleStatus.NOT_AUTHORIZED,
+                                        '缺少简化模式准备入口，未执行周本。', home=True)
+                sent_input[0] = True
+                prep_error = None
+                try:
+                    prepare(lease, gateway.journal)
+                except RuntimeError as error:
+                    prep_error = str(error)
+                if prep_error is not None:
+                    if gateway.journal.has_pending():
+                        return self._result(ModuleStatus.UNCERTAIN,
+                                            f'简化模式准备后有待核验记录：{prep_error}', home=False)
+                    return self._result(ModuleStatus.FAILED,
+                                        f'简化模式准备失败：{prep_error}', home=False)
+                prepared = True
+                if getattr(task, '_daily_simple_confirmed', False):
+                    state = wait_state(lambda value: value in (WORLD, MENU_PAGE))
+                    if state is None:
+                        return self._result(ModuleStatus.FAILED,
+                                            '简化模式准备后未确认回到大世界或主菜单，已停止。', home=False)
+                    if state == MENU_PAGE:
+                        guard()
+                        native.send_reward_esc(guard)
+                        if wait_state(lambda value: value == WORLD) is None:
+                            return self._result(ModuleStatus.FAILED,
+                                                '简化模式准备后按 Esc 未确认回到大世界，已停止。', home=False)
+                    simple = True
+            if not simple:
+                if prepared:
+                    return self._result(ModuleStatus.FAILED,
+                                        '简化模式准备已执行但未确认简化模式，已停止（未进入周本）。',
+                                        home=False)
+                return self._result(ModuleStatus.SKIPPED_NO_WORK,
+                                    '未确认简化模式（缺少设置模板或未确认切换），未进入周本、未发送周本导航输入。',
+                                    home=True)
+
+            # ---- 3. F2 → 待办事项（历练页签）中的「重案回顾」入口 ----
+            sent_input[0] = True
+            guard()
+            native.send_key('f2', down_time=.06)
+            # 游戏重启后待办事项会回到默认的「城中漫游」页签，而重案回顾只在「历练」页签。
+            # 该页签点击是幂等的：已在历练时再点一次也只是保持当前页签。
+            task.sleep(.45)
+            guard()
+            native.click_client('weekly_training_tab', TODO_TAB_POINT, guard)
+            task.sleep(.2)
+            state = wait_state(lambda value: value in (TODO, CARDS))
+            if state is None:
+                return self._result(ModuleStatus.FAILED,
+                                    '按 F2 后未确认待办事项中的「重案回顾」入口，已停止（未继续点击）。',
+                                    home=False)
+            if state == TODO:
+                guard()
+                native.click_client('weekly_category', CATEGORY_POINT, guard)
+                state = wait_state(lambda value: value == CARDS)
+                if state is None:
+                    return self._result(ModuleStatus.FAILED,
+                                        '点击「重案回顾」后未确认两张副本卡片，已停止（未继续点击）。',
+                                        home=False)
+
+            # ---- 4. 点所选副本卡片 → 连续两帧确认详情页次数 ----
+            guard()
+            native.click_client('weekly_card', CARD_POINTS[dungeon], guard)
+            view = _wait_for(task, lambda: read_weekly_view(task, capture()),
+                             lambda value: isinstance(value, WeeklyView), limit=WAIT_FRAMES)
+            if view is None:
+                return self._result(ModuleStatus.FAILED,
+                                    f'点击副本卡片「{dungeon}」后未确认周本详情页（OCR 未读到完整标题与次数），'
+                                    '已停止（未点击进入）。', home=False)
+            if view.title != dungeon:
+                return self._result(ModuleStatus.FAILED,
+                                    f'周本详情页标题为「{view.title}」，与所选副本「{dungeon}」不符；'
+                                    '未点击进入，已停止。', home=False)
+            observed_at = datetime.now().astimezone()
+
+            # ---- 5. 次数为 0：记账并回大世界后退避 ----
+            if view.remaining == 0:
+                record_error = None
+                try:
+                    ledger.record_exhausted(dungeon, stage, view, observed_at=observed_at,
+                                            now=datetime.now().astimezone())
+                except (OSError, ValueError) as error:
+                    record_error = str(error)
+                home = escape_to_world()
+                suffix = f'；账本未写入：{record_error}' if record_error else ''
+                if not home:
+                    return self._result(ModuleStatus.NOT_RETURNED,
+                                        f'「{dungeon}」本周可收取次数为 0/{view.limit}，未确认回到大世界，'
+                                        f'停止后续自动模块{suffix}。', home=False)
+                if record_error is not None:
+                    return self._result(ModuleStatus.SKIPPED_COOLDOWN,
+                                        f'「{dungeon}」本周可收取次数为 0/{view.limit}，已回到大世界；'
+                                        f'但账本未写入（{record_error}），下次会重新检查。', home=True)
+                return self._result(ModuleStatus.SKIPPED_COOLDOWN,
+                                    f'「{dungeon}」本周可收取次数为 0/{view.limit}，已记录本周已用尽并回到大世界。',
+                                    home=True)
+
+            # ---- 5b. 指定了具体阶段：在详情页点阶段行，并读右上标题确认选中 ----
+            if stage != STAGE:
+                hit = _wait_for(task, lambda: _selected_stage(task, capture()),
+                                lambda value: value == stage, limit=WAIT_FRAMES)
+                if hit != stage:
+                    guard()
+                    native.click_client('weekly_stage', STAGE_POINTS[stage], guard)
+                    hit = _wait_for(task, lambda: _selected_stage(task, capture()),
+                                    lambda value: value == stage, limit=WAIT_FRAMES)
+                if hit != stage:
+                    return self._result(ModuleStatus.FAILED,
+                                        f'点击周本阶段「{stage}」后未确认右上标题切换到该阶段，'
+                                        '未点击进入，已停止。', home=False)
+                frame = capture()
+                if _selected_stage(task, frame) != stage:
+                    return self._result(ModuleStatus.FAILED,
+                                        f'进入历练前复核周本阶段「{stage}」失败，未点击进入，已停止。',
+                                        home=False)
+
+            # ---- 6. 进入前复核详情，再「进入历练」→ 确认搭档编队页 ----
+            frame = capture()
+            again = read_weekly_view(task, frame)
+            if '进入历练' not in _joined(task, frame, DETAIL_ENTER) or again != view:
+                return self._result(ModuleStatus.FAILED,
+                                    '进入历练前复核失败（按钮文字或次数读数变化），未点击进入，已停止。',
+                                    home=False)
+            guard()
+            native.click_client('weekly_enter', ENTER_POINT, guard)
+            if _wait_for(task, lambda: _formation_ready(task, capture()),
+                         lambda value: value is True, limit=WAIT_FRAMES) is not True:
+                return self._result(ModuleStatus.FAILED,
+                                    '点击「进入历练」后未确认「搭档」编队页，已停止（未继续点击）。',
+                                    home=False)
+
+            # ---- 7. 保持当前编队，确认「开始战斗」后开战 ----
+            frame = capture()
+            if not _formation_ready(task, frame):
+                return self._result(ModuleStatus.FAILED,
+                                    '开始战斗前复核「搭档」编队页失败，未点击开始战斗，已停止。',
+                                    home=False)
+            guard()
+            native.click_client('weekly_start_battle', START_POINT, guard)
+            progress['actions'] = 1
+            try:
+                outcome = combat.run_combat(task, native, lease, gateway.journal, training=True,
+                                            extra_objective=WeeklyBossObjective(task))
+            except RuntimeError as error:
+                if gateway.journal.has_pending():
+                    return self._result(ModuleStatus.UNCERTAIN,
+                                        f'已点击「开始战斗」后战斗控制器异常并留有待核记录：{error}；未再发送输入。',
+                                        home=False, actions=1)
+                return self._result(ModuleStatus.UNCERTAIN,
+                                    f'已点击「开始战斗」（actions=1、verified=0），战斗控制器异常：{error}；'
+                                    '结果不明，未再发送输入，需人工核对。',
+                                    home=False, actions=1)
+            # ---- 8. 战后领奖状态机（见 _claim）----
+            # 战斗控制器按「总超时（秒）」独立计时，可能已经用完导航阶段的 120 秒预算；
+            # 回来之后给领奖阶段一段新的时间预算，超时仍然 fail-closed。
+            deadline = max(deadline, monotonic() + CLAIM_DEADLINE_SECONDS)
+            return self._claim(task, native, gateway, dungeon=dungeon,
+                               guard=guard, guard_inflight=lambda: guard(False),
+                               capture=capture, capture_inflight=lambda: capture(False),
+                               outcome=outcome, actions=progress['actions'])
+
+        except RuntimeError as error:
+            if gateway.journal.has_pending():
+                return self._result(ModuleStatus.UNCERTAIN,
+                                    f'周本操作留有待核记录：{error}', home=False,
+                                    actions=progress['actions'])
+            if sent_input[0] and INTERRUPTIONS.resumable():
+                return self._result(ModuleStatus.UNCERTAIN,
+                                    f'周本流程被弹窗或失焦打断，未确认执行到哪一步：{error}；'
+                                    '不自动重试，需人工核对。', home=False)
+            return self._result(ModuleStatus.FAILED, str(error), home=False,
+                                actions=progress['actions'])
+        finally:
+            task._training_gateway = None
+            monitors = native.hwnd_window.visible_monitors
+            if native in monitors:
+                monitors.remove(native)

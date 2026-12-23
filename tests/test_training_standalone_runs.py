@@ -99,9 +99,9 @@ class StandaloneRunsTests(display.StandaloneTrainingDisplayTests):
         prepare.assert_not_called()
         self.assertEqual(self.info()[tr.VERIFIED], '0/3')
         self.assertIn('低于单场费用', self.info()[tr.STOP])
-        # 授权后预算不足时连接手也不做；提示只想接手当前战斗可关闭授权。
-        self.assertIn(f'关闭「{tr.ALLOW}」', self.info()[tr.STOP])
-        self.assertIn(f'关闭「{tr.ALLOW}」', self.info()[tr.ESTIMATE])
+        # 授权后预算不足时连接手也不做；提示只想接手当前战斗请直接运行「自动战斗」。
+        self.assertIn(tr.TAKEOVER_HINT, self.info()[tr.STOP])
+        self.assertIn(tr.TAKEOVER_HINT, self.info()[tr.ESTIMATE])
 
     def test_skip_during_prepare_keeps_planned_runs(self):
         prepare = self.real_run(90, prepare_error=tr.TrainingSkip('不在可识别的历练入口'))
@@ -116,7 +116,8 @@ class StandaloneRunsTests(display.StandaloneTrainingDisplayTests):
         self.assertIn('总精力预算', self.info()[tr.STOP])
 
     def test_unauthorized_takeover_ignores_run_settings(self):
-        prepare = self.real_run(20, prepare_error=tr.TrainingSkip('模拟停止'), **{tr.ALLOW: False})
+        # 旧 ALLOW 不再否决独立历练；未授权由无法确定单场费用的无效倍率表示。
+        prepare = self.real_run(20, prepare_error=tr.TrainingSkip('模拟停止'), **{tr.RATE: 0})
         prepare.assert_called_once()  # 原单场接手流程照常进入，不领奖、不续战
         self.assertEqual(self.info()[tr.VERIFIED], '0/1')
 

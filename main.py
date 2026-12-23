@@ -47,7 +47,7 @@ def create_app(config):
 
 
 def register_tasks(config, *, combat=False, activities=False):
-    """普通入口的六项任务由 build_config 按首屏顺序给出；这里只为 --combat、--activities 收窄。诊断入口不改。"""
+    """普通入口的任务由 build_config 按首屏顺序给出；这里只为 --combat、--activities 收窄。诊断入口不改。"""
     tasks = config['onetime_tasks']
     if not any(item[1] == 'DailyUnifiedTask' for item in tasks):
         return

@@ -10,6 +10,7 @@
 ADVANCED = '高级设置'
 ADVANCED_TIP = '展开或收起不改变任何设置和运行结果；每次打开助手默认收起。'
 _MARK = '_ok_sp_task_settings'
+_DEPTH_MARK = '_ok_sp_task_settings_depth'
 
 
 def arrange(task, common, advanced, *, descriptions=None, tips=None):
@@ -19,13 +20,20 @@ def arrange(task, common, advanced, *, descriptions=None, tips=None):
     """
     config_type = task.config_type
     default = task.default_config
+
+    def is_button(key):
+        spec = config_type.get(key)
+        return isinstance(spec, dict) and (
+            spec.get('type') == 'button'
+            or ('type' not in spec and ('buttons' in spec or 'callback' in spec)))
+
     nested = {key for spec in config_type.values() if isinstance(spec, dict)
               for keys in (spec.get('sub_configs') or {}).values()
               for key in ([keys] if isinstance(keys, str) else keys or ())}
     listed = [*common, *advanced]
     if len(set(listed)) != len(listed) or ADVANCED in listed:
         raise ValueError('设置项重复归类')
-    missing = [key for key in listed if key not in default]
+    missing = [key for key in listed if key not in default and not is_button(key)]
     if missing:
         raise ValueError(f'设置项不存在：{missing}')
     if nested & set(listed):
@@ -35,9 +43,9 @@ def arrange(task, common, advanced, *, descriptions=None, tips=None):
                and not (isinstance(config_type.get(key), dict) and config_type[key].get('hidden'))]
     if visible:
         raise ValueError(f'设置项未归类：{visible}')
-    ordered = {key: default[key] for key in common}
+    ordered = {key: default[key] for key in common if key in default}
     ordered[ADVANCED] = False
-    ordered.update((key, default[key]) for key in advanced)
+    ordered.update((key, default[key]) for key in advanced if key in default)
     ordered.update((key, value) for key, value in default.items() if key not in ordered)
     default.clear()
     default.update(ordered)
@@ -173,7 +181,46 @@ def install():
 
     setattr(create, _MARK, True)
     ConfigForm._create_config_widget = create
+    original_mark = ConfigForm._mark_sub_config
+    if not getattr(original_mark, _DEPTH_MARK, False):
+        def mark_sub_config(form, widget):
+            original_mark(form, widget)
+            try:
+                from ok.ui.qt.kit.cards import SUB_ROW_INDENT
+                from ok.ui.qt.kit.theme import set_style_property
+
+                depth = config_depth(getattr(form, 'config_type', None), getattr(widget, 'key', None))
+                if depth > 1:
+                    layout = widget._row_layout
+                    margins = layout.contentsMargins()
+                    layout.setContentsMargins(margins.left() + SUB_ROW_INDENT * (depth - 1),
+                                              margins.top(), margins.right(), margins.bottom())
+                set_style_property(widget, 'configDepth', depth)
+            except Exception:
+                pass  # 只影响缩进，不能影响原生表单
+
+        setattr(mark_sub_config, _DEPTH_MARK, True)
+        ConfigForm._mark_sub_config = mark_sub_config
     return True
+
+
+def config_depth(config_type, key):
+    """返回设置项在 sub_configs 树中的可见层级；顶层为 0，直接子项为 1。"""
+    parents = {}
+    for parent, spec in (config_type or {}).items():
+        if not isinstance(spec, dict):
+            continue
+        for children in (spec.get('sub_configs') or {}).values():
+            if isinstance(children, str):
+                children = (children,)
+            for child in children or ():
+                parents.setdefault(child, []).append(parent)
+    depth, seen, current = 0, set(), key
+    while current in parents and current not in seen:
+        seen.add(current)
+        current = parents[current][0]
+        depth += 1
+    return depth
 
 
 def decorate(widget, task, key):

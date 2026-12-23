@@ -106,7 +106,8 @@ class RewardSearchTrajectoryTest(unittest.TestCase):
                 self.assertTrue(budget.exhausted())
 
     def test_next_battle_recounts(self):
-        # 两场各需约 22 次扫视；第二场不继承第一场的用量。
+        # 两场各用约 18 次首次扫视 + 对齐转向；总转向也受同一场上限，
+        # 第二场必须重新计数而不是继承第一场。
         for _ in range(2):
             r = self.run_named('首轮将尽后才出现（右）')
             self.assertTrue(r['found'])

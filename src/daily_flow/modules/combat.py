@@ -336,7 +336,8 @@ class Player:
         parry |= center
         dodge |= center_shift
         if parry and dodge:
-            return unknown('两种提示同时出现')
+            # 同帧两种防御提示是明确冲突，先松键；保留结构化标记让普攻保持逻辑立即退出。
+            return dict(unknown('两种提示同时出现'), defense_conflict=True)
         state = dict(page='combat', label='限时战斗' if timed else '单目标战斗', timed=timed,
                      layout=layout, lock_hint=bool(lock_hint),
                      parry=parry, dodge=dodge)
@@ -794,7 +795,9 @@ class AttackHold:
             self.error = error
         else:
             self.release_call = None
-            self.restart_at = monotonic() + .035
+            # 太快重按会被游戏吞掉；实机反馈部分角色因此不普攻。
+            # 留出可感知的间隔后仍保持“只在新帧确认时续按”。
+            self.restart_at = monotonic() + .12
         finally:
             if timer is not None:
                 timer.cancel()
@@ -835,6 +838,12 @@ def _hotel_handoff(frame, task):
     if room_prompt(frame, task):
         return '看到旅馆房号和选门提示'
     return None
+
+
+def should_hold_training_attack(training, entered, state, action, clock_visible):
+    """历练限时战斗：仅在本帧识别为未知、但计时仍可见时，保持已经确认的普攻。"""
+    return bool(training and entered and state.get('page') == 'unknown'
+                and not state.get('defense_conflict') and action is None and clock_visible)
 
 
 def run_combat(task, native, lease, journal, *, training=False, extra_objective=None,
@@ -1002,6 +1011,12 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
                 if decision.segments[flag] != shown_prompts[flag]:
                     shown_prompts[flag] = decision.segments[flag]
                     task.info_set(label, shown_prompts[flag])
+            # 实机反馈：限时战斗的计时仍连续可见，但其它 HUD 模板短暂缺失时，
+            # state 会降为 unknown 并返回 None，旧逻辑随即松开普攻 5–7 秒。
+            # 计时器是新帧上的正向战斗证据；此时对已进入的战斗保持普攻（不发送技能或新目标）。
+            clock_visible = bool(training and entered and hit('combat_clock', 870, 140, 999, 214, .74))
+            if should_hold_training_attack(training, entered, state, action, clock_visible):
+                action = 'attack'
             if action != 'attack':
                 attack_hold.stop()
             if state['page'] == 'combat':
@@ -1032,11 +1047,11 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
                 if not lost:
                     task.info_set('战斗识别', '已松键，等待旅馆战斗恢复或战后画面')
                     lost = True
-            elif training and entered and hit('combat_clock', 870, 140, 999, 214, .74):
+            elif clock_visible:
                 # 此帧没有足够信息操作，但倒计时仍在，不可提前去找奖励。
                 last_seen = now
                 if not lost:
-                    task.info_set('战斗识别', '计时仍在，已松键等候战斗提示恢复')
+                    task.info_set('战斗识别', '计时仍在但战斗提示缺失，保持普攻等候恢复')
                     lost = True
             elif now-last_seen > ((12 if training else 6) if entered else 45):
                 return f'战斗画面消失，已停止。共操作 {total} 次' if entered else '未确认战斗，未发送输入'

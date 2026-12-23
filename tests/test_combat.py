@@ -451,11 +451,28 @@ class DecisionTests(unittest.TestCase):
             calls[0]()
             self.assertFalse(hold.start(None, lambda: None))
             clock.return_value = 1.05
+            self.assertFalse(hold.start(None, lambda: None))
+            clock.return_value = 1.13
             self.assertTrue(hold.start(None, lambda: None))
             calls[0]()
             self.assertEqual(device.release.call_count, 1)
             hold.stop()
         self.assertEqual(device.release.call_count, 2)
+
+    def test_training_clock_holds_attack_when_other_hud_is_missing(self):
+        # 实机反馈：计时仍在但其它提示短暂缺失时，旧逻辑会松开普攻 5–7 秒。
+        keep = self.c.should_hold_training_attack
+        unknown = {'page': 'unknown'}
+        self.assertTrue(keep(True, True, unknown, None, True))
+        self.assertFalse(keep(False, True, unknown, None, True))
+        self.assertFalse(keep(True, False, unknown, None, True))
+        # v0.0.34 中 combat + None 可能是提示确认/技能冷却；必须继续让位，不能误续普攻。
+        self.assertFalse(keep(True, True, {'page': 'combat'}, None, True))
+        self.assertFalse(keep(True, True, unknown, 'parry', True))
+        self.assertFalse(keep(True, True, unknown, None, False))
+        self.assertFalse(keep(True, True, {'page': 'settlement'}, None, True))
+        # 化解和闪避同帧冲突时先松键，不能借计时器强行续普攻。
+        self.assertFalse(keep(True, True, {'page': 'unknown', 'defense_conflict': True}, None, True))
 
     def test_optional_prompt_without_template_stops(self):
         from unittest.mock import Mock

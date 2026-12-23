@@ -219,8 +219,12 @@ class BridgeTests(unittest.TestCase):
         for entry, sim, _ in self.run_all('6A 6d 5p 6d 10A'):
             with self.subTest(entry=entry):
                 dark, bright = 6*DT, 23*DT
-                self.assertAlmostEqual(lefts(sim, 'up')[0], dark)
-                self.assertEqual([t for t in lefts(sim) if dark <= t <= bright+1e-6], [])
+                if entry == '独立历练' or entry == '一键日常历练':
+                    # 历练计时仍在时自研策略保持已确认的普攻，避免 HUD 短暂缺失导致 5–7 秒断普攻。
+                    self.assertGreater(lefts(sim, 'up')[0], dark)
+                else:
+                    self.assertAlmostEqual(lefts(sim, 'up')[0], dark)
+                    self.assertEqual([t for t in lefts(sim) if dark <= t <= bright+1e-6], [])
                 self.assertTrue([t for t in lefts(sim) if t > bright])
 
     def test_every_piece_of_evidence_is_required_in_the_same_frame(self):

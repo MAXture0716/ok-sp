@@ -82,11 +82,15 @@ def rejection(logs):
 
 
 class EstateRun:
-    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *, income_status_only=False):
+    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *, income_status_only=False,
+                 keep_menu=False):
         self.session = EstateSession()
         self.stop_uncertain = stop_uncertain
         self.allow_single_column_extra = allow_single_column_extra
         self.income_status_only = income_status_only
+        # 下一模块可以接主菜单时，返回阶段确认到主菜单即可收口，不再多按一次 Esc。
+        self.keep_menu = keep_menu
+        self.kept_menu = False
         self.skipped_cooldown = False
         self.incomplete_evidence = False
         self.expected = HOME
@@ -256,8 +260,10 @@ class EstateRun:
         if stable == UNKNOWN or stable != self.expected:
             return
         if self.returning:
-            if stable == HOME:
-                self.home = self.finished = True
+            if stable == HOME or (self.keep_menu and stable == MENU):
+                self.home = stable == HOME
+                self.kept_menu = stable == MENU
+                self.finished = True
                 return
             return self._send(ESC, NEXT_PAGE.get(stable, HOME), now)
         if stable == HOME:

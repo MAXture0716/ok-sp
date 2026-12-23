@@ -46,6 +46,8 @@ NEEDS_PLATFORM = {
     'src.tasks.SignInTask': 'OK BaseTask',
     'src.tasks.TrainingReadTask': 'OK BaseTask',
     'src.tasks.TrainingTask': 'OK BaseTask',
+    'src.tasks.WeeklyReviewTask': 'OK BaseTask',
+    'src.weekly_ledger_ui': 'PySide6 周本记录对话框',
 }
 
 PROBE = r'''

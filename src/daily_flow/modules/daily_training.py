@@ -104,7 +104,7 @@ class DailyTraining:
                     raise training_run.TrainingSkip('缺少简化模式模板')
                 message = training_run.run_training(task, native, lease, gateway.journal,
                                                     prepare=training_nav.prepare, target=self.target,
-                                                    receipt=self.receipt, direct_only=True)
+                                                    receipt=self.receipt, direct_only=True, auto_rate=True)
             except training_run.TrainingSkip as error:
                 if gateway.journal.has_pending() or self.receipt.submitted:
                     return result(ModuleStatus.UNCERTAIN, '已有待核验操作，未执行返回')
