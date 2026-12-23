@@ -87,6 +87,7 @@ CLAIM_WALK_SECONDS = 6.0  # activity_keys 的长按 W 上限是 6 秒；多段�
 CLAIM_ROOF_WALK_SECONDS = 6.0
 CLAIM_APPROACH_BURSTS = 8  # 最多 8 段连续 W；每段看见白光偏出中轴就立即松开重对中
 CLAIM_SCAN_UNITS = 18000  # 连续按住右键完整扫一圈的鼠标位移预算（与实机 helper 相同）
+CLAIM_ROOF_SCAN_UNITS = 18000  # 抬头后的朝向同样不确定；抬着视角最多再完整一圈
 CLAIM_STEER_OFF_AXIS_PX = 55  # 前进中白光仍可见但偏出中轴超过此值：先停步按白光重对中
 # 扫描必须是小步闭环：实拍 500 单位约 1/24 圈，24 步才覆盖整圈；
 # right_far=1500 的跨步会直接跳漏光球可见区，不能拿它充当“原地一圈”。
@@ -433,8 +434,23 @@ def _current_glow(frame):
     if point is not None:
         return point
     line = _glow_line(frame)
-    if line is not None and 24 < abs(line[0] - 960) <= 900:
+    if line is not None and abs(line[0] - 960) <= 900:
+        # 实机 04:31:54：松开冲刺后白光已在 (982,418)，_glow_point 仍因
+        # 区域门槛返回 None；这里若再排除距中线 ≤24px 的线，就会把已经
+        # 对中的真实白光丢掉并开始反向扫视。_glow_line 自身已限定中央带、
+        # 低饱和高亮与最小竖向长度；它是见光后的收口依据。
         return line
+    return None
+
+
+def _recovery_target(frame):
+    """抬头后的环视目标：先白光、后屋顶缺口；None 继续转。"""
+    glow = _current_glow(frame)
+    if glow is not None:
+        return 'glow', glow
+    roof = _roof_point(frame)
+    if roof is not None:
+        return 'roof', roof
     return None
 
 
@@ -671,6 +687,19 @@ class WeeklyReviewModule:
                 task.sleep(.25)
                 roof = _roof_point(capture())
                 if roof is None:
+                    # 抬头不会让镜头自动朝向屋顶缺口。实拍旧 helper 曾在抬头后
+                    # 再转 7311 单位才看见屋顶；只检查一帧就是漏光/漏屋顶的真因。
+                    # 抬着视角继续连续环视；期间先看见白光就停止找屋顶并按光走。
+                    found = native.weekly_scan_for_glow(
+                        guard, lambda: _recovery_target(capture()),
+                        max_units=CLAIM_ROOF_SCAN_UNITS)
+                    if found is not None:
+                        kind, point = found
+                        if kind == 'glow':
+                            glow = point
+                        else:
+                            roof = point
+                if roof is None and glow is None:
                     glow = wait_glow(1.0)
             if glow is None and roof is None:
                 return stop(ModuleStatus.UNCONFIRMED,

@@ -41,7 +41,8 @@ class _FakeGameCase(TestCase):
                                     result_visible=True, result_confirms=True, result_clicks=0,
                                     result_returns_detail=True, claim_return_esc_works=True,
                                     diag_text='', glow=(960, 300), roof=None, turn_reveals=False,
-                                    look_reveals=False, walking=False, during_walk_f=0)
+                                    look_reveals=False, raised_scan_reveals=False,
+                                    walking=False, during_walk_f=0)
         self.window = SimpleNamespace(hwnd=7, visible_monitors=[])
         self.native = SimpleNamespace(
             target=7, size=(1920, 1080), hwnd_window=self.window,
@@ -167,6 +168,14 @@ class _FakeGameCase(TestCase):
     def _weekly_scan_for_glow(self, guard, observe, *, max_units=18000):
         guard()
         self.native.calls.append(('continuous_scan', max_units))
+        if ('look_up',) in self.native.calls:
+            if self.game.raised_scan_reveals == 'roof':
+                self.game.roof = (960, 200)
+            elif self.game.raised_scan_reveals == 'glow':
+                self.game.glow = (960, 300)
+            if self.game.glow is not None or self.game.roof is not None:
+                return observe()
+            return None
         if self.game.glow is not None:
             return observe()
         if self.game.turn_reveals:
@@ -661,7 +670,8 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self._activities('w'), [])
         self.assertEqual(self._activities('f'), [])
         scans = [c for c in self.native.calls if c[0] == 'continuous_scan']
-        self.assertEqual(scans, [('continuous_scan', runner.CLAIM_SCAN_UNITS)])
+        self.assertEqual(scans, [('continuous_scan', runner.CLAIM_SCAN_UNITS),
+                                 ('continuous_scan', runner.CLAIM_ROOF_SCAN_UNITS)])
         self.assertFalse([c for c in self.native.calls if c[0] == 'smooth_turn'])
         self.assertIn(('look_up',), self.native.calls)
 
@@ -732,6 +742,28 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertTrue(self._activities('w'))
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertEqual(self.game.result_clicks, 1)
+        self.assertFalse(self.gateway.journal.has_pending())
+
+    def test_look_up_then_rotates_until_roof_enters_view(self):
+        result = self._run_claim(glow=None, roof=None, raised_scan_reveals='roof')
+        self.assertIs(result.status, ModuleStatus.COMPLETED)
+        scans = [c for c in self.native.calls if c[0] == 'continuous_scan']
+        self.assertEqual(scans, [('continuous_scan', runner.CLAIM_SCAN_UNITS),
+                                 ('continuous_scan', runner.CLAIM_ROOF_SCAN_UNITS)])
+        self.assertIn(('look_up',), self.native.calls)
+        self.assertTrue(self._activities('w'))
+        self.assertEqual(self.game.claim_clicks, 1)
+        self.assertFalse(self.gateway.journal.has_pending())
+
+    def test_look_up_then_rotates_and_stops_on_glow_before_roof(self):
+        result = self._run_claim(glow=None, roof=None, raised_scan_reveals='glow')
+        self.assertIs(result.status, ModuleStatus.COMPLETED)
+        scans = [c for c in self.native.calls if c[0] == 'continuous_scan']
+        self.assertEqual(scans, [('continuous_scan', runner.CLAIM_SCAN_UNITS),
+                                 ('continuous_scan', runner.CLAIM_ROOF_SCAN_UNITS)])
+        self.assertIn(('look_up',), self.native.calls)
+        self.assertTrue(self._activities('w'))
+        self.assertEqual(self.game.claim_clicks, 1)
         self.assertFalse(self.gateway.journal.has_pending())
 
     def test_roof_walk_switches_to_live_glow_bearing_then_resumes_sprint(self):
@@ -916,6 +948,19 @@ class _RealFrameGlowCase(TestCase):
                     self.assertIsNotNone(got)
                     self.assertLessEqual(abs(got[0] - expected[0]), 3)
                     self.assertLessEqual(abs(got[1] - expected[1]), 3)
+
+    def test_centered_live_glow_line_is_not_discarded_while_realigning(self):
+        """04:31 实机：大光团暂未过 _glow_point 门槛，但中央竖线已在 (982,418)。"""
+        with patch.object(runner, '_glow_point', return_value=None), \
+                patch.object(runner, '_glow_line', return_value=(982, 418)):
+            self.assertEqual(runner._current_glow(object()), (982, 418))
+        # 偏轴时仍可供前进中暂停并按光转向；没有线则绝不产生方向。
+        with patch.object(runner, '_glow_point', return_value=None), \
+                patch.object(runner, '_glow_line', return_value=(1250, 410)):
+            self.assertEqual(runner._current_glow(object()), (1250, 410))
+        with patch.object(runner, '_glow_point', return_value=None), \
+                patch.object(runner, '_glow_line', return_value=None):
+            self.assertIsNone(runner._current_glow(object()))
 
     def test_an_unrelated_line_outside_the_orb_box_is_ignored(self):
         """不能像旧版一样只要竖线函数有值就无条件采信（例如把白发当球心）。"""
