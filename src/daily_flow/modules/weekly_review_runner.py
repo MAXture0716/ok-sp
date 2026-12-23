@@ -395,6 +395,86 @@ def _glow_point(frame):
     return int(round(cx)), int(round(cy))
 
 
+# 《永恒与瞬息》的领奖白光（2026-12-24 两轮实拍全景标注，未套用旧副本阈值）。
+# 新副本是冷色小场景，原地一圈始终能看见「∞ + 竖直光柱」；旧 _glow_point 会把
+# 白发、帽子、雪堆、蝴蝶和楼梯高光当目标。这里只取 1920×1080 实拍验证过的
+# 低饱和近白主光团：必须同时有饱和白芯与穿过光团的细竖线，再按最大主光团定位。
+ETERNAL_GLOW_MIN_AREA = 1400
+ETERNAL_GLOW_MIN_WIDTH = 90
+ETERNAL_GLOW_MIN_HEIGHT = 30
+ETERNAL_GLOW_MIN_ASPECT = 1.2
+ETERNAL_GLOW_MIN_P96_COUNT = 40
+ETERNAL_GLOW_MAX_MEAN_SATURATION = 40
+ETERNAL_GLOW_SHAFT_MIN_RUN = 18
+ETERNAL_GLOW_LOST_FRAMES = 3  # 贴近后光幕铺满画面；连续漏检这么多帧就立即停步，不盲冲
+
+
+def _eternal_glow_point(frame):
+    """返回《永恒与瞬息》远处/中等距离领奖白光的像素质心，否则 None。
+
+    仅用于该副本的成品白光。近到整幅画面被光幕盖住时本函数会返回 None，
+    调用方必须停步，不能把过曝画面或角色亮发当成方向。
+    """
+    if getattr(frame, 'dtype', None) is None or getattr(frame, 'shape', None) is None:
+        return None
+    if tuple(frame.shape[:2]) != (1080, 1920) or len(frame.shape) != 3:
+        return None
+    import cv2
+    import numpy as np
+
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    hue, saturation, value = cv2.split(hsv)
+    mask = ((value > 190) & (saturation < 90)
+            & (hue >= 90) & (hue <= 170)).astype(np.uint8)
+    x0, y0, x1, y1 = GLOW_REGION
+    mask[:y0, :] = 0
+    mask[y1:, :] = 0
+    mask[:, :x0] = 0
+    mask[:, x1:] = 0
+    hx0, hy0, hx1, hy1 = GLOW_HUD_EXCLUSION
+    mask[hy0:hy1, hx0:hx1] = 0
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
+    best = None
+    for index in range(1, count):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        width = int(stats[index, cv2.CC_STAT_WIDTH])
+        height = int(stats[index, cv2.CC_STAT_HEIGHT])
+        if (area < ETERNAL_GLOW_MIN_AREA or width < ETERNAL_GLOW_MIN_WIDTH
+                or height < ETERNAL_GLOW_MIN_HEIGHT
+                or width < height * ETERNAL_GLOW_MIN_ASPECT):
+            continue
+        bx = int(stats[index, cv2.CC_STAT_LEFT])
+        by = int(stats[index, cv2.CC_STAT_TOP])
+        member = labels[by:by + height, bx:bx + width] == index
+        values = value[by:by + height, bx:bx + width][member]
+        sats = saturation[by:by + height, bx:bx + width][member]
+        if int(values.max()) < 252 or int((values >= 252).sum()) < ETERNAL_GLOW_MIN_P96_COUNT:
+            continue
+        if float(sats.mean()) >= ETERNAL_GLOW_MAX_MEAN_SATURATION:
+            continue
+        # 白光竖轴必须穿过光团；只测质心两侧窄带，避免把角色长发的竖向
+        # 亮纹或大面积亮背景当光。最长连续长度就是轴亮线的贯穿距离。
+        cx = int(round(float(centroids[index][0])))
+        left = max(0, cx - 12)
+        right = min(1920, cx + 13)
+        shaft = (value[:, left:right] > 225) & (saturation[:, left:right] < 70)
+        longest = 0
+        for column in range(shaft.shape[1]):
+            changed = np.diff(np.concatenate(([0], shaft[:, column], [0])).astype(np.int8))
+            starts = np.flatnonzero(changed == 1)
+            ends = np.flatnonzero(changed == -1)
+            if len(starts):
+                longest = max(longest, int((ends - starts).max()))
+        if longest < ETERNAL_GLOW_SHAFT_MIN_RUN:
+            continue
+        if best is None or area > best[0]:
+            best = (area, int(round(float(centroids[index][0]))),
+                    int(round(float(centroids[index][1]))))
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
 def _roof_point(frame):
     """返回抬头后画面中大块冷色天空（屋顶圆形缺口）的像素质心。
 
@@ -557,11 +637,19 @@ class WeeklyReviewModule:
             except RuntimeError:
                 return False
 
+        def locate_glow(image):
+            # 《永恒与瞬息》用该副本实拍校准的冷白∞主光团；其余副本沿用已经
+            # 实机验收的旧检测与竖轴兜底。两套阈值不混用，避免新场景的帽子、
+            # 白发、雪堆等亮色误报劫持旧副本，也避免旧阈值漏掉新副本白光。
+            if dungeon == DUNGEONS[0]:
+                return _eternal_glow_point(image)
+            return _current_glow(image)
+
         def wait_glow(seconds=1.2):
             """光球进入屏幕后还要一小段加载时间；不要拿第一帧就判没有。"""
             end = monotonic() + seconds
             while True:
-                point = _current_glow(capture())
+                point = locate_glow(capture())
                 if point is not None:
                     return point
                 if monotonic() >= end:
@@ -593,7 +681,7 @@ class WeeklyReviewModule:
             """
             missed = 0
             for _ in range(limit):
-                glow_now = _current_glow(capture())
+                glow_now = locate_glow(capture())
                 if glow_now is None:
                     # 实测有单帧漏检：x=1006 时画面里白光很清晰，但某一帧 _glow_point
                     # 返回 None；不能因此放弃已经到手的对中结果，睡一帧重读。
@@ -634,7 +722,7 @@ class WeeklyReviewModule:
                 task.sleep(.12)
             # 最后一步转到中线时循环恰好用完，不能把这一帧已对中的结果丢掉；
             # 实机 19:21 就是最后一步已经居中却按超时失败退出。
-            final = _current_glow(capture())
+            final = locate_glow(capture())
             return final is not None and abs(final[0] - 960) <= CLAIM_GLOW_CENTER_PX
 
         def aim_roof(limit=CLAIM_ALIGN_TURNS):
@@ -679,14 +767,18 @@ class WeeklyReviewModule:
             # 先找当前视角里的真实白光；看不到不止步，连续按住右键完整
             # 扫一圈（不在每段之间松键，避免一顿一顿地扫视）。一圈仍没有
             # 才抬视角用屋顶圆形缺口兜底。
-            glow = _current_glow(capture())
+            glow = locate_glow(capture())
             roof = None
             if glow is None:
                 glow = native.weekly_scan_for_glow(
-                    guard, lambda: _current_glow(capture()), max_units=CLAIM_SCAN_UNITS)
+                    guard, lambda: locate_glow(capture()), max_units=CLAIM_SCAN_UNITS)
             if glow is None:
                 # 扫描停在终点时主线程可能刚错过末帧；停下后只复核这一帧。
-                glow = _current_glow(capture())
+                glow = locate_glow(capture())
+            if glow is None and dungeon == DUNGEONS[0]:
+                return stop(ModuleStatus.UNCONFIRMED,
+                            '已确认「历练完成」，但《永恒与瞬息》原地连续旋转一圈仍未识别到'
+                            '冷白领奖光点；未向前走、未抬头找屋顶、未按 F，需人工核对。')
             if glow is None:
                 # 整圈都没看到白光（距离太远）：抬头找屋顶圆形缺口。
                 # 屋顶候选不能短路白光扫描；先看白光，抬头后再复核一次白光。
@@ -739,9 +831,11 @@ class WeeklyReviewModule:
         f_error = None
         steer_to = None
         steer_count = 0
+        glow_misses = 0
+        glow_lost_near = False
 
         def tap_f_while_walking():
-            nonlocal panel, f_taps, f_error, steer_to
+            nonlocal panel, f_taps, f_error, steer_to, glow_misses, glow_lost_near
             try:
                 guard()
                 native.activity_tap_during_hold('f', guard)
@@ -758,7 +852,17 @@ class WeeklyReviewModule:
             # 抬头朝屋顶前进只负责“走到能看见白光”。白光在前进途中出现
             # 且偏出中轴时，立即停止前进，先按白光实际方位重新对中；
             # 不再继续沿屋顶盲走。居中的白光不打断连续冲刺。
-            bearing = _current_glow(capture())
+            bearing = locate_glow(capture())
+            if bearing is None and dungeon == DUNGEONS[0]:
+                # 新副本没有远处不加载问题；已经见光并在冲刺中突然连续漏检，
+                # 说明贴近后整幅画面被光幕盖住。不能把 None 当作“继续盲冲”；
+                # 这既避免冲过交互点，也避免在无法判断方向时继续按 F/W。
+                glow_misses += 1
+                if glow_misses >= ETERNAL_GLOW_LOST_FRAMES:
+                    glow_lost_near = True
+                    return True
+            else:
+                glow_misses = 0
             if bearing is not None and abs(bearing[0] - 960) > CLAIM_STEER_OFF_AXIS_PX:
                 steer_to = bearing
                 return True
@@ -783,6 +887,9 @@ class WeeklyReviewModule:
             elapsed = max(0.0, min(hold_seconds, monotonic() - burst_started))
             if panel is not None:
                 walked += elapsed
+                break
+            if glow_lost_near:
+                walked += elapsed if elapsed > .05 else min(remaining, .2)
                 break
             if f_taps == 0 and f_error is not None:
                 raise RuntimeError(f'周本持键前进期间连点 F 失败：{f_error}')
@@ -814,6 +921,12 @@ class WeeklyReviewModule:
             if isinstance(found, ClaimPanel):
                 panel = found
         if panel is None:
+            if glow_lost_near:
+                return stop(ModuleStatus.UNCONFIRMED,
+                            f'已确认「历练完成」并沿白光前进约 {walked:.1f} 秒；贴近后白光铺满'
+                            f'画面，连续 {ETERNAL_GLOW_LOST_FRAMES} 帧无法定位，已立即松开 Shift+W。'
+                            f'持键期间连按 F {f_taps} 次但仍未确认领奖面板；未点击确认、'
+                            '未继续盲走、未发送其他输入，需人工核对。')
             return stop(ModuleStatus.UNCONFIRMED,
                         f'已确认「历练完成」，持续按住 Shift+W 前进约 {walked:.1f} 秒，'
                         f'持键期间连按 F {f_taps} 次，仍未确认领奖面板（标题/说明/按钮文字不完整）；'

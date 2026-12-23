@@ -725,6 +725,69 @@ class WeeklyClaimTests(_FakeGameCase):
                                   -runner.CLAIM_OCCLUSION_STEP_UNITS])
         self.assertFalse([c for c in self.native.calls if c[0] == 'turn'])
 
+    def test_eternal_claim_uses_its_own_glow_detector_not_the_old_one(self):
+        """新副本用实拍校准的∞光团；不能退回会误认白发/雪堆的旧检测。"""
+        self.game.title = wr.DUNGEONS[0]
+        self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
+        self.game.glow = (1200, 460)
+        old = Mock(side_effect=AssertionError('old glow detector used for eternal'))
+
+        def moving(_frame):
+            turned = sum(c[1] for c in self.native.calls if c[0] == 'smooth_turn')
+            return (1200 - turned * .7, 460)
+
+        with patch.object(runner, '_eternal_glow_point',
+                          side_effect=moving), \
+                patch.object(runner, '_glow_point', old):
+            result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.COMPLETED)
+        old.assert_not_called()
+        # 与旧流程同一套平滑对中：240px×1.5=360单位，再真实W+Shift+F。
+        self.assertEqual([c[1] for c in self.native.calls if c[0] == 'smooth_turn'], [360])
+        self.assertTrue(self._activities('w'))
+        self.assertTrue(self._activities('f'))
+        self.assertEqual(self.game.claim_clicks, 1)
+
+    def test_eternal_misses_one_circle_stops_without_look_up_walk_or_f(self):
+        """小场景一圈仍看不见就停手；新副本不抬视角、不找屋顶、不前进不按F。"""
+        self.game.title = wr.DUNGEONS[0]
+        self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
+        roof = Mock(side_effect=AssertionError('roof lookup used for eternal'))
+        with patch.object(runner, '_eternal_glow_point', return_value=None), \
+                patch.object(runner, '_roof_point', roof):
+            result = self._run_claim(glow=None, roof=None)
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('《永恒与瞬息》', result.note)
+        self.assertIn('旋转一圈', result.note)
+        self.assertEqual([c for c in self.native.calls if c == ('continuous_scan',
+                                                                runner.CLAIM_SCAN_UNITS)],
+                         [('continuous_scan', runner.CLAIM_SCAN_UNITS)])
+        self.assertFalse([c for c in self.native.calls if c[0] == 'look_up'])
+        self.assertFalse(self._activities('w'))
+        self.assertFalse(self._activities('f'))
+        self.assertEqual(self.game.walked, 0.0)
+        self.assertEqual(self.game.claim_clicks, 0)
+        roof.assert_not_called()
+
+    def test_eternal_glow_lost_inside_veil_stops_immediately_not_blind_sprint(self):
+        """已见光后贴近至铺满画面：连续3个采样无能定位便停步，不冲满6秒。"""
+        self.game.title = wr.DUNGEONS[0]
+        self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
+
+        def lost_near(_frame):
+            return (960, 460) if self.game.walked < .5 else None
+
+        with patch.object(runner, '_eternal_glow_point', side_effect=lost_near):
+            result = self._run_claim(glow=None, roof=None, prompt_at=5.0)
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('连续 3 帧无法定位', result.note)
+        self.assertIn('已立即松开 Shift+W', result.note)
+        self.assertGreaterEqual(self.game.walked, .5)
+        self.assertLess(self.game.walked, .8)
+        self.assertEqual(self.game.state, 'victory')
+        self.assertEqual(self.game.claim_clicks, 0)
+        self.assertFalse(self.gateway.journal.has_pending())
+
     def test_roof_opening_fallback_aligns_and_approaches_when_glow_is_not_visible(self):
         result = self._run_claim(glow=None, roof=(960, 200), prompt_at=2.0)
         self.assertIs(result.status, ModuleStatus.COMPLETED)
