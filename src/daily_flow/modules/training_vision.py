@@ -20,6 +20,9 @@ class Scene:
     retry_label_cost: int | None = None
     # 屏边提示只用于判断转动后是否有变化，不作为画内标记、距离或交互依据。
     reward_edge: tuple | None = field(default=None, compare=False)
+    # 一键日常战后可见的奖励星芒（只读观测，compare=False 不改变旧 Scene 相等/缓存规则）。
+    reward_star: tuple | None = field(default=None, compare=False)
+    reward_star_checked: bool = field(default=False, compare=False)
 
 
 def _read(task, frame, region):

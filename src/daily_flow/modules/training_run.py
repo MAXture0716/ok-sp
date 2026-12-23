@@ -1437,14 +1437,153 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         return '无入场前精力基线或未授权，战斗已停止，未领取或放弃奖励'
     reward = True
     reward_routes = {'reward_walk','reward_adjacent','reward_prompt',*TURNS}
+
+    def star_reward(initial):
+        """一键日常战后：认白星、只用既有 training_turn 对中、一次长按冲刺。
+
+        白星优先；白星在高亮背景里识别不清时，允许用已确认的画内宝箱图标
+        位置作辅助瞄准。屏边图标只给单向引路。图标不直接触发领取或按 F。
+        不发送右键拖动，不改独立历练入口。所有实际领奖仍由外层原有精力
+        读数、ActionPlan、回执与结果核验完成。
+        """
+        from time import monotonic as clock
+        center_tol = 105       # 画内可见即可出发；偏离过大先转向，不从边缘斜跑
+        turn_cap = 20          # 每次转向后都重新观察白星；不对同一帧重复发键
+        walk_seconds = 6.0     # 驱动单次物理长按上限；中途弹窗压暗只提前松开，不拆段
+        f_period = .10         # 长按期间固定节拍 F，不把 OCR 或截图判断放在点击间隙
+        dark_mean = 55.0       # 领奖面板压暗整屏；释放后仍由 sample 做正式分型
+        current = initial
+        turns = 0
+        attempts = 0
+        guide_turns = 0
+        guide_attempts = 0
+        guide_direction = None
+        while True:
+            guard()
+            check_budget()
+            if current.page in ('reward_prompt', 'single', 'double', 'result'):
+                return current
+            point = current.reward_star
+            source = '白星'
+            if point is None and current.reward_marker is not None:
+                # 经用户明确授权：距离近/强光下白星难辨时，画内已确认的宝箱图标
+                # 可辅助定位（二者同处奖励区域）。它只提供屏幕坐标，不代表可领取。
+                point = current.reward_marker
+                source = '宝箱图标辅助'
+            if point is None:
+                # 屏边宝箱图标只用于引路：告诉镜头往哪边转。绝不把屏边图标
+                # 坐标当作画内落点、对中点或前进目标，也不把图标当可领取证据。
+                page = current.page
+                icon_x = current.reward_edge[0] if current.reward_edge is not None else None
+                # 方向只在第一次取得，此后一路同向找完这一圈。旧识别会在转动时把
+                # 同一图标报成 left/right/adjacent 交替，逐帧听它会原地来回摆头。
+                if guide_direction is None:
+                    if page.startswith('reward_right') or (icon_x is not None and icon_x >= 960):
+                        guide_direction = 'right_far'
+                    else:
+                        guide_direction = 'left_far'
+                guide = guide_direction
+                if guide_turns >= 72:
+                    raise RuntimeError('已单向寻找一圈（72 次实际转向），仍未观察到蓝白星芒；未前进、未按 F')
+                if guide_attempts >= 84:
+                    raise RuntimeError(f'白星引路尝试 {guide_attempts} 次仅转 {guide_turns} 次，未观察到蓝白星芒，停止输入')
+                outcome = native.training_turn(guide, check_budget)
+                guide_attempts += 1
+                if outcome == 'turned':
+                    guide_turns += 1
+                elif outcome not in ('recentered', 'edge_retry'):
+                    raise RuntimeError(f'白星引路转向未执行（{outcome}），停止输入')
+                task.info_set('历练星芒 引路', f'屏内未见白星；锁定单向 {guide}（当前宝箱方向页 {page} 仅参考）无右键 尝试{guide_attempts} → {outcome}；已转{guide_turns}/72')
+                task.sleep(.08)
+                current = sample(True)
+                continue
+            dx = point[0] - 960
+            if abs(dx) <= center_tol:
+                break
+            if attempts >= turn_cap + 3:
+                raise RuntimeError(f'白星对中尝试 {attempts} 次后仍无法前进（已转 {turns} 次），停止输入')
+            if turns >= turn_cap:
+                raise RuntimeError(f'白星对中 {turns} 次后仍在 x={point[0]:.0f}（dx={dx:+.0f}），停止转向')
+            direction = 'right_small' if dx > 0 else 'left_small'
+            outcome = native.training_turn(direction, check_budget)
+            attempts += 1
+            if outcome == 'turned':
+                turns += 1
+            elif outcome not in ('recentered', 'edge_retry'):
+                raise RuntimeError(f'白星对中转向未执行（{outcome}），停止输入')
+            # recentered 只把光标挪到可行起点，并没有转视角；下一帧重新认星再转。
+            # edge_retry 同理未发送位移。二者都不能算转向，更不能据此说完成或继续前进。
+            task.info_set('历练星芒', f'{source} x={point[0]:.0f}, dx={dx:+.0f}；无右键 {direction} 尝试{attempts} → {outcome}；已转{turns}/{turn_cap}')
+            task.sleep(.12)
+            current = sample(True)
+        task.info_set('历练星芒', f'已对中：{source} x={point[0]:.0f}（容差±{center_tol}px），转向{turns}次；一次长按 W+Shift 并全程连点 F')
+        taps = [0]
+        darkened = [False]
+        next_f = [0.0]
+        next_check = [0.0]
+
+        def tap_f_while_walking():
+            # 与周本同型：真正按住 W+Shift，只独立点 F；触觉式连点不等待 OCR。
+            now = clock()
+            if now < next_f[0]:
+                return False
+            guard()
+            native.activity_tap_during_hold('f', check_budget)
+            taps[0] += 1
+            next_f[0] = clock() + f_period
+            if clock() < next_check[0]:
+                return False
+            next_check[0] = clock() + .06
+            raw = task.next_frame()
+            if raw is None:
+                return False
+            try:
+                mean = float(raw[:1080, :1920, :3].mean())
+            except (AttributeError, TypeError, ValueError):
+                return False
+            if mean < dark_mean:
+                darkened[0] = True
+                return True
+            return False
+
+        walk_started = clock()
+        native.activity_keys(('w', 'shift'), walk_seconds, check_budget,
+                             release_when=tap_f_while_walking)
+        walked = max(0.0, min(walk_seconds, clock() - walk_started))
+        task.info_set('历练星芒', f'冲刺一段已释放：{walked:.2f} 秒，全程连点 F {taps[0]} 次，{"弹窗压暗提前松开" if darkened[0] else "到 6 秒上限松开"}')
+        if darkened[0]:
+            task.sleep(.35)  # 仅等淡入结束；正式页面分类走下方 sample，不猜到账
+        until = clock() + 8.0
+        last = None
+        while clock() < until:
+            guard()
+            check_budget()
+            seen = sample(True)
+            last = seen.page
+            if seen.page in ('single', 'double', 'result'):
+                return seen
+            if seen.page == 'reward_prompt':
+                return seen
+            if seen.page in ('reward_walk', 'reward_adjacent') and not darkened[0]:
+                # 仍在可移动的战后世界且前推未产生面板：不在同一场里自动拆成第二段盲冲。
+                raise RuntimeError(f'一次 {walked:.1f} 秒长按后仍在战后移动页，F 连点 {taps[0]} 次；未确认领奖页，未重复按 F 或领取')
+            task.sleep(.10)
+        raise RuntimeError(f'白星对中并冲刺 {walked:.1f} 秒后未确认领奖页；连点 F {taps[0]} 次，最后页面 {last}，未提交领取')
+
     view = wait(reward_routes | search_pages, 14,
                 reason='未确认战后大世界或奖励指引，未转动或领奖', prompt_first=True)
-    if view.page in search_pages:
-        search.open_round('战后未见奖励标记')
-        view = search_reward(view, reward_routes, 'right', initial=True)
-    view = approach(view, 'reward_walk', 'reward_prompt')
-    send(view, True)
-    view = wait({'single','double'})
+    if auto_rate and view.reward_star_checked:
+        view = star_reward(view)
+        if view.page == 'reward_prompt':
+            send(view, True)
+            view = wait({'single','double'})
+    else:
+        if view.page in search_pages:
+            search.open_round('战后未见奖励标记')
+            view = search_reward(view, reward_routes, 'right', initial=True)
+        view = approach(view, 'reward_walk', 'reward_prompt')
+        send(view, True)
+        view = wait({'single','double'})
     if view.energy is None:
         return '领奖页未读清当前精力，未提交领取'
     if not auto_rate:
@@ -1531,7 +1670,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     return '历练成功，已显示双倍奖励并退出。未核对库存或剩余精力'
 
 
-def open_session(task, native, lease, *, target, settings, navigable=False):
+def open_session(task, native, lease, *, target, settings, navigable=False, auto_rate=False):
     """一次连续挑战的取帧与守卫。settings() 在设置变化时抛出；队列每项各开一次，识别与守卫不复制。
 
     返回的 sample(reward=False, *, leaving=False)：leaving 只供独立队列在每次换副本（含第 1 项）的导航阶段使用，
@@ -1598,6 +1737,10 @@ def open_session(task, native, lease, *, target, settings, navigable=False):
         view = recognize(frame, task, hit, reward, target, edge_hit=edge_hit if reward else None,
                          marker_evidence=evidence, near_hint=near_hint, glow=glow if reward else None,
                          bright_key=bright_key if reward else None)
+        if reward and auto_rate and view.page not in {'single', 'double', 'result'}:
+            from src.daily_flow.modules.training_reward_star import daily_star_point
+            star = daily_star_point(frame)
+            view = replace(view, reward_star=star, reward_star_checked=True)
         if (reward and view.page in ('reward_walk','reward_adjacent') and view.reward_marker is not None
                 and not view.reward_recovered):
             near_hint = view.reward_marker
@@ -1645,7 +1788,7 @@ def run_training(task, native, lease, journal, prepare=None, *, target=EXERCISE,
 
     # 与拆分前相同的顺序：先取总超时和模板集，再读策略。
     session = open_session(task, native, lease, target=target, settings=settings,
-                           navigable=prepare is not None)
+                           navigable=prepare is not None, auto_rate=auto_rate)
     original_rate = cost(task)
     original_allow = authorized(task)
     policy = RunPolicy.read(task, daily=direct_only)
