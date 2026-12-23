@@ -50,6 +50,7 @@ class _FakeGameCase(TestCase):
             activity_keys=self._activity_keys, training_turn=self._training_turn,
             activity_tap_during_hold=self._activity_tap_during_hold,
             weekly_scan_turn=self._weekly_scan_turn,
+            weekly_scan_for_glow=self._weekly_scan_for_glow,
             weekly_look_up=self._weekly_look_up)
         self.task.executor.interaction = SimpleNamespace(foreground_input=Mock(return_value=self.native))
         self.task.executor.method = SimpleNamespace(hwnd_window=self.window)
@@ -162,6 +163,16 @@ class _FakeGameCase(TestCase):
         if self.game.turn_reveals:
             self.game.glow = (960, 300)
         return 'turned'
+
+    def _weekly_scan_for_glow(self, guard, observe, *, max_units=18000):
+        guard()
+        self.native.calls.append(('continuous_scan', max_units))
+        if self.game.glow is not None:
+            return observe()
+        if self.game.turn_reveals:
+            self.game.glow = (960, 300)
+            return observe()
+        return None
 
     def _weekly_look_up(self, guard):
         guard()
@@ -649,17 +660,18 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self.game.walked, 0.0)
         self.assertEqual(self._activities('w'), [])
         self.assertEqual(self._activities('f'), [])
-        turns = [c for c in self.native.calls if c[0] == 'smooth_turn']
-        self.assertEqual(len(turns), runner.CLAIM_SCAN_TURNS)
-        self.assertTrue(all(c[1] == 600 for c in turns))
+        scans = [c for c in self.native.calls if c[0] == 'continuous_scan']
+        self.assertEqual(scans, [('continuous_scan', runner.CLAIM_SCAN_UNITS)])
+        self.assertFalse([c for c in self.native.calls if c[0] == 'smooth_turn'])
         self.assertIn(('look_up',), self.native.calls)
 
     def test_scan_turns_to_reveal_glow_then_aligns_and_approaches(self):
         result = self._run_claim(glow=None, roof=None, turn_reveals=True)
         self.assertIs(result.status, ModuleStatus.COMPLETED)
-        turns = [c for c in self.native.calls if c[0] == 'smooth_turn']
-        self.assertTrue(turns)
-        self.assertTrue(all(c[1] == 600 for c in turns))
+        scans = [c for c in self.native.calls if c[0] == 'continuous_scan']
+        self.assertEqual(scans, [('continuous_scan', runner.CLAIM_SCAN_UNITS)])
+        self.assertFalse([c for c in self.native.calls if c[0] == 'smooth_turn'])
+        self.assertNotIn(('look_up',), self.native.calls)
         self.assertTrue(self._activities('w'))
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertEqual(self.game.result_clicks, 1)
@@ -718,6 +730,29 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertIn(('look_up',), self.native.calls)
         self.assertIn('已领取周本奖励', result.note)
         self.assertTrue(self._activities('w'))
+        self.assertEqual(self.game.claim_clicks, 1)
+        self.assertEqual(self.game.result_clicks, 1)
+        self.assertFalse(self.gateway.journal.has_pending())
+
+    def test_roof_walk_switches_to_live_glow_bearing_then_resumes_sprint(self):
+        """朝屋顶前进只负责接近；白光出现且偏轴就停步按白光校正后继续。"""
+        def bearing(_frame):
+            if self.game.state != 'victory' or self.game.walked < .8:
+                return None
+            turned = sum(c[1] for c in self.native.calls if c[0] == 'smooth_turn')
+            return (1400 - turned * .7, 300)
+
+        with patch.object(runner, '_current_glow', side_effect=bearing):
+            result = self._run_claim(glow=None, roof=(960, 200), prompt_at=2.2)
+        self.assertIs(result.status, ModuleStatus.COMPLETED)
+        self.assertIn('已领取周本奖励', result.note)
+        self.assertEqual([c[1] for c in self.native.calls if c[0] == 'smooth_turn'],
+                         [660])
+        walks = self._activities('w')
+        self.assertEqual(len(walks), 2)
+        self.assertEqual(walks[0][1], ('w', 'shift'))
+        self.assertEqual(walks[1][1], ('w', 'shift'))
+        self.assertLess(walks[1][2], runner.CLAIM_WALK_SECONDS)
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertEqual(self.game.result_clicks, 1)
         self.assertFalse(self.gateway.journal.has_pending())

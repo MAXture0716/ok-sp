@@ -86,6 +86,8 @@ CLAIM_POINT = (1133, 762)  # 面板底部右侧「领取奖励」（1708x961 截
 CLAIM_WALK_SECONDS = 6.0  # activity_keys 的长按 W 上限是 6 秒；多段由 CLAIM_APPROACH_BURSTS 控制
 CLAIM_ROOF_WALK_SECONDS = 6.0
 CLAIM_APPROACH_BURSTS = 8  # 最多 8 段连续 W；每段看见白光偏出中轴就立即松开重对中
+CLAIM_SCAN_UNITS = 18000  # 连续按住右键完整扫一圈的鼠标位移预算（与实机 helper 相同）
+CLAIM_STEER_OFF_AXIS_PX = 55  # 前进中白光仍可见但偏出中轴超过此值：先停步按白光重对中
 # 扫描必须是小步闭环：实拍 500 单位约 1/24 圈，24 步才覆盖整圈；
 # right_far=1500 的跨步会直接跳漏光球可见区，不能拿它充当“原地一圈”。
 CLAIM_SCAN_TURNS = 28
@@ -425,6 +427,17 @@ def _roof_point(frame):
     return int(round(centroids[best[1]][0])), int(round(centroids[best[1]][1]))
 
 
+def _current_glow(frame):
+    """前进中找回白光的当前方位：完整亮核优先，远/半挡时取已验证的中央亮线。"""
+    point = _glow_point(frame)
+    if point is not None:
+        return point
+    line = _glow_line(frame)
+    if line is not None and 24 < abs(line[0] - 960) <= 900:
+        return line
+    return None
+
+
 @dataclass(frozen=True)
 class ClaimPanel:
     """领奖面板上读到的当前精力与精力消耗；None 表示该字段没读清。"""
@@ -524,7 +537,7 @@ class WeeklyReviewModule:
             """光球进入屏幕后还要一小段加载时间；不要拿第一帧就判没有。"""
             end = monotonic() + seconds
             while True:
-                point = _glow_point(capture())
+                point = _current_glow(capture())
                 if point is not None:
                     return point
                 if monotonic() >= end:
@@ -556,7 +569,7 @@ class WeeklyReviewModule:
             """
             missed = 0
             for _ in range(limit):
-                glow_now = _glow_point(capture())
+                glow_now = _current_glow(capture())
                 if glow_now is None:
                     # 实测有单帧漏检：x=1006 时画面里白光很清晰，但某一帧 _glow_point
                     # 返回 None；不能因此放弃已经到手的对中结果，睡一帧重读。
@@ -597,7 +610,7 @@ class WeeklyReviewModule:
                 task.sleep(.12)
             # 最后一步转到中线时循环恰好用完，不能把这一帧已对中的结果丢掉；
             # 实机 19:21 就是最后一步已经居中却按超时失败退出。
-            final = _glow_point(capture())
+            final = _current_glow(capture())
             return final is not None and abs(final[0] - 960) <= CLAIM_GLOW_CENTER_PX
 
         def aim_roof(limit=CLAIM_ALIGN_TURNS):
@@ -639,22 +652,20 @@ class WeeklyReviewModule:
         walked = 0.0
         walk_limit = CLAIM_WALK_SECONDS
         if not prompt_found:
-            # 先找当前视角里的真实白光；看不到不止步，水平转一圈逐帧找。
-            glow = _glow_point(capture())
+            # 先找当前视角里的真实白光；看不到不止步，连续按住右键完整
+            # 扫一圈（不在每段之间松键，避免一顿一顿地扫视）。一圈仍没有
+            # 才抬视角用屋顶圆形缺口兜底。
+            glow = _current_glow(capture())
             roof = None
             if glow is None:
-                for _ in range(CLAIM_SCAN_TURNS):
-                    guard()
-                    # 实机 22:19：分片转向已能跑通；但用户明确要真正连续的转动。
-                    # 与手动验证一致的 RightDown + 每 6ms 20 单位，共 600 单位。
-                    native.weekly_scan_turn(guard)
-                    task.sleep(.18)
-                    glow = wait_glow(1.0)
-                    if glow is not None:
-                        break
+                glow = native.weekly_scan_for_glow(
+                    guard, lambda: _current_glow(capture()), max_units=CLAIM_SCAN_UNITS)
             if glow is None:
-                # 整圈都没看到白光，再抬头用屋顶圆形缺口兜底；
-                # 屋顶候选不能短路白光扫描（此前误把墙面当缺口，原地卡死）。
+                # 扫描停在终点时主线程可能刚错过末帧；停下后只复核这一帧。
+                glow = _current_glow(capture())
+            if glow is None:
+                # 整圈都没看到白光（距离太远）：抬头找屋顶圆形缺口。
+                # 屋顶候选不能短路白光扫描；先看白光，抬头后再复核一次白光。
                 guard()
                 native.weekly_look_up(guard)
                 task.sleep(.25)
@@ -663,7 +674,7 @@ class WeeklyReviewModule:
                     glow = wait_glow(1.0)
             if glow is None and roof is None:
                 return stop(ModuleStatus.UNCONFIRMED,
-                            '已确认「历练完成」，但抬头后及原地旋转一圈内既未识别到屋顶圆形缺口，'
+                            '已确认「历练完成」，但原地连续旋转一圈及抬头后既未识别到屋顶圆形缺口，'
                             '也未找到白色领奖光点；未向前走、未按 F、未发送其他输入，需人工核对。')
             if glow is not None:
                 if not aim_glow():
@@ -689,9 +700,11 @@ class WeeklyReviewModule:
         panel = None
         f_taps = 0
         f_error = None
+        steer_to = None
+        steer_count = 0
 
         def tap_f_while_walking():
-            nonlocal panel, f_taps, f_error
+            nonlocal panel, f_taps, f_error, steer_to
             try:
                 guard()
                 native.activity_tap_during_hold('f', guard)
@@ -705,13 +718,42 @@ class WeeklyReviewModule:
             if isinstance(found, ClaimPanel):
                 panel = found
                 return True
+            # 抬头朝屋顶前进只负责“走到能看见白光”。白光在前进途中出现
+            # 且偏出中轴时，立即停止前进，先按白光实际方位重新对中；
+            # 不再继续沿屋顶盲走。居中的白光不打断连续冲刺。
+            bearing = _current_glow(capture())
+            if bearing is not None and abs(bearing[0] - 960) > CLAIM_STEER_OFF_AXIS_PX:
+                steer_to = bearing
+                return True
             return False
 
         # 从起步就开始连点 F；每次回调本身包含 F 持键与面板读取，因此频率约为
         # 每次 F/OCR 的耗时，不会在 5ms 轮询中空转刷键。
-        native.activity_keys(('w', 'shift'), walk_limit, guard,
-                             release_when=tap_f_while_walking)
-        walked = walk_limit
+        walked = 0.0
+        while walked < walk_limit - .05 and steer_count < CLAIM_APPROACH_BURSTS:
+            steer_to = None
+            remaining = max(.05, walk_limit - walked)
+            burst_started = monotonic()
+            native.activity_keys(('w', 'shift'), remaining, guard,
+                                 release_when=tap_f_while_walking)
+            elapsed = max(0.0, min(remaining, monotonic() - burst_started))
+            if panel is not None:
+                walked += elapsed
+                break
+            if steer_to is None:
+                # 整段持键自然跑满剩余时间；没有偏轴白光就不做任何额外转向。
+                walked = min(walk_limit, walked + (elapsed if elapsed > .05 else remaining))
+                break
+            # 实机按墙钟累计已走时间；纯 Fake 没有耗时，用名义小段推进预算。
+            walked += elapsed if elapsed > .05 else min(remaining, .2)
+            if f_taps == 0 and f_error is not None:
+                raise RuntimeError(f'周本持键前进期间连点 F 失败：{f_error}')
+            if not aim_glow():
+                return stop(ModuleStatus.UNCONFIRMED,
+                            f'前进约 {walked:.1f} 秒后看见白色领奖光点偏出屏幕中线，'
+                            f'但未能重新对准（已校正 {steer_count} 次）；'
+                            '未继续盲走、未按 F 领取、未发送其他输入，需人工核对。')
+            steer_count += 1
         if panel is None and f_taps == 0 and f_error is not None:
             raise RuntimeError(f'周本持键前进期间连点 F 失败：{f_error}')
 

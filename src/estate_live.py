@@ -2,11 +2,13 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import threading
 import time
 
 import psutil
 import pywintypes
 import win32api
+import win32con
 import win32gui
 import win32process
 import win32security
@@ -23,6 +25,53 @@ from src.resolution import client_point, scale_point, supported_size, unsupporte
 # 失焦时仍按着这些键或鼠标，视为用户主动操作（如 Alt+Tab、点别处），不自动继续。
 # 不含骑术、咖啡自己按住的 W/A/D/Shift/空格。
 MANUAL_KEYS = (1, 2, 4, 17, 18, 27, 91, 92)
+
+# 周本战后白光扫描：一次按住右键连续走完整圈。旧实机 helper 已证明 1 单位
+# 的小步、按时钟配速 1166.67 单位/秒能让识别线程并行取帧而画面仍连续平滑；
+# 不能拆成“转一段、停下等识别、再转下一段”。鼠标到右边界前微松回中，是同一
+# 连续转动里的回中动作，不等待识别。
+WEEKLY_SCAN_SPEED = 1166.67
+WEEKLY_SCAN_MAX_UNITS = 18000
+WEEKLY_SCAN_START_X = 40
+WEEKLY_SCAN_RECENTER_X = 1880
+
+
+def _weekly_scan_rotate(*, guard, max_units, start_pos, recenter_x, stop_event,
+                        state, emit, cursor_pos, move_cursor, clock=time.perf_counter,
+                        yield_thread=time.sleep):
+    """连续右键扫描的纯输入循环；由 LiveInput 的鼠标线程调用，便于单测。"""
+    down = False
+    try:
+        emit(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+        down = True
+        last_emit = clock()
+        while state['moved'] < max_units and not stop_event.is_set():
+            now = clock()
+            due = int((now - last_emit) * WEEKLY_SCAN_SPEED)
+            if due < 1:
+                # 不固定 sleep；让识别线程取得 GIL，下一轮按真实流逝时间补齐。
+                yield_thread(0)
+                continue
+            guard()
+            step = min(due, 20, max_units - state['moved'])
+            emit(win32con.MOUSEEVENTF_MOVE, step, 0, 0, 0)
+            state['moved'] += step
+            last_emit += step / WEEKLY_SCAN_SPEED
+            if cursor_pos()[0] >= recenter_x:
+                # 与旧实机 helper 相同：回中不等待，识别线程仍在并行取帧。
+                emit(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+                down = False
+                move_cursor(start_pos)
+                if tuple(cursor_pos()) != tuple(start_pos):
+                    raise RuntimeError('周本连续扫描鼠标回中失败，已停止转动')
+                guard()
+                if stop_event.is_set():
+                    break
+                emit(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+                down = True
+    finally:
+        if down:
+            emit(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
 
 
 class AspectMismatch(RuntimeError):
@@ -433,6 +482,77 @@ class LiveInput(PynputInteraction):
         guard()
         time.sleep(.12)
         return 'turned'
+
+    def weekly_scan_for_glow(self, guard, observe, *, max_units=WEEKLY_SCAN_MAX_UNITS):
+        """原地连续转一整圈找白光；取帧/识别在调用线程，鼠标在独立线程同步连续走。
+
+        旧实机 helper 的做法：一次 RIGHTDOWN 后按时钟配速连续发相对位移，直到
+        ``observe`` 返回非 None 或走满 ``max_units``；不能每转 600 单位就松手、
+        等待识别再转下一段。每个事件前仍执行生产 guard，异常或完成都在 finally
+        释放右键，鼠标线程的错误原样抛给调用方。回中只发生在鼠标抵达右边界时。
+        """
+        if not supported_size(self.size):
+            raise RuntimeError('周本连续扫描尺寸不明')
+        if (not callable(observe) or not isinstance(max_units, int)
+                or not 0 < max_units <= WEEKLY_SCAN_MAX_UNITS):
+            raise RuntimeError('周本连续扫描参数无效')
+        w, h = self.size
+        row = h // 2
+        start = (round(WEEKLY_SCAN_START_X * w / 1920), row)
+        right = round(WEEKLY_SCAN_RECENTER_X * w / 1920)
+        start_screen = win32gui.ClientToScreen(self.target, start)
+        recenter_screen_x = win32gui.ClientToScreen(self.target, (right, row))[0]
+        self.point = None
+        guard()
+        self._wait_keys_clear(guard)
+        self.move(*start)
+        time.sleep(.05)
+        if (self.capture.hwnd_window is not self.hwnd_window
+                or win32gui.WindowFromPoint(start_screen) != self.target):
+            raise RuntimeError('周本连续扫描起点被遮挡，未调整视角')
+        if win32gui.GetCursorPos() != start_screen:
+            raise RuntimeError('周本连续扫描鼠标未到起点，未调整视角')
+        guard()
+        stop_event = threading.Event()
+        state = {'moved': 0}
+        worker_error = [None]
+
+        def rotate():
+            try:
+                _weekly_scan_rotate(
+                    guard=guard, max_units=max_units, start_pos=start_screen,
+                    recenter_x=recenter_screen_x, stop_event=stop_event, state=state,
+                    emit=win32api.mouse_event, cursor_pos=win32gui.GetCursorPos,
+                    move_cursor=win32api.SetCursorPos)
+            except BaseException as exc:  # 原样交回调用线程，含 F10/失焦/输入错误
+                worker_error[0] = exc
+                stop_event.set()
+
+        rotator = threading.Thread(target=rotate, name='ok-sp-weekly-smooth-scan', daemon=True)
+        rotator.start()
+        point = None
+        observer_error = None
+        try:
+            while rotator.is_alive() and not stop_event.is_set():
+                point = observe()
+                if point is not None:
+                    stop_event.set()
+                    break
+        except BaseException as exc:
+            observer_error = exc
+        finally:
+            stop_event.set()
+            rotator.join(timeout=1.0)
+        if rotator.is_alive():
+            # stop_event 已置位，再等待一个短窗口；仍不退出则强制松开并报告错误。
+            rotator.join(timeout=.5)
+            win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+            raise RuntimeError('周本连续扫描线程未按时停止，已松开右键')
+        if worker_error[0] is not None:
+            raise worker_error[0]
+        if observer_error is not None:
+            raise observer_error
+        return point
 
     def weekly_look_up(self, guard):
         """周本战后稍抬视角：两次共约 1400 像素；仍能看见地板和屋顶缺口，不把镜头抬到只见天花板。"""
