@@ -33,6 +33,8 @@ class _FakeGameCase(TestCase):
 
     def setUp(self):
         self.task, _ = load_task()
+        # 长按循环里的单调时钟；每轮前进50ms，用于验证 F 不依赖 OCR 的真实节拍。
+        self.clock = [0.0]
         self.game = SimpleNamespace(state='world', title=wr.DUNGEONS[1], remaining=2, limit=3,
                                     stage='三阶',
                                     f2_works=True, mode='all',
@@ -117,18 +119,22 @@ class _FakeGameCase(TestCase):
                 self.game.during_walk_f += 1
             if self.game.state == 'victory' and self.game.prompt and self.game.f_works:
                 self.game.state = 'exhausted' if self.game.f_exhausts else 'panel'
+                # 实机中弹窗一出现就全屏压暗，场景里的白光不再可见。
+                self.game.glow = None
         elif tuple(keys) in (('w',), ('w', 'shift')):
             self.game.walking = True
             try:
                 remaining = seconds
-                while remaining > 0:
-                    step = min(.05, remaining)
-                    remaining -= step
-                    self.game.walked += step
-                    if self.game.state == 'victory' and self.game.walked >= self.game.prompt_at:
-                        self.game.prompt = True
-                    if release_when is not None and release_when():
-                        break
+                with patch.object(runner, 'monotonic', side_effect=lambda: self.clock[0]):
+                    while remaining > 0:
+                        step = min(.05, remaining)
+                        remaining -= step
+                        self.clock[0] += step
+                        self.game.walked += step
+                        if self.game.state == 'victory' and self.game.walked >= self.game.prompt_at:
+                            self.game.prompt = True
+                        if release_when is not None and release_when():
+                            break
             finally:
                 self.game.walking = False
 
@@ -140,6 +146,7 @@ class _FakeGameCase(TestCase):
                 self.game.during_walk_f += 1
             if self.game.state == 'victory' and self.game.prompt and self.game.f_works:
                 self.game.state = 'exhausted' if self.game.f_exhausts else 'panel'
+                self.game.glow = None
 
     def _escape(self, guard):
         guard()
@@ -217,8 +224,6 @@ class _FakeGameCase(TestCase):
         if state == 'victory':
             if tuple(region) == runner.VICTORY_REGION:
                 return self._words('历练完成')
-            if tuple(region) == runner.PROMPT_REGION and self.game.prompt:
-                return self._words('[F] 领取奖励')
         if state == 'panel':
             if tuple(region) == runner.PANEL_TITLE_REGION:
                 return self._words('领取奖励')
@@ -562,12 +567,13 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self.game.result_clicks, 1)
         self.assertEqual(self._confirm_clicks(),
                          [('click', 'weekly_claim_confirm', runner.CLAIM_POINT)])
-        # 只按一次冲刺长键（W+Shift）；F 在 W+Shift 仍按住时连点，面板出现后一起松开。
+        # 只按一次冲刺长键（W+Shift）；F 在 W+Shift 仍按住时全程连点。
+        # 弹窗压暗后不是 OCR 通知停手：连续8拍纯轮廓见不到光才停，给足 F 次数。
         walks = self._activities('w')
         self.assertEqual(len(walks), 1)
         self.assertEqual(walks[0][2], runner.CLAIM_WALK_SECONDS)
         self.assertGreaterEqual(self.game.walked, self.game.prompt_at)
-        self.assertLess(self.game.walked, self.game.prompt_at + .1)
+        self.assertLess(self.game.walked, self.game.prompt_at + 1.1)
         presses = self._activities('f')
         self.assertGreater(len(presses), 1)
         self.assertEqual(self.game.during_walk_f, len(presses))
@@ -663,10 +669,14 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(walks[0][2], runner.CLAIM_WALK_SECONDS)
         self.assertGreater(len(self._activities('f')), 1)
         self.assertEqual(self.game.during_walk_f, len(self._activities('f')))
-        # 沿用自动战斗“卡平A”的修复：每次 F 松开后等满120ms再允许重按。
-        self.assertEqual(runner.CLAIM_F_REPRESS_SECONDS, .12)
-        self.assertEqual(sleeps.count(runner.CLAIM_F_REPRESS_SECONDS),
-                         len(self._activities('f')))
+        # 用户实测五连击起始间隔109–141ms；纯按键热路径取100ms周期，更快且给容错次数。
+        self.assertEqual(runner.CLAIM_F_TAP_PERIOD_SECONDS, .10)
+        presses = self._activities('f')
+        self.assertGreaterEqual(len(presses), 30)
+        self.assertTrue(all(call[2] == .06 for call in presses))
+        # OCR 只在长持全部结束后的复核里调用，不插入任何一次 F 点按之间。
+        self.assertFalse([c for c in self.native.calls if c[0] == 'click'
+                          and c[1].startswith('weekly_claim')][:-1])
         self.assertEqual(self.game.claim_clicks, 0)
         self.assertFalse(self.gateway.journal.has_pending())
 
@@ -779,7 +789,7 @@ class WeeklyClaimTests(_FakeGameCase):
         roof.assert_not_called()
 
     def test_eternal_glow_lost_inside_veil_stops_immediately_not_blind_sprint(self):
-        """已见光后贴近至铺满画面：连续3个采样无能定位便停步，不冲满6秒。"""
+        """已见光后贴近至铺满画面：连续8个采样无能定位便停步，不冲满6秒。"""
         self.game.title = wr.DUNGEONS[0]
         self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
 
@@ -789,10 +799,10 @@ class WeeklyClaimTests(_FakeGameCase):
         with patch.object(runner, '_eternal_glow_point', side_effect=lost_near):
             result = self._run_claim(glow=None, roof=None, prompt_at=5.0)
         self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
-        self.assertIn('连续 3 帧无法定位', result.note)
+        self.assertIn('连续 8 帧无法定位', result.note)
         self.assertIn('已立即松开 Shift+W', result.note)
         self.assertGreaterEqual(self.game.walked, .5)
-        self.assertLess(self.game.walked, .8)
+        self.assertLess(self.game.walked, 1.5)
         self.assertEqual(self.game.state, 'victory')
         self.assertEqual(self.game.claim_clicks, 0)
         self.assertFalse(self.gateway.journal.has_pending())
@@ -803,6 +813,8 @@ class WeeklyClaimTests(_FakeGameCase):
         self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
         self.game.f_exhausts = True
         def moving(_frame):
+            if self.game.state != 'victory':
+                return None
             turned = sum(c[1] for c in self.native.calls if c[0] == 'smooth_turn')
             return (1600 - turned * .7, 460)
 
@@ -812,18 +824,43 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertIn('可获取奖励次数已达上限', result.note)
         self.assertIn('不能证明领取成功', result.note)
         self.assertEqual(self.game.state, 'exhausted')
-        self.assertEqual(len(self._activities('f')), 1)
         self.assertEqual(self._activities('w')[0][2], 6.0)
         presses = self._activities('f')
-        self.assertEqual(len(presses), 1)
-        # 初始对中允许转视角；F 打开耗尽提示之后必须一个输入也不再发。
-        last_f = self.native.calls.index(presses[0])
+        # 耗尽提示不是靠 OCR 才停：按F后还留8拍轮廓漏检宽限，约0.8s内连点到8下。
+        self.assertGreaterEqual(len(presses), 6)
+        self.assertLessEqual(len(presses), 12)
+        self.assertEqual(self.game.during_walk_f, len(presses))
+        # 宽限期满必须立即松W+Shift停手；最后一拍F之后不得再发任何输入或点击。
+        last_f = max(index for index, call in enumerate(self.native.calls)
+                     if call == presses[-1])
         self.assertEqual(self.native.calls[last_f + 1:], [])
         self.assertFalse([c for c in self.native.calls if c[0] == 'click'
                           and c[1].startswith('weekly_claim')])
         self.assertEqual(self.game.claim_clicks, 0)
         self.assertEqual(self.game.result_clicks, 0)
         self.assertFalse(self.gateway.journal.has_pending())
+
+    def test_eternal_f_exhausted_stops_even_if_stale_glow_bearing_triggers_release(self):
+        """实机回归：第二段F已开耗尽提示，但按键后的旧帧仍报偏轴；松键后必须先识破提示，绝不追光。"""
+        self.game.title = wr.DUNGEONS[0]
+        self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
+        self.game.f_exhausts = True
+
+        def stale_after_f(_frame):
+            # F 已打开耗尽提示，但这一拍按键后的画面仍是提示淡入前的偏轴白光。
+            if self.game.state == 'exhausted':
+                return (430, 450)
+            return (960, 450)
+
+        with patch.object(runner, '_eternal_glow_point', side_effect=stale_after_f):
+            result = self._run_claim(glow=None, roof=None, prompt=True, prompt_at=.3)
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('可获取奖励次数已达上限', result.note)
+        self.assertEqual(self.game.state, 'exhausted')
+        self.assertEqual(len(self._activities('f')), 1)
+        self.assertFalse([c for c in self.native.calls if c[0] in ('smooth_turn', 'training_turn')])
+        self.assertEqual(self.game.claim_clicks, 0)
+        self.assertEqual(self.game.result_clicks, 0)
 
     def test_roof_opening_fallback_aligns_and_approaches_when_glow_is_not_visible(self):
         result = self._run_claim(glow=None, roof=(960, 200), prompt_at=2.0)
@@ -832,7 +869,8 @@ class WeeklyClaimTests(_FakeGameCase):
         walks = self._activities('w')
         self.assertTrue(walks)
         self.assertGreaterEqual(self.game.walked, 2.0)
-        self.assertLess(self.game.walked, 2.1)
+        # 旧副本无光只靠屋顶起步时没有轮廓可判暗场，保持连点到长持结束后OCR。
+        self.assertGreater(len(self._activities('f')), 30)
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertEqual(self.game.result_clicks, 1)
         self.assertFalse(self.gateway.journal.has_pending())
@@ -908,7 +946,7 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(walks[0], ('activity', ('w', 'shift'), 6.0))
         self.assertEqual(walks[1], ('activity', ('w', 'shift'), 6.0))
         self.assertGreaterEqual(self.game.walked, 6.3)
-        self.assertLess(self.game.walked, 6.4)
+        self.assertLess(self.game.walked, 7.2)
         # 居中白光只继续冲刺，不为了对准而停下转向。
         self.assertFalse([c for c in self.native.calls if c[0] == 'smooth_turn'])
         self.assertEqual(self.game.claim_clicks, 1)

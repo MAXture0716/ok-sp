@@ -71,7 +71,6 @@ STAGE_TITLE_REGION = (1400, 60, 1900, 160)  # 详情页右上「告别与焚毁�
 
 # 战后领奖（离线用实机截图 08/09/10 核对过 OCR 区域；自动流程尚未实机闭环）。
 VICTORY_REGION = (45, 238, 390, 315)   # 击杀 Boss 后左上角「历练完成」
-PROMPT_REGION = (876, 486, 1270, 656)  # 靠近光球后屏幕中央的「[F] 领取奖励」提示
 PANEL_TITLE_REGION = (450, 250, 760, 335)
 PANEL_DESC_REGION = (530, 340, 1080, 405)
 PANEL_ROW_REGION = (560, 440, 960, 535)
@@ -141,7 +140,10 @@ CLAIM_VICTORY_FRAMES = 14
 CLAIM_PROMPT_FRAMES = 12
 CLAIM_PANEL_FRAMES = 10
 CLAIM_F_TRIES = 20
-CLAIM_F_REPRESS_SECONDS = .12  # 与自动战斗普攻一致：松开后至少留120ms，避免游戏吞掉重按
+# 实机用户示范（2026-12-24 05:26）：W+Shift 不松，F 连续按下间隔
+# 109/125/109/141ms，按住约31-63ms，5次内就打开提示。这里以按下时刻为节拍，
+# 每100ms一点；绝不在连点回路里截图、OCR或等待界面文字。
+CLAIM_F_TAP_PERIOD_SECONDS = .10
 CLAIM_DEADLINE_SECONDS = 90  # 战斗控制器有自己的超时；战后领奖阶段单独计时，不挤占导航的 120 秒
 CLAIM_CLOSE_FRAMES = 12
 # 实机 23:24 已确认：点击「领取奖励」后面板消失，出现「历练成功 / 获得」结算页；
@@ -257,10 +259,6 @@ def _compact_text(text):
 
 def _victory_visible(task, frame):
     return '历练完成' in _joined(task, frame, VICTORY_REGION)
-
-
-def _prompt_visible(task, frame):
-    return '领取奖励' in _joined(task, frame, PROMPT_REGION)
 
 
 def _selected_stage(task, frame):
@@ -407,7 +405,7 @@ ETERNAL_GLOW_MIN_ASPECT = 1.2
 ETERNAL_GLOW_MIN_P96_COUNT = 40
 ETERNAL_GLOW_MAX_MEAN_SATURATION = 40
 ETERNAL_GLOW_SHAFT_MIN_RUN = 18
-ETERNAL_GLOW_LOST_FRAMES = 3  # 贴近后光幕铺满画面；连续漏检这么多帧就立即停步，不盲冲
+ETERNAL_GLOW_LOST_FRAMES = 8  # 连点后的宽容窗口；连续八拍纯轮廓漏检才停步，不盲冲
 
 
 def _eternal_glow_point(frame):
@@ -644,12 +642,6 @@ class WeeklyReviewModule:
         # 战斗结束位置不固定，不能假定角色面向光球；先看当前视野里有没有光点，
         # 没有就原地环视一圈。只有看见光点并对准中线后才允许前进。屋顶缺口导航
         # 作为下一步兜底，本轮没有验证前不盲走。
-        def prompt_now():
-            try:
-                return _prompt_visible(task, capture())
-            except RuntimeError:
-                return False
-
         def locate_glow(image):
             # 《永恒与瞬息》用该副本实拍校准的冷白∞主光团；其余副本沿用已经
             # 实机验收的旧检测与竖轴兜底。两套阈值不混用，避免新场景的帽子、
@@ -773,69 +765,67 @@ class WeeklyReviewModule:
 
         # 实机 21:25 的 F20 失败说明 OCR 可能提前/误报「领取奖励」；提示文字
         # 不能作为跳过白光对准或开始前进的门槛。始终先找光球并对中。
-        prompt_found = False
+        # 不再在走路前用 OCR 识别「领取奖励」提示：对准白光后就直接 W+Shift+纯连点 F。
         walked = 0.0
         walk_limit = CLAIM_WALK_SECONDS
-        if not prompt_found:
-            # 先找当前视角里的真实白光；看不到不止步，连续按住右键完整
-            # 扫一圈（不在每段之间松键，避免一顿一顿地扫视）。一圈仍没有
-            # 才抬视角用屋顶圆形缺口兜底。
+        # 先找当前视角里的真实白光；看不到不止步，连续按住右键完整
+        # 扫一圈（不在每段之间松键，避免一顿一顿地扫视）。一圈仍没有
+        # 才抬视角用屋顶圆形缺口兜底。
+        glow = locate_glow(capture())
+        roof = None
+        if glow is None:
+            glow = native.weekly_scan_for_glow(
+                guard, lambda: locate_glow(capture()), max_units=CLAIM_SCAN_UNITS)
+        if glow is None:
+            # 扫描停在终点时主线程可能刚错过末帧；停下后只复核这一帧。
             glow = locate_glow(capture())
-            roof = None
-            if glow is None:
-                glow = native.weekly_scan_for_glow(
-                    guard, lambda: locate_glow(capture()), max_units=CLAIM_SCAN_UNITS)
-            if glow is None:
-                # 扫描停在终点时主线程可能刚错过末帧；停下后只复核这一帧。
-                glow = locate_glow(capture())
-            if glow is None and dungeon == DUNGEONS[0]:
+        if glow is None and dungeon == DUNGEONS[0]:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        '已确认「历练完成」，但《永恒与瞬息》原地连续旋转一圈仍未识别到'
+                        '冷白领奖光点；未向前走、未抬头找屋顶、未按 F，需人工核对。')
+        if glow is None:
+            # 整圈都没看到白光（距离太远）：抬头找屋顶圆形缺口。
+            # 屋顶候选不能短路白光扫描；先看白光，抬头后再复核一次白光。
+            guard()
+            native.weekly_look_up(guard)
+            task.sleep(.25)
+            roof = _roof_point(capture())
+            if roof is None:
+                # 抬头不会让镜头自动朝向屋顶缺口。实拍旧 helper 曾在抬头后
+                # 再转 7311 单位才看见屋顶；只检查一帧就是漏光/漏屋顶的真因。
+                # 抬着视角继续连续环视；期间先看见白光就停止找屋顶并按光走。
+                found = native.weekly_scan_for_glow(
+                    guard, lambda: _recovery_target(capture()),
+                    max_units=CLAIM_ROOF_SCAN_UNITS)
+                if found is not None:
+                    kind, point = found
+                    if kind == 'glow':
+                        glow = point
+                    else:
+                        roof = point
+            if roof is None and glow is None:
+                glow = wait_glow(1.0)
+        if glow is None and roof is None:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        '已确认「历练完成」，但原地连续旋转一圈及抬头后既未识别到屋顶圆形缺口，'
+                        '也未找到白色领奖光点；未向前走、未按 F、未发送其他输入，需人工核对。')
+        if glow is not None:
+            if not aim_glow():
                 return stop(ModuleStatus.UNCONFIRMED,
-                            '已确认「历练完成」，但《永恒与瞬息》原地连续旋转一圈仍未识别到'
-                            '冷白领奖光点；未向前走、未抬头找屋顶、未按 F，需人工核对。')
-            if glow is None:
-                # 整圈都没看到白光（距离太远）：抬头找屋顶圆形缺口。
-                # 屋顶候选不能短路白光扫描；先看白光，抬头后再复核一次白光。
-                guard()
-                native.weekly_look_up(guard)
-                task.sleep(.25)
-                roof = _roof_point(capture())
-                if roof is None:
-                    # 抬头不会让镜头自动朝向屋顶缺口。实拍旧 helper 曾在抬头后
-                    # 再转 7311 单位才看见屋顶；只检查一帧就是漏光/漏屋顶的真因。
-                    # 抬着视角继续连续环视；期间先看见白光就停止找屋顶并按光走。
-                    found = native.weekly_scan_for_glow(
-                        guard, lambda: _recovery_target(capture()),
-                        max_units=CLAIM_ROOF_SCAN_UNITS)
-                    if found is not None:
-                        kind, point = found
-                        if kind == 'glow':
-                            glow = point
-                        else:
-                            roof = point
-                if roof is None and glow is None:
-                    glow = wait_glow(1.0)
-            if glow is None and roof is None:
+                            '已确认「历练完成」并看见白色领奖光点，但未能把它稳定对准到屏幕中线；'
+                            '未向前走、未按 F、未发送其他输入，需人工核对。')
+        elif roof is not None:
+            walk_limit = CLAIM_ROOF_WALK_SECONDS
+            if not aim_roof():
                 return stop(ModuleStatus.UNCONFIRMED,
-                            '已确认「历练完成」，但原地连续旋转一圈及抬头后既未识别到屋顶圆形缺口，'
-                            '也未找到白色领奖光点；未向前走、未按 F、未发送其他输入，需人工核对。')
-            if glow is not None:
-                if not aim_glow():
-                    return stop(ModuleStatus.UNCONFIRMED,
-                                '已确认「历练完成」并看见白色领奖光点，但未能把它稳定对准到屏幕中线；'
-                                '未向前走、未按 F、未发送其他输入，需人工核对。')
-            elif roof is not None:
-                walk_limit = CLAIM_ROOF_WALK_SECONDS
-                if not aim_roof():
-                    return stop(ModuleStatus.UNCONFIRMED,
-                                '已确认「历练完成」并识别到屋顶圆形缺口，但未能把缺口中心稳定对准屏幕中线；'
-                                '未向前走、未按 F、未发送其他输入，需人工核对。')
-            prompt_found = prompt_now()
-
+                            '已确认「历练完成」并识别到屋顶圆形缺口，但未能把缺口中心稳定对准屏幕中线；'
+                            '未向前走、未按 F、未发送其他输入，需人工核对。')
         # ---- 8.3.1 对中后 W+Shift 一直按住冲刺，持键期间连点 F，出现面板才松键 ----
-        # 用户明确要求：W 和 Shift 都是持续加速，不能为了按 F 松开或分段停下。
+        # 用户明确要求：Shift 默认一直物理按住，兼容“按住”和“切换”两种设置。
         # release_when 在 activity_keys 的持键循环内被调用；这里在 W+Shift 仍持有
-        # 的情况下做一次 0.06 秒的 F 点按，然后立即读领奖面板。读到了就让回调返回
-        # True，外层 _hold_keys 随即统一松开 W+Shift；在此之前不松、不改方向。
+        # 的情况下做一次0.06秒的 F 点按，然后只做白光轮廓校验，绝不做 OCR。
+        # 只有白光偏轴需要重对中或连续8拍找不到光时才返回True，由外层统一松开
+        # W+Shift。OCR 只在完全松键停手之后复核一次，绝不参与连点或变速。
         # 不能用 activity_keys(('f',))：其 _wait_keys_clear 会把本模块正按着的
         # W+Shift 当成手动输入而拒绝。activity_tap_during_hold 只跳过这一项检查，
         # 仍逐次执行 guard，并用 hold_keys 的 ExitStack 保证异常时也释放 F。
@@ -846,52 +836,77 @@ class WeeklyReviewModule:
         steer_count = 0
         glow_misses = 0
         glow_lost_near = False
+        glow_seen = False
         exhausted_notice = False
+        next_f_at = 0.0
 
         def tap_f_while_walking():
-            nonlocal panel, f_taps, f_error, steer_to, glow_misses, glow_lost_near
-            nonlocal exhausted_notice
+            nonlocal panel, f_taps, f_error, steer_to, glow_misses, glow_lost_near, glow_seen
+            nonlocal exhausted_notice, next_f_at
+            # release_when 每 5ms 被调用一次，但 F 必须按自己的固定节拍走。
+            # 上一次回调若还没有到下一拍，立刻返回，不截屏也不做任何 OCR。
+            now = monotonic()
+            if now < next_f_at:
+                return False
             try:
                 guard()
+                tap_started = monotonic()
                 native.activity_tap_during_hold('f', guard)
                 f_taps += 1
-                # 不能松键 35ms 就重按 F：沿用自动战斗防吞键的 120ms 下限。
-                # 这段等待也给界面淡入留时间；实机 35ms 时耗尽提示文字尚未显示。
-                task.sleep(CLAIM_F_REPRESS_SECONDS)
+                # 从按下到下一次按下为一个节拍；activity tap 自身已按满60ms并松开。
+                # 这里只排时间，不 sleep、不读屏，回调返回后由 W+Shift 的持键循环
+                # 在 5ms 粒度上等到下一拍，因此连点不会被视觉耗时吞掉。
+                next_f_at = tap_started + CLAIM_F_TAP_PERIOD_SECONDS
                 guard()
                 after_f = capture()
-                found = _claim_panel(task, after_f)
-                if isinstance(found, ClaimPanel):
-                    panel = found
-                    return True
-                if _claim_exhausted_notice(task, after_f):
-                    # F 已打开耗尽提示：立刻释放 Shift+W，不再把它当作路上白光去校向。
-                    exhausted_notice = True
-                    return True
             except RuntimeError as error:
                 f_error = str(error)
                 return False
-            # 抬头朝屋顶前进只负责“走到能看见白光”。白光在前进途中出现
-            # 且偏出中轴时，立即停止前进，先按白光实际方位重新对中；
-            # 不再继续沿屋顶盲走。居中的白光不打断连续冲刺。
+            # 只做非 OCR 的冷白领奖光轮廓校验，用于前进中的方向校正/贴光停手。
+            # 不在这里识别「领取奖励」选项，不等待弹窗文字，也不在连点间插 OCR。
             bearing = locate_glow(after_f)
-            if bearing is None and dungeon == DUNGEONS[0]:
-                # 新副本没有远处不加载问题；已经见光并在冲刺中突然连续漏检，
-                # 说明贴近后整幅画面被光幕盖住。不能把 None 当作“继续盲冲”；
-                # 这既避免冲过交互点，也避免在无法判断方向时继续按 F/W。
+            if bearing is not None:
+                glow_seen = True
+                glow_misses = 0
+            elif glow_seen or dungeon == DUNGEONS[0]:
+                # 已经见光并在冲刺中突然连续漏检，通常是贴近后被光幕盖住，
+                # 或 F 已打开全屏压暗的弹窗。两种情况都不再盲冲：连续8拍纯轮廓
+                # 漏检才松 W+Shift，留更多连点机会；停手后才做一次文字核对。还没见光的远距离屋顶
+                # 接近阶段不计数，否则会把正常尚未加载的白光误判成贴光停手。
                 glow_misses += 1
                 if glow_misses >= ETERNAL_GLOW_LOST_FRAMES:
                     glow_lost_near = True
                     return True
-            else:
-                glow_misses = 0
             if bearing is not None and abs(bearing[0] - 960) > CLAIM_STEER_OFF_AXIS_PX:
                 steer_to = bearing
                 return True
             return False
 
-        # 从起步就开始连点 F；每次回调本身包含 F 持键与面板读取，因此频率约为
-        # 每次 F/OCR 的耗时，不会在 5ms 轮询中空转刷键。
+        def inspect_after_release():
+            """OCR only after W+Shift and F are all released; never inside the tap loop."""
+            nonlocal panel, exhausted_notice
+            if panel is not None or exhausted_notice or f_taps == 0:
+                return
+            # 按键已全部松开。留一点淡入时间，避免刚按下首个 F 就因偏轴释放时
+            # 把仍在过渡的弹窗漏掉，然后继续去追已经消失的白光。
+            task.sleep(.12)
+            try:
+                released_frame = capture()
+            except RuntimeError:
+                return
+            try:
+                found = _claim_panel(task, released_frame)
+            except RuntimeError:
+                found = None
+            if isinstance(found, ClaimPanel):
+                panel = found
+                return
+            try:
+                exhausted_notice = _claim_exhausted_notice(task, released_frame)
+            except RuntimeError:
+                exhausted_notice = False
+
+        # 从起步就开始按固定节拍连点 F；回调中只有按键与白光轮廓 CV，无 OCR。
         walked = 0.0
         bursts = 0
         while walked < walk_limit - .05 and steer_count < CLAIM_APPROACH_BURSTS:
@@ -907,6 +922,9 @@ class WeeklyReviewModule:
             native.activity_keys(('w', 'shift'), hold_seconds, guard,
                                  release_when=tap_f_while_walking)
             elapsed = max(0.0, min(hold_seconds, monotonic() - burst_started))
+            # F 可能在本段已经打开面板/耗尽提示；不论本段为何释放，先停手核对。
+            # 这一步只在 activity_keys 返回、所有按键已释放之后执行。
+            inspect_after_release()
             if panel is not None:
                 walked += elapsed
                 break
@@ -936,22 +954,31 @@ class WeeklyReviewModule:
         if panel is None and f_taps == 0 and f_error is not None:
             raise RuntimeError(f'周本持键前进期间连点 F 失败：{f_error}')
 
-        if exhausted_notice:
-            return stop(ModuleStatus.UNCONFIRMED,
-                        f'已确认「历练完成」，按住 Shift+W 接近并连按 F {f_taps} 次；'
-                        '按 F 后出现「可获取奖励次数已达上限，暂无法获取奖励」提示。'
-                        '这只能证明到达了领奖交互点，不能证明领取成功；已立即松开移动键，'
-                        '未继续校向、未点击任何按钮、未发送其他输入，需人工核对。')
-
-        # 最后一次 F 的回执可能稍晚一帧；松键后只复核一次面板，不额外走路或点击。
-        if panel is None:
+        # 连点回路完全结束后才做这一次 OCR：区分真正的领奖确认面板与耗尽提示。
+        # 它不参与按 F 的节奏，也不会在弹窗淡入期间触发任何额外移动/转向/按键。
+        if panel is None and not exhausted_notice:
             task.sleep(.06)
             try:
-                found = _claim_panel(task, capture())
+                released_frame = capture()
+            except RuntimeError:
+                released_frame = None
+            try:
+                found = _claim_panel(task, released_frame) if released_frame is not None else None
             except RuntimeError:
                 found = None
             if isinstance(found, ClaimPanel):
                 panel = found
+            elif released_frame is not None:
+                try:
+                    exhausted_notice = _claim_exhausted_notice(task, released_frame)
+                except RuntimeError:
+                    exhausted_notice = False
+        if exhausted_notice:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'已确认「历练完成」，按住 Shift+W 接近并连按 F {f_taps} 次；'
+                        '按 F 后出现「可获取奖励次数已达上限，暂无法获取奖励」提示。'
+                        '这只能证明到达了领奖交互点，不能证明领取成功；已松开移动键、'
+                        '已停止连点、未点击任何按钮、未发送其他输入，需人工核对。')
         if panel is None:
             if glow_lost_near:
                 return stop(ModuleStatus.UNCONFIRMED,
