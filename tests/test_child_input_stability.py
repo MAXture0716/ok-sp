@@ -10,6 +10,7 @@ from unittest.mock import patch
 from src import child_session_runtime as rt
 from src.estate_run import BONUS, ESC
 from tests.child_agent_fakes import FakeAgentClient
+from tests.child_title_fakes import CONFIRM, enter
 
 HAS_OK = importlib.util.find_spec('ok') is not None
 
@@ -315,10 +316,7 @@ class ChildReleaseTests(unittest.TestCase):
         adapter, client, _ = self.make()
         client.hooks['click'] = lambda: client.state['down'].append(1)
         client.refused = {'click': 1, 'mouse_up': 99}
-        with patch.object(rt, '_task_needs_title_entry', return_value=True), \
-                patch.object(rt, '_title_entry_snapshot', return_value=True):
-            with self.assertRaisesRegex(RuntimeError, '标题画面点击失败'):
-                rt.ensure_title_entered(adapter, SimpleNamespace(next_frame=object))
+        self.assertRaises(rt.InputUnclear, enter, adapter, CONFIRM)
         self.assertEqual(client.state['down'], [1])
         client.refused = {}
         adapter.foreground_input()

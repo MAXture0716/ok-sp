@@ -443,6 +443,9 @@ class LiveInputClassificationTests(unittest.TestCase):
         self.state = dict(foreground=42, keys=set(), cursor=(110, 60), under=42, minimized=False,
                           size=(1920, 1080), pid=7, path='C:\\Game\\SilverPalaceClient-Win64-Shipping.exe')
         self.live = load_live(self.state)
+        ok = patch.dict(sys.modules, ok=SimpleNamespace(og=SimpleNamespace(device_manager=None)))  # 默认启动，没有子会话
+        ok.start()
+        self.addCleanup(ok.stop)
         self.selected = self.live.Window.identify(42)
         self.driver = object.__new__(self.live.LiveInput)
         self.driver.target, self.driver.point = 42, (10, 10)

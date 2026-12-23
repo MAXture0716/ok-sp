@@ -37,8 +37,10 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(config['windows']['start_exe'])
         self.assertFalse(config['custom_tasks'])
         self.assertFalse(config['mcp']['enabled'])
-        self.assertEqual(config['trigger_tasks'], [['src.tasks.FramePumpTask', 'FramePumpTask']])
-        # 普通手动任务按首屏顺序；独立地产入口已移除，周本为单独手动入口。
+        self.assertEqual(config['trigger_tasks'], [['src.tasks.FramePumpTask', 'FramePumpTask'],
+                                                   ['src.tasks.AssistTask', 'CombatAssist'],
+                                                   ['src.tasks.AssistTask', 'StoryAssist']])
+        # #142：普通手动任务只有六项，按首屏顺序；独立地产入口已移除。
         self.assertEqual(config['onetime_tasks'], [
             ['src.tasks.DailyUnifiedTask', 'DailyUnifiedTask'],
             ['src.tasks.CombatTask', 'CombatTask'],

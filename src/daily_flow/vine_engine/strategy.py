@@ -105,6 +105,7 @@ def draw(cards,st,goal,score):
         maximum=0
         for size in range(min(5,len(hand)),0,-1):
             for combo in combinations(hand,size):
+                if advise.five_alike(combo):continue
                 maximum=max(maximum,value(combo))
                 if maximum>=goal:return goal
         return maximum

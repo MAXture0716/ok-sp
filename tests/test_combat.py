@@ -43,6 +43,57 @@ class CombatReadTests(unittest.TestCase):
         self.assertEqual(result['page'], 'settlement')
         self.assertFalse(result['ultimate_ready'] or result['skill_ready'])
 
+    def test_untimed_fight_needs_red_swords_and_the_whole_combat_hud(self):
+        import cv2
+        from src.daily_flow.modules import fight_icon
+        self.markers.remove('clock')
+        icon = fight_icon._image('sp_auto_fight_icon_1920x1080_38_258.png', cv2.IMREAD_COLOR)
+        self.image[:] = 60
+        self.image[258:258+icon.shape[0], 38:38+icon.shape[1]] = icon
+        self.assertEqual(self.detect()['page'], 'unknown')  # 单独战斗任务不受影响
+        self.player = Player(untimed=True)
+        result = self.detect()
+        self.assertEqual((result['page'], result['timed']), ('combat', False))
+        for absent in ('e_key', 'shift'):
+            self.markers.remove(absent)
+            self.assertEqual(self.detect()['page'], 'unknown')
+            self.markers.add(absent)
+        self.image[258:258+icon.shape[0], 38:38+icon.shape[1]] = icon[..., ::-1]  # 同形状但不是红色
+        self.assertEqual(self.detect()['page'], 'unknown')
+
+    def test_equal_kill_count_stops_the_fight_before_the_swords_fade(self):
+        import cv2
+        from src.daily_flow.modules import fight_icon
+        icon = fight_icon._image('sp_auto_fight_icon_1920x1080_38_258.png', cv2.IMREAD_COLOR)
+        slash = fight_icon._image('sp_auto_fight_slash_1920x1080_234_260.png', cv2.IMREAD_GRAYSCALE)
+        self.markers.remove('clock')
+        self.player = Player(untimed=True)
+        def draw(left, right):
+            self.image[:] = 60
+            self.image[258:258+icon.shape[0], 38:38+icon.shape[1]] = icon
+            self.image[260:285, 234:245] = slash[..., None]
+            for text, x in ((left, 224), (right, 244)):
+                cv2.putText(self.image, text, (x, 279), cv2.FONT_HERSHEY_SIMPLEX, .55, (235, 235, 235), 2)
+        for left, right, page in (('0', '2', 'combat'), ('1', '2', 'combat'), ('3', '5', 'combat'),
+                                  ('1', '4', 'combat'), ('3', '8', 'combat'), ('2', '2', 'cleared'),
+                                  ('5', '5', 'cleared'), ('0', '3', 'combat')):
+            draw(left, right)
+            with self.subTest(left+'/'+right):
+                self.assertEqual(self.detect()['page'], page)
+        draw('2', '2')
+        self.image[260:285, 234:245] = 60  # 斜杠看不清就不判断
+        self.assertEqual(self.detect()['page'], 'combat')
+
+    def test_simple_mode_mark_is_read_by_strokes_on_any_background(self):
+        import cv2
+        from src.daily_flow.modules import fight_icon
+        mark = fight_icon._image('sp_auto_fight_simple_1920x1080_1814_497.png', cv2.IMREAD_GRAYSCALE)
+        for ground in (20, 90, 140):
+            self.image[:] = ground
+            self.assertFalse(fight_icon.simple_mode(self.image))
+            self.image[497:522, 1814:1914] = np.clip(ground+mark.astype(int), 0, 255)[..., None]
+            self.assertTrue(fight_icon.simple_mode(self.image))
+
     def draw_lights(self):
         x, y = 1694+self.dx, 975
         yy, xx = np.ogrid[-45:46, -45:46]

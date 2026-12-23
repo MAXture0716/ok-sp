@@ -13,6 +13,7 @@ from src.config import GAME_CLASS, GAME_EXE, GAME_TITLE_RE
 # 整个文件都在验证 Windows 窗口绑定与 OK 启动控制器：
 # main.main() 与 src.windows / src.estate_live 导入时就需要 pywin32、psutil 和 OK 运行库。
 if sys.platform == 'win32':
+    import numpy as np
     from ok import og
     from src import estate_live as live, windows
 
@@ -82,7 +83,8 @@ class GameDeviceStartTest(unittest.TestCase):
         )
         manager = SimpleNamespace(
             config={}, hwnd_window=SimpleNamespace(hwnd=42, pos_valid=True, width=1280, height=720),
-            capture_method=object(), do_refresh=Mock(),
+            capture_method=SimpleNamespace(get_frame=lambda busy_wait=0: np.zeros((720, 1280, 3), np.uint8)),
+            do_refresh=Mock(),
         )
         self.manager = manager
         self.lock = Mock()
@@ -95,6 +97,10 @@ class GameDeviceStartTest(unittest.TestCase):
         self.wgc = self.enterContext(patch.object(windows, '_capture_ready', return_value=True))
         self.dispatch = self.enterContext(patch.object(windows.os, 'startfile'))
         self.request = self.enterContext(patch('src.game_start.request_start', return_value='已请求启动'))
+        # 启动器的识别和点击见 test_launcher_start；这里不得枚举真实桌面的窗口。
+        self.play = SimpleNamespace(already_open=Mock(return_value=False), poll=Mock(return_value=None),
+                                    reason='没有发现启动器', hint=None)
+        self.make_play = self.enterContext(patch('src.game_start.LauncherPlay', return_value=self.play))
         self.f10 = self.enterContext(patch.object(windows, '_f10_pressed', return_value=False))
         self.events = self.enterContext(patch('ok.core.events.communicate')).starting_emulator.emit
 
@@ -226,15 +232,12 @@ class GameDeviceStartTest(unittest.TestCase):
         self.lock.unlock.assert_called_once_with()
 
     def test_start_wait_uses_official_play_without_skipping_wgc(self):
-        launcher = Path('D:/Games/SilverPalaceLauncherCN/Launcher.exe')
         self.visible.side_effect = lambda: self.game if self.now >= 1.0 else None
         self.wgc.side_effect = lambda *args: self.now >= 1.75
-        with patch('src.game_start.native_launcher', return_value=launcher), \
-             patch('src.game_start.LauncherPlay') as play:
-            play.return_value.poll.side_effect = ['invoked', None, None, None]
-            self.assertTrue(windows._start_game_device(self.ctrl))
-            play.assert_called_once_with(launcher)
-            self.assertEqual(play.return_value.poll.call_count, 4)
+        self.play.poll.side_effect = ['invoked', None, None, None]
+        self.assertTrue(windows._start_game_device(self.ctrl))
+        self.make_play.assert_called_once()
+        self.assertEqual(self.play.poll.call_count, 4)
         self.ctrl.check_device_error.assert_called_once_with()
         self.assertGreaterEqual(self.now, 1.75)
 
@@ -265,11 +268,8 @@ class GameDeviceStartTest(unittest.TestCase):
 
     def test_f10_held_before_start_cancels_pending_tasks_without_launching(self):
         self.f10.return_value = True
-        launcher = Path('D:/Games/SilverPalaceLauncherCN/Launcher.exe')
-        with patch('src.game_start.native_launcher', return_value=launcher), \
-             patch('src.game_start.LauncherPlay') as play:
-            self.assertFalse(windows._start_game_device(self.ctrl))
-            play.assert_not_called()
+        self.assertFalse(windows._start_game_device(self.ctrl))
+        self.make_play.assert_not_called()
         self.request.assert_not_called()
         self.dispatch.assert_not_called()
         self.lock.tryLock.assert_not_called()
@@ -277,9 +277,7 @@ class GameDeviceStartTest(unittest.TestCase):
         self.ctrl.cancel_start.assert_called_once_with()
 
     def test_f10_after_launch_request_cancels_before_official_launcher_poll(self):
-        launcher = Path('D:/Games/SilverPalaceLauncherCN/Launcher.exe')
         self.visible.return_value = None
-        self.manager.config = {'pc_full_path': str(launcher.parent / 'Silver Palace' / 'SilverPalace.exe')}
         pressed = {'value': False}
 
         def launch(*_args, **_kwargs):
@@ -288,11 +286,9 @@ class GameDeviceStartTest(unittest.TestCase):
 
         self.request.side_effect = launch
         self.f10.side_effect = lambda: pressed['value']
-        with patch('src.game_start.native_launcher', return_value=launcher), \
-             patch('src.game_start.LauncherPlay') as play:
-            self.assertFalse(windows._start_game_device(self.ctrl))
-            play.assert_called_once_with(launcher)
-            play.return_value.poll.assert_not_called()
+        self.assertFalse(windows._start_game_device(self.ctrl))
+        self.make_play.assert_called_once()
+        self.play.poll.assert_not_called()
         self.request.assert_called_once()
         self.ctrl.check_device_error.assert_not_called()
         self.ctrl.cancel_start.assert_called_once_with()

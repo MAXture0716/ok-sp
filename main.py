@@ -11,9 +11,6 @@ def create_app(config):
             and not os.getenv('PYAPPIFY_VERSION') and not os.getenv('PYAPPIFY_APP_VERSION')):
         os.environ.setdefault('OK_DISABLE_PYAPPIFY', '1')
     from src.windows import configure
-    if config.get('child_session'):
-        from src.child_session_runtime import install as install_child_session
-        install_child_session()
     from ok import OK, ConfigOption
     from ok.util.GlobalConfig import basic_options, CREATE_DESKTOP_SHORTCUT, CREATE_START_MENU_SHORTCUT
     from ok.ui.qt.common.config import cfg, Language
@@ -34,15 +31,17 @@ def create_app(config):
         cfg.set_language(Language.CHINESE_SIMPLIFIED)
     first = not Path(config['config_folder'], basic_options.name + '.json').exists()
     app = OK(config)
-    if config.get('child_session'):
-        from src.child_session_runtime import prepare_device_manager
-        prepare_device_manager(app.device_manager)
     if first:
         options = app.global_config.get_config(basic_options)
         options['Start/Stop'] = 'None'
         options['Auto Resize Game Window'] = False
         options[CREATE_DESKTOP_SHORTCUT] = False
         options[CREATE_START_MENU_SHORTCUT] = False
+    if config.get('child_session') and app.task_executor is not None:  # 安装路径不支持时 OK 不建执行器
+        from src.child_session_runtime import activate_initial_capture, prepare_child_app, prepare_device_manager
+        prepare_child_app(app)
+        prepare_device_manager(app.device_manager)
+        activate_initial_capture(app.device_manager)
     return app
 
 
@@ -55,6 +54,9 @@ def register_tasks(config, *, combat=False, activities=False):
         config['onetime_tasks'] = [['src.tasks.CombatTask', 'CombatTask']]
     elif activities:
         config['onetime_tasks'] = [['src.tasks.ActivityTask', name] for name in ('CoffeeTask', 'VineTask')]
+    if combat or activities:  # 只做单项任务，不带实时辅助
+        from src.config import ASSIST_TASKS
+        config['trigger_tasks'] = [item for item in config.get('trigger_tasks', []) if tuple(item) not in ASSIST_TASKS]
 
 
 # v0.0.33 的外部编号。默认列表顺序已按首屏重排，旧编号一律换成类名，不按新位置解释。

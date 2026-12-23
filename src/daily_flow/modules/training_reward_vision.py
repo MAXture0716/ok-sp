@@ -83,6 +83,12 @@ def key_inside(frame, template):
 KEY_INSIDE = .93
 
 
+def hud_key(frame, features):
+    """整块 H 模板没过线时的补充判断：键帽底板半透明，多云天空或强光会拉低整块得分。"""
+    feature = getattr(features, 'feature_dict', {}).get('sp_auto_hud_h') if features is not None else None
+    return feature is not None and key_inside(frame, feature.mat)
+
+
 def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint=None, glow=None, bright_key=None):
     def observed(source, point):
         if evidence is not None and point:

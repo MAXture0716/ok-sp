@@ -926,7 +926,7 @@ class FakeOKFixture:
         cs.agent_server=self.modules["ok.child_session.agent_server"]
         cs.host=self.modules["ok.child_session.host"]
         ai=cs.agent_input; ai.Input=InputBase; ai.NotInFront=type("NotInFront",(Exception,),{})
-        asvr=cs.agent_server; asvr.Agent=MainAgent; asvr._relaunch_elevated=None
+        asvr=cs.agent_server; asvr.Agent=MainAgent; asvr.GameWindow=type("GameWindow",(),{"_matches":lambda self,hwnd: True}); asvr._relaunch_elevated=None
         cs.host.agent_script=lambda:"orig"
         self.saved_patched=wrapper._PATCHED
     def __enter__(self):

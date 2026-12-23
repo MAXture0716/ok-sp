@@ -9,6 +9,24 @@ def val(c): return 11 if c[0] == 'A' else min(10, RANKS.index(c[0]) + 2)
 
 suit_bonus={'金月之冠':'M','霜雪之冠':'S','血蔷之冠':'R','长风之冠':'F'}
 
+def five_alike(cards):
+    """五张同点数只有出现重复牌时才可能凑出，游戏如何计分没有证据，一律不作为候选。"""
+    return len(cards) == 5 and all(c[0] == cards[0][0] for c in cards)
+
+def without(hand, gone):
+    """按张数从手牌去掉 gone，保持顺序。同牌面的另一张留下，不按牌面一并去掉。"""
+    left = list(hand)
+    for c in gone: left.remove(c)
+    return left
+
+def scoring_slots(choice):
+    """计分牌在手牌中的 1 起位置，逐张对应，两张相同的牌给出两个位置。"""
+    left = Counter(choice['计分牌']); slots = []
+    for i, c in zip(choice['位置'], choice['出牌']):
+        if left[c] > 0:
+            left[c] -= 1; slots.append(i)
+    return slots
+
 def evaluate(cards, st, joy=(), discards=4):
     offline = st.get('enhanced') or st.get('offline_eval', False)
     ks = [k['id'] for k in st['knowers']]
@@ -78,5 +96,6 @@ def solve(hand, st=None, joy=(), discards=4):
     for n in range(1, min(5, len(cards)) + 1):
         for ix in combinations(range(len(cards)), n):
             play = [cards[i] for i in ix]
+            if five_alike(play): continue
             out.append(dict(位置=[i + 1 for i in ix], 出牌=play, **evaluate(play, st, joy, discards)))
     return sorted(out, key=lambda r: (-r['分数'], len(r['位置'])))

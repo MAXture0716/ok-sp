@@ -153,7 +153,7 @@ class CoffeeAlignScenarioTests(unittest.TestCase):
         from tests import coffee_align_sim as sim
         for keys, seconds in ((('a',), .12), (('d',), .12), (('w',), .12)):
             self.assertTrue(sim.driver_accepts(keys, seconds), (keys, seconds))
-        for keys, seconds in ((('a',), .06), (('d',), .24), (('s',), .12), (('a', 'w'), .12)):
+        for keys, seconds in ((('a',), .06), (('d',), .24), (('s',), 1.5), (('a', 'w'), .12)):
             self.assertFalse(sim.driver_accepts(keys, seconds), (keys, seconds))
         try:
             from src.estate_live import LiveInput

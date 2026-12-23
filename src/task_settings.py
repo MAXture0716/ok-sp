@@ -221,6 +221,21 @@ def config_depth(config_type, key):
         current = parents[current][0]
         depth += 1
     return depth
+    try:
+        name_categories()
+    except Exception:
+        pass  # 只是分类名称，失败时用 OK 原来的叫法
+    return True
+
+
+CATEGORIES = {'On-demand': '日常与单项', 'Triggers': '实时辅助'}
+
+
+def name_categories():
+    """任务页的两大类用本助手的叫法。"""
+    from ok.ui.qt.tasks import tasks_page
+    original = tasks_page._t
+    tasks_page._t = lambda context, text: (CATEGORIES.get(text) if context == 'TasksPage' else None) or original(context, text)
 
 
 def decorate(widget, task, key):

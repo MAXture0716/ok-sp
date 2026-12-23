@@ -38,6 +38,8 @@ class HotelFlowTests(unittest.TestCase):
                 self.assertTrue(callable(release_when))
                 self.assertLessEqual(seconds, 6.)
                 task.sleep(seconds)
+            if keys in (('w','a'), ('w','d')):
+                self.assertLessEqual(seconds, .12)
             record(keys if len(keys)>1 else keys[0], check)
 
         native = SimpleNamespace(size=(1920,1080), hwnd_window=window, target=17, check=check,
@@ -123,7 +125,6 @@ class HotelFlowTests(unittest.TestCase):
         # 交出的是本流程读到的帧对象本身（测试帧为元组，预先遮挡会改成数组或报错）。
         self.assertIn(shot.call_args.kwargs['frame'], (paid, scene('unknown')))
         self.assertIs(type(shot.call_args.kwargs['frame']), tuple)
-
     def test_walking_budget_resets_only_in_new_room(self):
         msg, actions = self.simulate([scene('door',(1,10),'I')]*3)
         self.assertIn('停止移动',msg)
@@ -160,6 +161,16 @@ class HotelFlowTests(unittest.TestCase):
         msg, actions = self.simulate([scene('tier')]*22+[scene('register')]*8+[scene('lobby')]*3)
         self.assertEqual(actions,['hotel_选择难度I']*4+['hotel_登记入住难度I'])
         self.assertIn('未重复提交',msg)
+
+    def test_opening_free_buffs_before_room_number(self):
+        _, actions = self.simulate([scene(k) for k in (
+            'register','cc','c','lc','cc','cc','c','cc','l','lc','paid')])
+        self.assertEqual(actions, ['hotel_登记入住难度I','hotel_选择催化剂','f','2','f'])
+
+    def test_opening_buff_takeover_then_first_room(self):
+        _, actions = self.simulate([scene('c'),scene('cc'),scene('start',(1,8),'I'),
+                                    scene('c'),scene('cc'),scene('paid')])
+        self.assertEqual(actions, ['hotel_选择催化剂','f','f','hotel_选择催化剂','f'])
 
     def test_courtesy_slot_shortcut_then_confirm(self):
         for slot in (1,2,3):
@@ -384,6 +395,16 @@ class HotelFlowTests(unittest.TestCase):
                                         left,left,scene('paid')], enable_step_turn=True)
         self.assertEqual(actions,['hotel_选择催化剂','f',('step',-320)])
 
+    def test_left_edge_survives_prompt_loss_after_card(self):
+        room = (5,8)
+        def left(frame):
+            return (208,343) if frame[0] in ('lost','left_edge') else None
+        with patch.object(hotel.hotel_door, 'left_curtain', side_effect=left):
+            _, actions = self.simulate([scene('c',room,'I')]*5 + [scene('cc',room,'I')]*5 +
+                    [scene('lost',room,'I')]*2 + [scene('left_edge',room,'I')]*6 +
+                    [scene('paid')]*3, count=1,enable_step_turn=True)
+        self.assertEqual(actions,['hotel_选择催化剂','f',('step',-600)])
+
     def test_after_courtesy_supply_marker_can_replace_unreadable_prompt(self):
         def direction(frame,*args,track=None,**kwargs):
             if frame[0] != 'supply':
@@ -418,7 +439,7 @@ class HotelFlowTests(unittest.TestCase):
             result,actions=self.simulate([scene('unknown',(8,8),'I'),scene('battle'),
                 scene('blue',(8,8),'I'),scene('check',(8,8),'I'),scene('check',(8,8),'I'),
                 scene('end'),scene('register')],enable_step_turn=True)
-            self.assertEqual(actions,['combat','w','f','hotel_退出退房结算'])
+            self.assertEqual(actions,['combat','w','w','f','hotel_退出退房结算'])
             self.assertIn('退出',result)
             _,actions=self.simulate([scene('check',(7,8),'I'),scene('paid')],enable_step_turn=True)
             self.assertEqual(actions,[])
@@ -593,9 +614,9 @@ class HotelFlowTests(unittest.TestCase):
             with self.subTest(x=x, stuck=stuck), patch.object(self, 'direction', side_effect=direction), \
                     patch.object(hotel.hotel_door.DoorTrack,'follow_portal',portal):
                 msg, actions = self.simulate([scene('door',(2,8),'I')]*4 +
-                                             [scene('lost',(2,8),'I')]*(16 if stuck else 6) +
+                                             [scene('lost',(2,8),'I')]*(24 if stuck else 6) +
                                              [scene('paid')]*2, count=1, enable_step_turn=True)
-                self.assertEqual(actions, ['w',('w',key),('w',key),('w',key)] if stuck else ['w',('w',key),'w'])
+                self.assertEqual(actions, ['w','w',('w',key),('w',key),('w',key)] if stuck else ['w','w'])
                 if stuck:
                     self.assertIn('横移后仍未对准', msg)
 
@@ -612,6 +633,51 @@ class HotelFlowTests(unittest.TestCase):
             self.assertEqual(hotel._walk(native, lambda:None, track, action, 2.), '偏离门洞中线')
         native.hotel_steer.assert_not_called()
 
+    @staticmethod
+    def stalled_walk(native, guard, track, action, seconds, **kw):
+        native.activity_keys(('w',), 1.2, guard, release_when=lambda: False)
+        track.correct_stall = True
+        return '门槛与两侧场景未移动，疑似卡墙'
+
+    def test_failed_crossing_with_visible_door_backs_up_then_enters(self):
+        def door(frame, *args, track=None, **kwargs):
+            if frame[0] == 'door':
+                if track:
+                    track.kind, track.x, track.y = '补给门', 720, 700
+                    track.portal = (720,700,210)
+                    track.close_approach = True
+                    track.recovering_lock = False
+                return '靠近补给门','w'
+        with patch.object(self, 'direction', side_effect=door), patch.object(
+                hotel.hotel_door.DoorTrack,'follow_portal',return_value=('靠近补给门','w')):
+            msg, actions = self.simulate([scene('door',(3,8),'I')]*9 +
+                    [scene('paid')]*3, count=1, enable_step_turn=True)
+            self.assertNotIn('s', actions)
+            with patch.object(hotel, '_walk', side_effect=self.stalled_walk):
+                msg, actions = self.simulate([scene('door',(3,8),'I')]*9 +
+                        [scene('paid')]*3, count=1, enable_step_turn=True)
+            self.assertEqual(actions[:3], ['w','s','w'])
+            self.assertIn('非免费',msg)
+            with patch.object(hotel, '_walk', side_effect=self.stalled_walk):
+                msg, actions = self.simulate([scene('door',(3,8),'I')]*4 +
+                        [scene('lost',(4,8),'I')]*2 + [scene('paid')]*3, count=1, enable_step_turn=True)
+            self.assertNotIn('s',actions)
+
+    def test_retreat_checks_side_once_and_does_not_walk_on_a_hint(self):
+        def door(frame, *args, track=None, **kwargs):
+            if frame[0] == 'door':
+                if track:
+                    track.kind, track.x, track.y = '补给门', 825, 90
+                    track.close_approach = True
+                return '靠近补给门','w'
+        with patch.object(hotel, '_walk', side_effect=self.stalled_walk), patch.object(self, 'direction', side_effect=door), patch.object(
+                hotel.hotel_door.DoorTrack,'follow_portal',return_value=None), patch.object(
+                hotel.hotel_door,'displaced_exit_side',return_value='left_small'):
+            msg, actions = self.simulate([scene('door',(3,8),'I')]*4 +
+                    [scene('lost',(3,8),'I')]*22, count=1, enable_step_turn=True)
+            self.assertEqual(actions, ['w','s',('step',-hotel.TURN_FIRST_MAX_STEP)])
+            self.assertIn('近门连续丢失',msg)
+
     def test_logged_close_loss_never_restarts_a_full_scan(self):
         def direction(frame, *args, track=None, **kwargs):
             if frame[0] == 'door':
@@ -623,8 +689,94 @@ class HotelFlowTests(unittest.TestCase):
               patch.object(hotel.hotel_door.DoorTrack,'follow_portal',return_value=None)):
             msg, actions = self.simulate([scene('door',(2,8),'I')]*4 +
                                          [scene('lost',(2,8),'I')]*16, count=1, enable_step_turn=True)
-        self.assertEqual(actions, ['w'])
+        # 近门连续丢失 2 帧后允许受限短退 S 脱遮复核；不得盲目冲门或转头，最终仍须安全停机。
+        self.assertEqual(actions, ['w', 's'])
+        self.assertLessEqual(actions.count('s'), hotel.MAX_CLOSE_BACKUPS)
+        self.assertTrue(all(a in ('w', 's') for a in actions))
         self.assertIn('近门连续丢失', msg)
+
+    def test_close_loss_backup_s_recovers_memory_and_reenters_portal(self):
+        backed_up = [False]
+        relocked_with_memory = [False]
+
+        def direction(frame, *args, track=None, **kwargs):
+            if frame[0] == 'door':
+                if track is not None:
+                    track.kind, track.x, track.y = '战斗门', 691, 56
+                    track.close_approach = True
+                    track.recovering_lock = False
+                    track.last_seen_x = 691
+                    track.last_seen_kind = '战斗门'
+                return '靠近战斗门', 'w'
+            if frame[0] == 'lost':
+                if track is not None and track.recovering_lock:
+                    self.assertEqual((track.last_seen_kind, track.last_seen_x), ('战斗门', 691))
+                    backed_up[0] = True
+                    track.kind, track.x, track.y = '战斗门', 710, 120
+                    track.close_approach = True
+                    track.recovering_lock = False
+                    relocked_with_memory[0] = True
+                    return '靠近战斗门', 'w'
+                if backed_up[0]:
+                    return '靠近战斗门', 'w'
+            return None
+
+        def stall_once(native, guard, track, action, seconds, **kw):
+            if not backed_up[0]:
+                return self.stalled_walk(native, guard, track, action, seconds, **kw)
+            native.activity_keys(('w',), .6, guard, release_when=lambda: False)
+            return '房号、难度或选门提示变化'
+
+        with (patch.object(hotel, '_walk', side_effect=stall_once),
+              patch.object(self, 'direction', side_effect=direction),
+              patch.object(hotel.hotel_door.DoorTrack, 'follow_portal', return_value=None)):
+            msg, actions = self.simulate(
+                [scene('door', (2, 8), 'I')] * 4 +
+                [scene('lost', (2, 8), 'I')] * 8 +
+                [scene('paid')] * 4,
+                count=1, enable_step_turn=True,
+            )
+        self.assertEqual(actions, ['w', 's', 'w'])
+        self.assertTrue(backed_up[0])
+        self.assertTrue(relocked_with_memory[0])
+        self.assertIn('非免费', msg)
+
+    def test_old_centered_portal_cannot_trigger_blind_nudge_or_backup(self):
+        def direction(frame, *args, track=None, **kwargs):
+            if frame[0] == 'door' and track is not None:
+                track.kind, track.x, track.y = '战斗门', 720, 680
+                track.close_approach = True
+                track.portal = (720, 680, 220)
+                track.last_portal = (720, 680, 220)
+                return '靠近战斗门', 'w'
+            return None
+        with (patch.object(self, 'direction', side_effect=direction),
+              patch.object(hotel.hotel_door.DoorTrack, 'follow_portal', side_effect=lambda f: ('靠近战斗门','w') if f[0]=='door' else None)):
+            msg, actions = self.simulate(
+                [scene('door', (2, 8), 'I')] * 4 +
+                [scene('lost', (2, 8), 'I')] * 20,
+                count=1, enable_step_turn=True,
+            )
+        # 允许受限短退 S 拉开视距重新观察，但不得盲目短冲 W，最终仍须安全停机。
+        self.assertEqual(actions, ['w', 's'])
+        self.assertLessEqual(actions.count('s'), hotel.MAX_CLOSE_BACKUPS)
+        self.assertIn('近门连续丢失', msg)
+
+    def test_activity_keys_allows_bounded_s_only(self):
+        from src.estate_live import LiveInput
+        native = object.__new__(LiveInput)
+        with self.assertRaisesRegex(RuntimeError, '不支持的操作'):
+            native.activity_keys(('s',), 1.5, lambda: None)
+        with self.assertRaisesRegex(RuntimeError, '不支持的操作'):
+            native.activity_keys(('s',), 0., lambda: None)
+        with (patch.object(native, 'clickable'),
+              patch.object(native, '_wait_keys_clear'),
+              patch('src.estate_live.win32api.GetAsyncKeyState', return_value=0),
+              patch('src.daily_flow.key_runtime.hold_keys') as hold):
+            native._key_controller = Mock()
+            native.activity_keys(('s',), .90, lambda: None)
+            hold.assert_called_once()
+            self.assertEqual(hold.call_args.args[1:3], (('s',), .90))
 
     def test_lost_door_search_turns_twice_then_waits_for_actual_recovery(self):
         def direction(frame, *args, track=None, **kwargs):
@@ -823,6 +975,84 @@ class HotelFlowTests(unittest.TestCase):
         self.assertLessEqual(abs(door_x[0] - expected_aim), hotel.TURN_CENTER_PX)
         self.assertIn('非免费', msg)
 
+    def test_step_turn_scan_retries_transient_missing_room_ocr(self):
+        def run_case(miss_count):
+            scan_calls = [0]
+            seen_after_scan = [0]
+            actions = []
+            now = [0.]
+            window = SimpleNamespace(hwnd=17)
+
+            def direction(frame, *args, track=None, **kwargs):
+                if track is not None:
+                    track.door_counts = (0, 0)
+                return None
+
+            def fake_evidence(frame, *args):
+                return frame[1:]
+
+            frames = (
+                [scene('seen', (1, 8), 'I')] * 4 +      # 确认房号并触发扫视
+                [scene('seen', None, None)] * miss_count +  # 扫视后瞬时/连续漏读房号
+                [scene('seen', (1, 8), 'I')] * 1 +      # 恢复后继续扫视
+                [scene('paid')] * 2
+            )
+            it = iter(frames)
+            task = SimpleNamespace(
+                config={}, executor=SimpleNamespace(feature_set=object(), method=SimpleNamespace(hwnd_window=window)),
+                next_frame=lambda: next(it, scene('paid')),
+                sleep=lambda n: now.__setitem__(0, now[0] + n),
+                check_exit_policy=lambda: None, info_set=Mock(),
+            )
+            def step_turn(step, check):
+                check()
+                scan_calls[0] += 1
+                actions.append(('step', step))
+                return 'turned'
+            native = SimpleNamespace(
+                size=(1920, 1080), hwnd_window=window, target=17, check=lambda: None,
+                send_reward_esc=lambda check: None,
+                hotel_scroll=lambda check, n, verify: n,
+                click_client=lambda label, point, check: None,
+                activity_keys=lambda k, s, check, release_when=None: actions.append(k[0]),
+                hotel_turn=lambda d, check: actions.append(d) or 'turned',
+                hotel_turn_step=step_turn,
+            )
+            patches = [
+                patch.object(hotel, 'FrameGate', return_value=SimpleNamespace(accept=lambda f, *a, **kw: f)),
+                patch.object(hotel, 'monotonic', side_effect=lambda: now[0]),
+                patch.object(hotel, 'check_key_runtime'),
+                patch.object(hotel.battle_mode, 'available', return_value=True),
+                patch.object(hotel.battle_mode, 'ensure_simple'),
+                patch.object(hotel.battle_mode, 'classify', return_value=('in_combat', None)),
+                patch.object(hotel.hotel_entry, 'entry_action', return_value=None),
+                patch.object(hotel.hotel_entry, 'room_start', return_value=False),
+                patch.object(hotel.hotel_cards, 'cards_action', return_value=None),
+                patch.object(hotel.hotel_door, 'room_evidence', side_effect=fake_evidence),
+                patch.object(hotel.hotel_door, 'room_prompt', side_effect=lambda f, *a, **kw: f[0] == 'seen' and f[1] is not None),
+                patch.object(hotel.hotel_door, 'door_action', side_effect=direction),
+                patch.object(hotel.hotel_door.DoorTrack, 'follow', side_effect=direction),
+                patch.object(hotel.hotel_special, 'stop_reason', side_effect=lambda f, *a: '非免费，停止' if f[0] == 'paid' else None),
+                patch.object(hotel.combat, 'Player', return_value=SimpleNamespace(step=lambda f, *a: {'page': 'unknown'})),
+            ]
+            for p in patches:
+                p.start()
+            try:
+                msg = hotel.run_hotel(task, native, SimpleNamespace(assert_valid=lambda: None), SimpleNamespace(assert_clear=lambda: None))
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+            return msg, [a for a in actions if isinstance(a, tuple) and a[0] == 'step']
+
+        # 单帧或双帧漏读：重试后恢复并继续扫视
+        msg1, steps1 = run_case(1)
+        self.assertIn('非免费', msg1)
+        self.assertGreaterEqual(len(steps1), 2)
+        # 连续 3 帧漏读：仍然安全退出扫视循环（只扫 1 步）
+        msg3, steps3 = run_case(3)
+        self.assertIn('非免费', msg3)
+        self.assertEqual(len(steps3), 1)
+
     def test_tier_flicker_does_not_drop_move_confirmation(self):
         # 房号已授权后，难度文字在 'I' 和 None 间闪烁不应导致同一移动动作被判不一致
         frames = [
@@ -836,3 +1066,504 @@ class HotelFlowTests(unittest.TestCase):
         msg, actions = self.simulate(frames, count=1)
         self.assertEqual(actions, ['w'])
         self.assertIn('非免费', msg)
+
+    def test_wrong_door_backup_s_unlocks_after_three_frames_and_enters_new_door(self):
+        rejected_tracks = []
+        seen_tracks = []
+        active_track = [None]
+        walk_count = [0]
+
+        def direction(frame, *args, track=None, **kwargs):
+            if track is not None:
+                active_track[0] = track
+                seen_tracks.append(track)
+            t = track if track is not None else active_track[0]
+            if frame[0] == 'door' and t is not None:
+                t.kind, t.x, t.y = '补给门', 825, 90
+                t.close_approach = True
+                t.door_counts = (0, 1)
+                t.other_counts = (0, 0)
+                t.door_stage = '首次锁定门标'
+                return '靠近补给门', 'w'
+            if frame[0] == 'lost' and t is not None:
+                t.door_counts = t.other_counts = (0, 0)
+                return None
+            if frame[0] == 'seen' and t is not None:
+                if t.recovering_lock:
+                    rejected_tracks.append(t)
+                    t.block_search = True
+                    t.door_counts = (1, 0)
+                    t.other_counts = (0, 0)
+                    t.door_stage = '退后未确认原门，拒绝改选其他门'
+                    return None
+                t.kind, t.x, t.y = '战斗门', 792, 150
+                t.close_approach = False
+                t.block_search = False
+                t.door_counts = (1, 0)
+                t.other_counts = (0, 0)
+                t.door_stage = '首次锁定门标'
+                return '靠近战斗门', 'w'
+            return None
+
+        def walk_once_stalled(native, guard, track, action, seconds, **kw):
+            walk_count[0] += 1
+            if walk_count[0] == 1:
+                return self.stalled_walk(native, guard, track, action, seconds, **kw)
+            native.activity_keys(('w',), seconds, guard, release_when=lambda: False)
+            return '房号、难度或选门提示变化'
+
+        with (patch.object(hotel, '_walk', side_effect=walk_once_stalled),
+              patch.object(self, 'direction', side_effect=direction),
+              patch.object(hotel.hotel_door.DoorTrack, 'follow_portal', return_value=None)):
+            msg, actions = self.simulate(
+                [scene('door', (2, 8), 'I')] * 4 +
+                [scene('lost', (2, 8), 'I')] * 4 +
+                [scene('seen', (2, 8), 'I')] * 6 +
+                [scene('start', (3, 8), 'I')] * 6 +
+                [scene('paid')] * 2,
+                count=1, enable_step_turn=True,
+            )
+        self.assertEqual(actions, ['w', 's', 'w', 'f'])
+        self.assertEqual(len(rejected_tracks), 3)
+        self.assertGreaterEqual(len({id(t) for t in seen_tracks}), 2)
+        self.assertFalse(seen_tracks[-1].recovering_lock)
+        self.assertIn('非免费', msg)
+
+    def test_post_backup_displaced_side_doorway_recovers_and_enters_room(self):
+        portal_x = [777]
+        slid = [False]
+        backed_up = [False]
+        turned_once = [False]
+        active_track = [None]
+
+        def follow_portal(track, frame):
+            if portal_x[0] is None:
+                track.reason = '近门不再可见'
+                return None
+            track.kind = track.kind or '光幕'
+            track.portal = (portal_x[0], 610, 340)
+            track.x, track.y = portal_x[0], 610
+            track.close_approach = True
+            track.recovering_lock = False
+            track.reason = ''
+            return hotel.hotel_door.DoorTrack._portal_direction(track)
+
+        def direction(frame, *args, track=None, **kwargs):
+            if track is not None:
+                active_track[0] = track
+            t = track if track is not None else active_track[0]
+            if frame[0] == 'door' and t is not None:
+                t.kind, t.x, t.y = '战斗门', 777, 57
+                t.close_approach = True
+                t.portal = (777, 610, 220)
+                t.door_counts = (1, 0)
+                t.other_counts = (0, 0)
+                t.door_stage = '首次锁定门标'
+                return '靠近战斗门', 'w'
+            if frame[0] == 'lost' and t is not None:
+                t.door_counts = (0, 0)
+                t.other_counts = (0, 0)
+                if t.recovering_lock and t.checked_side and portal_x[0] is not None:
+                    t.kind = '光幕'
+                    t.portal = (portal_x[0], 610, 340)
+                    t.x, t.y = portal_x[0], 610
+                    t.close_approach = True
+                    t.recovering_lock = False
+                    t.door_stage = '选门页唯一近景光幕'
+                    return follow_portal(t, frame)
+                if t.kind == '光幕' and t.portal:
+                    return follow_portal(t, frame)
+            return None
+
+        def walk_lose_then_enter(native, guard, track, action, seconds, **kw):
+            native.activity_keys(('w',), min(seconds, 1.35), guard, release_when=lambda: False)
+            if not slid[0]:
+                slid[0] = True
+                portal_x[0] = None
+                return '近门不再可见'
+            return '房号、难度或选门提示变化'
+
+        def wrap_simulate():
+            frames = (
+                [scene('door', (2, 8), 'I')] * 4 +
+                [scene('lost', (2, 8), 'I')] * 13 +
+                [scene('start', (3, 8), 'I')] * 4 +
+                [scene('paid')] * 2
+            )
+            it = iter(frames)
+            now = [0]
+            actions = []
+            window = SimpleNamespace(hwnd=17)
+            task = SimpleNamespace(
+                config={}, executor=SimpleNamespace(feature_set=object(), method=SimpleNamespace(hwnd_window=window)),
+                next_frame=lambda: next(it, scene('paid')),
+                sleep=lambda n: now.__setitem__(0, now[0] + n),
+                check_exit_policy=lambda: None, info_set=Mock(),
+            )
+            def keys(k, seconds, check, release_when=None):
+                check()
+                if k == ('w',):
+                    task.sleep(seconds)
+                if k == ('s',):
+                    backed_up[0] = True
+                    portal_x[0] = 310
+                actions.append(k if len(k) > 1 else k[0])
+            def step_turn(step, check):
+                check()
+                actions.append(('step', step))
+                if backed_up[0] and portal_x[0] is not None:
+                    if not turned_once[0]:
+                        turned_once[0] = True
+                        portal_x[0] = 450
+                    else:
+                        portal_x[0] -= round(step * 0.42)
+                return 'turned'
+            native = SimpleNamespace(
+                size=(1920, 1080), hwnd_window=window, target=17, check=lambda: None,
+                send_reward_esc=lambda check: None,
+                hotel_scroll=lambda check, n, verify: n,
+                click_client=lambda label, point, check: None,
+                activity_keys=keys,
+                hotel_turn=lambda d, check: actions.append(d) or 'turned',
+                hotel_turn_step=step_turn,
+            )
+            patches = [
+                patch.object(hotel, 'FrameGate', return_value=SimpleNamespace(accept=lambda f, *a, **kw: f)),
+                patch.object(hotel, 'monotonic', side_effect=lambda: now[0]),
+                patch.object(hotel, 'check_key_runtime'),
+                patch.object(hotel, '_walk', side_effect=walk_lose_then_enter),
+                patch.object(hotel.battle_mode, 'available', return_value=True),
+                patch.object(hotel.battle_mode, 'ensure_simple'),
+                patch.object(hotel.battle_mode, 'classify', return_value=('in_combat', None)),
+                patch.object(hotel.hotel_entry, 'entry_action', return_value=None),
+                patch.object(hotel.hotel_entry, 'room_start', side_effect=lambda f, *a: f[0] == 'start'),
+                patch.object(hotel.hotel_cards, 'cards_action', return_value=None),
+                patch.object(hotel.hotel_door, 'room_evidence', side_effect=lambda f, *a: f[1:]),
+                patch.object(hotel.hotel_door, 'room_prompt', side_effect=lambda f, *a, **kw: f[0] in ('door', 'lost')),
+                patch.object(hotel.hotel_door, 'door_action', side_effect=direction),
+                patch.object(hotel.hotel_door.DoorTrack, 'follow', side_effect=direction),
+                patch.object(hotel.hotel_door.DoorTrack, 'follow_portal', follow_portal),
+                patch.object(hotel.hotel_door, 'displaced_exit_side',
+                             side_effect=lambda f: 'left_small' if backed_up[0] and f[0] == 'lost' else None),
+                patch.object(hotel.hotel_special, 'stop_reason', side_effect=lambda f, *a: '非免费，停止' if f[0] == 'paid' else None),
+                patch.object(hotel.combat, 'Player', return_value=SimpleNamespace(step=lambda f, *a: {'page': 'unknown'})),
+            ]
+            for p in patches:
+                p.start()
+            try:
+                msg = hotel.run_hotel(task, native, SimpleNamespace(assert_valid=lambda: None), SimpleNamespace(assert_clear=lambda: None))
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+            return msg, actions
+
+        msg, actions = wrap_simulate()
+        step_actions = [a for a in actions if isinstance(a, tuple) and a[0] == 'step']
+        self.assertEqual(actions[:2], ['w', 's'])
+        self.assertGreaterEqual(len(step_actions), 2)
+        self.assertEqual(step_actions[0], ('step', -hotel.TURN_FIRST_MAX_STEP))
+        self.assertTrue(all(v < 0 for _, v in step_actions))
+        self.assertEqual(actions[-2:], ['w', 'f'])
+        self.assertIn('非免费', msg)
+
+    def test_close_approach_without_recovering_lock_still_checks_displaced_exit_side(self):
+        slid = [False]
+        active_track = [None]
+
+        def direction(frame, *args, track=None, **kwargs):
+            if track is not None:
+                active_track[0] = track
+            t = track if track is not None else active_track[0]
+            if frame[0] == 'door' and t is not None:
+                if t.correct_stall:
+                    return None
+                t.kind, t.x, t.y = '补给门', 825, 90
+                t.close_approach = True
+                return '靠近补给门', 'w'
+            if frame[0] == 'turn' and t is not None:
+                if t.correct_stall:
+                    return None
+                t.kind, t.x, t.y = '补给门', 720, 657
+                t.portal = (720, 657, 220)
+                t.close_approach = True
+                t.recovering_lock = False
+                return '靠近补给门', 'w'
+            if frame[0] == 'lost' and t is not None:
+                t.door_counts = t.other_counts = (0, 0)
+                return None
+            if frame[0] == 'seen' and t is not None:
+                if t.side_steps:
+                    slid[0] = True
+                    return None
+                t.kind, t.x, t.y = '补给门', 815, 657
+                t.portal = (815, 657, 220)
+                t.close_approach = True
+                t.recovering_lock = False
+                return '横移对准门洞', 'd'
+            return None
+
+        def follow_portal(track, frame):
+            if frame[0] == 'turn' and not track.correct_stall:
+                return '靠近补给门', 'w'
+            if frame[0] == 'seen' and not track.side_steps:
+                return '横移对准门洞', 'd'
+            if frame[0] == 'lost' and track.side_steps:
+                slid[0] = True
+            return None
+
+        def walk_forward_or_side(native, guard, track, action, seconds, **kw):
+            side = kw.get('side')
+            if side:
+                native.activity_keys(('w', side), .09, guard, release_when=lambda: False)
+                slid[0] = True
+                return '达到本段时限'
+            return self.stalled_walk(native, guard, track, action, seconds, **kw)
+
+        with (patch.object(hotel, '_walk', side_effect=walk_forward_or_side),
+              patch.object(self, 'direction', side_effect=direction),
+              patch.object(hotel.hotel_door.DoorTrack, 'follow_portal', follow_portal),
+              patch.object(hotel.hotel_door, 'displaced_exit_side',
+                           side_effect=lambda f: 'left_small' if slid[0] and f[0] == 'lost' else None)):
+            msg, actions = self.simulate(
+                [scene('door', (3, 8), 'I')] * 4 +
+                [scene('lost', (3, 8), 'I')] * 2 +
+                [scene('turn', (3, 8), 'I')] * 3 +
+                [scene('lost', (3, 8), 'I')] * 2 +
+                [scene('seen', (3, 8), 'I')] * 3 +
+                [scene('lost', (3, 8), 'I')] * 18,
+                count=1, enable_step_turn=True,
+            )
+        self.assertEqual(actions, ['w', 's', 'w', 's', ('w', 'd'), ('step', -hotel.TURN_FIRST_MAX_STEP)])
+        self.assertIn('近门连续丢失', msg)
+
+    @staticmethod
+    def _make_hotel_frame(marker_pos=None):
+        import cv2
+        import numpy as np
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame[150:180, 60:90:4] = 220
+        frame[245:270, 60:260:5] = 205
+        frame[295:320, 80:300:6] = 215
+        if marker_pos is not None:
+            x, y = marker_pos
+            frame[y - 40:y - 20, x - 20:x] = 220
+            frame[y - 40:y - 20, x:x + 20] = (50, 50, 180)
+            cv2.putText(frame, 'AB', (x - 17, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+        return frame
+
+    def test_post_backup_portal_turn_over_150px_recovers_without_stalling(self):
+        for ocr_reappears in (False, True):
+            with self.subTest(ocr_reappears=ocr_reappears):
+                state = {'phase': 'init', 'portal_x': 777, 'steps': 0}
+                now = [0.]
+                actions = []
+                window = SimpleNamespace(hwnd=17)
+                init_frame = self._make_hotel_frame((777, 150))
+                blank_frame = self._make_hotel_frame()
+
+                def current_frame():
+                    state['steps'] += 1
+                    if state['steps'] > 80:
+                        return blank_frame
+                    if state['phase'] == 'init':
+                        return init_frame
+                    if state['phase'] == 'jumped' and ocr_reappears:
+                        return self._make_hotel_frame((state['portal_x'], 150))
+                    return blank_frame
+
+                task = SimpleNamespace(
+                    config={}, executor=SimpleNamespace(feature_set=object(), method=SimpleNamespace(hwnd_window=window)),
+                    next_frame=current_frame,
+                    sleep=lambda n: now.__setitem__(0, now[0] + n),
+                    check_exit_policy=lambda: None, info_set=Mock(), ocr=Mock(return_value=[]),
+                )
+
+                def keys(k, seconds, check, release_when=None):
+                    check()
+                    if k == ('w',):
+                        task.sleep(seconds)
+                    if k == ('s',):
+                        state['phase'] = 'backed_up'
+                        state['portal_x'] = 310
+                    if k == ('f',) and state['phase'] == 'next_room':
+                        state['phase'] = 'paid'
+                    actions.append(k if len(k) > 1 else k[0])
+
+                def step_turn(step, check):
+                    check()
+                    actions.append(('step', step))
+                    if state['phase'] == 'backed_up':
+                        state['phase'] = 'side_portal'
+                        state['portal_x'] = 518
+                    elif state['phase'] == 'side_portal' and step < 0:
+                        state['phase'] = 'jumped'
+                        state['portal_x'] = 684
+                    elif state['phase'] == 'jumped':
+                        state['portal_x'] -= round(step * 0.42)
+                    return 'turned'
+
+                def fake_walk(native, guard, track, action, seconds, **kw):
+                    native.activity_keys(('w',), min(seconds, 1.35), guard, release_when=lambda: False)
+                    if state['phase'] == 'init':
+                        state['phase'] = 'lost'
+                        state['portal_x'] = None
+                        return '近门不再可见'
+                    state['phase'] = 'next_room'
+                    return '房号、难度或选门提示变化'
+
+                def fake_read_doors(frame, task_arg, left, top, right, groups, **kw):
+                    if state['phase'] == 'init' and left <= 777 <= right and not groups['战斗门']:
+                        groups['战斗门'].append((777, 150))
+                    elif state['phase'] == 'jumped' and ocr_reappears and left <= state['portal_x'] <= right and not groups['战斗门']:
+                        groups['战斗门'].append((state['portal_x'], 150))
+
+                def fake_portal(frame, *, threshold=False, after_side=False):
+                    if state['phase'] == 'init':
+                        return (777, 610, 220)
+                    if state['phase'] in ('side_portal', 'jumped') and state['portal_x'] is not None:
+                        return (state['portal_x'], 610, 340)
+                    return None
+
+                native = SimpleNamespace(
+                    size=(1920, 1080), hwnd_window=window, target=17, check=lambda: None,
+                    send_reward_esc=lambda check: None,
+                    hotel_scroll=lambda check, n, verify: n,
+                    click_client=lambda label, point, check: None,
+                    activity_keys=keys,
+                    hotel_turn=lambda d, check: actions.append(d) or 'turned',
+                    hotel_turn_step=step_turn,
+                )
+                patches = [
+                    patch.object(hotel, 'FrameGate', return_value=SimpleNamespace(accept=lambda f, *a, **kw: f)),
+                    patch.object(hotel, 'monotonic', side_effect=lambda: now[0]),
+                    patch.object(hotel, 'check_key_runtime'),
+                    patch.object(hotel, '_walk', side_effect=fake_walk),
+                    patch.object(hotel.battle_mode, 'available', return_value=True),
+                    patch.object(hotel.battle_mode, 'ensure_simple'),
+                    patch.object(hotel.battle_mode, 'classify', return_value=('in_combat', None)),
+                    patch.object(hotel.hotel_entry, 'entry_action', return_value=None),
+                    patch.object(hotel.hotel_entry, 'room_start', side_effect=lambda f, *a: state['phase'] == 'next_room'),
+                    patch.object(hotel.hotel_cards, 'cards_action', return_value=None),
+                    patch.object(hotel.hotel_door, 'room_evidence', side_effect=lambda f, *a:
+                                 ((3, 8), 'I') if state['phase'] in ('next_room', 'paid') else ((2, 8), 'I')),
+                    patch.object(hotel.hotel_door, 'room_prompt', side_effect=lambda f, *a, **kw:
+                                 state['phase'] in ('init', 'lost', 'backed_up', 'side_portal', 'jumped')),
+                    patch.object(hotel.hotel_door, '_read_doors', side_effect=fake_read_doors),
+                    patch.object(hotel.hotel_door, 'find_near_portal', side_effect=fake_portal),
+                    patch.object(hotel.hotel_door, '_lit_portal', return_value=None),
+                    patch.object(hotel.hotel_door, 'displaced_exit_side', side_effect=lambda f:
+                                 'left_small' if state['phase'] == 'backed_up' else None),
+                    patch.object(hotel.hotel_special, 'stop_reason', side_effect=lambda f, *a:
+                                 '非免费，停止' if (state['phase'] == 'paid' or state['steps'] > 80) else None),
+                    patch.object(hotel.combat, 'Player', return_value=SimpleNamespace(step=lambda f, *a: {'page': 'unknown'})),
+                ]
+                for p in patches:
+                    p.start()
+                try:
+                    msg = hotel.run_hotel(task, native, SimpleNamespace(assert_valid=lambda: None), SimpleNamespace(assert_clear=lambda: None))
+                finally:
+                    for p in reversed(patches):
+                        p.stop()
+                self.assertEqual(actions.count('s'), 1)
+                self.assertNotIn('近门连续丢失', msg)
+                self.assertIn('非免费', msg)
+                self.assertEqual(actions[-2:], ['w', 'f'])
+
+    def test_close_portal_missing_with_offset_ocr_does_not_deadlock(self):
+        state = {'phase': 'init', 'steps': 0}
+        now = [0.]
+        actions = []
+        window = SimpleNamespace(hwnd=17)
+        init_frame = self._make_hotel_frame((750, 150))
+        offset_frame = self._make_hotel_frame((870, 180))
+        blank_frame = self._make_hotel_frame()
+
+        def current_frame():
+            state['steps'] += 1
+            if state['steps'] > 80:
+                return blank_frame
+            if state['phase'] == 'init':
+                return init_frame
+            if state['phase'] == 'offset_ocr':
+                return offset_frame
+            return blank_frame
+
+        task = SimpleNamespace(
+            config={}, executor=SimpleNamespace(feature_set=object(), method=SimpleNamespace(hwnd_window=window)),
+            next_frame=current_frame,
+            sleep=lambda n: now.__setitem__(0, now[0] + n),
+            check_exit_policy=lambda: None, info_set=Mock(), ocr=Mock(return_value=[]),
+        )
+
+        def keys(k, seconds, check, release_when=None):
+            check()
+            if k == ('w',):
+                task.sleep(seconds)
+            if k == ('f',) and state['phase'] == 'next_room':
+                state['phase'] = 'paid'
+            actions.append(k if len(k) > 1 else k[0])
+
+        def fake_walk(native, guard, track, action, seconds, **kw):
+            native.activity_keys(('w',), min(seconds, 1.35), guard, release_when=lambda: False)
+            if state['phase'] == 'init':
+                state['phase'] = 'offset_ocr'
+                return '近门不再可见'
+            state['phase'] = 'next_room'
+            return '房号、难度或选门提示变化'
+
+        def fake_read_doors(frame, task_arg, left, top, right, groups, **kw):
+            if state['phase'] == 'init' and left <= 750 <= right and not groups['战斗门']:
+                groups['战斗门'].append((750, 150))
+            elif state['phase'] == 'offset_ocr' and left <= 870 <= right and not groups['战斗门']:
+                groups['战斗门'].append((870, 180))
+
+        native = SimpleNamespace(
+            size=(1920, 1080), hwnd_window=window, target=17, check=lambda: None,
+            send_reward_esc=lambda check: None,
+            hotel_scroll=lambda check, n, verify: n,
+            click_client=lambda label, point, check: None,
+            activity_keys=keys,
+            hotel_turn=lambda d, check: actions.append(d) or 'turned',
+            hotel_turn_step=lambda step, check: actions.append(('step', step)) or 'turned',
+        )
+        patches = [
+            patch.object(hotel, 'FrameGate', return_value=SimpleNamespace(accept=lambda f, *a, **kw: f)),
+            patch.object(hotel, 'monotonic', side_effect=lambda: now[0]),
+            patch.object(hotel, 'check_key_runtime'),
+            patch.object(hotel, '_walk', side_effect=fake_walk),
+            patch.object(hotel.battle_mode, 'available', return_value=True),
+            patch.object(hotel.battle_mode, 'ensure_simple'),
+            patch.object(hotel.battle_mode, 'classify', return_value=('in_combat', None)),
+            patch.object(hotel.hotel_entry, 'entry_action', return_value=None),
+            patch.object(hotel.hotel_entry, 'room_start', side_effect=lambda f, *a: state['phase'] == 'next_room'),
+            patch.object(hotel.hotel_cards, 'cards_action', return_value=None),
+            patch.object(hotel.hotel_door, 'room_evidence', side_effect=lambda f, *a:
+                         ((3, 8), 'I') if state['phase'] in ('next_room', 'paid') else ((2, 8), 'I')),
+            patch.object(hotel.hotel_door, 'room_prompt', side_effect=lambda f, *a, **kw:
+                         state['phase'] in ('init', 'offset_ocr')),
+            patch.object(hotel.hotel_door, '_read_doors', side_effect=fake_read_doors),
+            patch.object(hotel.hotel_door, 'find_near_portal', side_effect=lambda f, **kw:
+                         (750, 610, 210) if state['phase'] == 'init' else None),
+            patch.object(hotel.hotel_door, '_lit_portal', return_value=None),
+            patch.object(hotel.hotel_door, 'displaced_exit_side', return_value=None),
+            patch.object(hotel.hotel_special, 'stop_reason', side_effect=lambda f, *a:
+                         '非免费，停止' if (state['phase'] == 'paid' or state['steps'] > 80) else None),
+            patch.object(hotel.combat, 'Player', return_value=SimpleNamespace(step=lambda f, *a: {'page': 'unknown'})),
+        ]
+        for p in patches:
+            p.start()
+        try:
+            msg = hotel.run_hotel(task, native, SimpleNamespace(assert_valid=lambda: None), SimpleNamespace(assert_clear=lambda: None))
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertNotIn('近门连续丢失', msg)
+        self.assertNotEqual(actions, ['w'])
+        self.assertGreaterEqual(actions.count('w'), 2)
+        self.assertEqual(actions[-2:], ['w', 'f'])
+        self.assertIn('非免费', msg)
+
+    def test_side_check_failure_stage_counts_as_stale_lock(self):
+        self.assertTrue(hotel._is_stale_lock_stage(
+            '横移复核失败，门标x=656，原门洞x=754，本帧门洞x=744与门标x=656不一致'
+        ))

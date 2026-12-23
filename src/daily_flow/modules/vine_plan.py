@@ -6,8 +6,7 @@ Copyright (c) 2026 Gloaming02 · MIT · licenses/silverpalace-auto-MIT.txt
 from collections import Counter
 import re
 
-from src.daily_flow.modules.vine_rules import MASKED, RANKS, _draw_keep, _remainder, choose
-from src.daily_flow.modules.vine_recog import HAND_COUNTS
+from src.daily_flow.modules.vine_rules import HAND_COUNTS, MASKED, RANKS, _draw_keep, _remainder, choose
 from src.daily_flow.vine_engine import advise, es_play, es_value, market, planner, strategy
 
 SUIT = {'Y': 'M', 'R': 'R', 'B': 'S', 'G': 'F'}
@@ -59,9 +58,9 @@ def _high_target(known, st, need):
     if best['牌型'] in st['levels']:
         threshold = max(threshold, min(420, .70*need/plays))
     if disc and (plays == 1 or best['分数'] < threshold):
-        spent = Counter(c[1] for c in set(st['seen']))
+        spent = Counter(c[1] for c in set(st['seen']) - set(cards))
         seen = {suit: spent[code] for suit, code in SUIT.items()}
-        keep = _draw_keep(known, ranks, [cards.index(c) for c in best['计分牌']], seen=seen)
+        keep = _draw_keep(known, ranks, [i-1 for i in advise.scoring_slots(best)], seen=seen)
         drop = sorted((i for i in range(len(cards)) if i not in keep), key=ranks.__getitem__)[:5]
         if drop:
             return 'discard', [i+1 for i in drop], best
@@ -96,10 +95,11 @@ class Strategy:
             self.decision_trace = {'path': 'legacy_no_score'}
             return choose(cards, discards, plays, needed, levels)
         # 灰纹牌始终留在原位，不参与计分或补牌。只规划可见的 5～9 张牌。
+        # 牌面可以重复（#196），每个位置是一张实体牌；同一张牌被读两次由画面层按牌位拦截。
         visible = [i for i,c in enumerate(cards) if c != MASKED]
         known = [cards[i] for i in visible]
         if (not 1 <= plays <= 4 or not 0 <= discards <= 4 or needed <= 0
-                or len(cards) not in HAND_COUNTS or len(known) < 5 or len(set(known)) != len(known)
+                or len(cards) not in HAND_COUNTS or len(known) < 5
                 or any(not isinstance(c, str) or len(c) != 2 or c[0] not in RANKS or c[1] not in SUIT for c in known)):
             raise ValueError('手牌、比分或次数异常')
         st = dict(plays=plays, disc=discards, last_play=plays == 1, levels=levels,

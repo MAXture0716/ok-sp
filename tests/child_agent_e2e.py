@@ -25,7 +25,7 @@ class Desktop:
 
     def reset(self):
         self.cursor, self.down, self.log = (500, 400), set(), []
-        self.front, self.covered, self.size = HWND, False, (1920, 1080)
+        self.front, self.covered, self.size, self.title = HWND, False, (1920, 1080), 'SilverPalace '
 
     def under(self, point):
         inside = 0 <= point[0] < self.size[0] and 0 <= point[1] < self.size[1]
@@ -91,7 +91,7 @@ def relative(dx, dy):
 
 stub('win32gui', IsWindow=lambda h: h == HWND, IsWindowVisible=lambda h: True, IsIconic=lambda h: False,
      GetClientRect=lambda h: (0, 0, *desk.size), GetForegroundWindow=lambda: desk.front,
-     GetCursorPos=lambda: desk.cursor, GetWindowText=lambda h: 'SilverPalace ',
+     GetCursorPos=lambda: desk.cursor, GetWindowText=lambda h: desk.title,
      GetClassName=lambda h: 'UnrealWindow', EnumWindows=lambda f, _: f(HWND, None), GetAncestor=lambda h, _: h,
      ScreenToClient=lambda h, p: tuple(p), ClientToScreen=lambda h, p: tuple(p), WindowFromPoint=desk.under)
 stub('win32con', GA_ROOT=2)
@@ -112,6 +112,7 @@ from ok.child_session import agent_server, client as ok_client, protocol, win_ap
 
 from src import child_session_agent as agent_module, child_session_runtime as rt  # noqa: E402
 from tests.child_agent_fakes import FakeAgentClient  # noqa: E402
+from tests.child_title_fakes import CONFIRM, HOME, enter  # noqa: E402
 
 psutil.Process = lambda pid=None: SimpleNamespace(exe=lambda: rt.GAME_EXE, name=lambda: rt.GAME_EXE)
 win_api.current_session_id = lambda: 2
@@ -317,24 +318,15 @@ class RealAgentTests(unittest.TestCase):
                 driver.confirmed(rt.BONUS)
                 self.assertFalse(lock.exists())
 
-    def title(self, session, wait):
-        task = SimpleNamespace(next_frame=object)
-        with patch.object(rt, '_task_needs_title_entry', return_value=True), \
-                patch.object(rt, '_title_entry_snapshot', return_value=True), \
-                patch.object(rt, '_wait_after_title_click', wait):
-            return rt.ensure_title_entered(session.adapter, task)
-
     def test_unclear_title_click_is_not_repeated_by_the_next_task(self):
         for cmd, expected in (('click', 1), ('move', 0)):
             with self.subTest(cmd=cmd):
                 session = self.session()
                 session.lose[cmd] = 1
-                wait = MagicMock(return_value='home')
-                with self.assertRaisesRegex(RuntimeError, '标题画面点击失败'):
-                    self.title(session, wait)
-                wait.assert_not_called()
+                self.assertRaises(rt.InputUnclear, enter, session.adapter, CONFIRM)
                 self.assertEqual(desk.log.count(('press', 'left')), expected)
-                self.assertTrue(self.title(session, wait))  # 点击不明只等待；只移动过则可以再点
+                # 点击不明只等待；只移动过则可以再点
+                self.assertTrue(enter(session.adapter, CONFIRM, CONFIRM, CONFIRM, HOME)[0])
                 self.assertEqual(desk.log.count(('press', 'left')), 1)
 
     def test_stalled_click_lands_once_after_the_caller_stopped(self):
@@ -453,6 +445,17 @@ class RealAgentTests(unittest.TestCase):
         desk.down.add(87)
         session.driver.send_key_up('w')
         self.assertEqual((desk.down, session.driver._held_keys), (set(), set()))
+
+    def test_agent_finds_only_the_exact_title(self):
+        """宿主配置的标题是正则，框架不会传给 agent；只比对程序和窗口类会选中同进程的其他窗口。"""
+        session = self.session()
+        self.assertIsNone(session.agent.window.title)
+        for title, found in (('SilverPalace', 1), ('SilverPalace  ', 1), ('SilverPalace Helper', 0), ('', 0)):
+            with self.subTest(title=title):
+                desk.title = title
+                session.agent.window.configure({'exe': [rt.GAME_EXE], 'hwnd_class': rt.GAME_CLASS, 'title': None})
+                self.assertEqual(session.client.call('ok_probe')['match_count'], found)
+                self.assertEqual(session.agent.window.exists, bool(found))
 
     def test_fake_agent_answers_like_the_real_one(self):
         def both(change):

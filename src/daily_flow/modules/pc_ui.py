@@ -1,6 +1,7 @@
 """国服 PC 本地模板。只向动作层交付已确认的页面、状态及按钮中心。"""
 from src.daily_flow.modules.reward_ui import CLOSE, ESC, EVENTS, HOME, MAIL, MENU, OVERLAY, ROAM, SIGN, Snapshot, Target
 from src.daily_flow.template_match import Feature, unique_hit
+from src.daily_flow.modules.training_reward_vision import hud_key
 from src.daily_flow.modules.signin import DONE, READY, WAIT
 from src.daily_flow.modules import detective
 
@@ -102,7 +103,7 @@ def read_pc(frame, task, features, mode):
 
     menu = hit('menu_anchor', 250, 255, 475, 355, threshold=.84)
     label = hit('menu_label', 490, 568, 632, 644, threshold=.82)
-    h = hit('hud_h', 310, 25, 365, 88, threshold=.80)
+    h = hit('hud_h', 310, 25, 365, 88, threshold=.80) or hud_key(frame, features)
     # 收起和展开都保留右下角 Tab。Tab 被遮挡时仍可用左侧任务图标。
     tab = hit('hud_tab', 1780, 1008, 1895, 1069, threshold=.80)
     j = not tab and hit('hud_j', 38, 134, 108, 220, threshold=.81)

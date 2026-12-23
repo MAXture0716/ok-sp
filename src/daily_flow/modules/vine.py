@@ -5,11 +5,12 @@ from time import perf_counter_ns
 from uuid import uuid4
 
 from src.daily_flow.frame_gate import _same_capture
-from src.daily_flow.modules.vine_rules import MASKED, RANKS, VALUES, choose, score
+from src.daily_flow.modules import vine_rules
+from src.daily_flow.modules.vine_rules import HAND_COUNTS, HAND_TEXTS, MASKED, RANKS, VALUES, choose, score, thrown_gone
 from src.daily_flow.modules.vine_plan import LOCAL_POLICY, POLICIES, POLICY_OPTION, Strategy, read_round, read_scores
 from src.daily_flow.vine_engine.target_guard import confirmed_target
 from src.daily_flow.modules.vine_recog import (
-    card_center_x, discard_confirmed, discard_count, read_hand, selection_matches,
+    card_center_x, discard_confirmed, discard_count, read_hand, selection_matches, unread_reason,
 )
 from src.daily_flow.modules.vine_roles import (
     ROLES, assess_carousel, chapter_from_carousel, chapter_from_stage, carousel_progress, role_from_rules,
@@ -275,7 +276,7 @@ class Player:
         if self._selecting and cached and cached[0] == pixels:
             return cached[1]
         text = _text(frame, task, box)
-        if text in ('9/9','11/11') or read_scores(text):
+        if (text in HAND_TEXTS and text != '8/8') or read_scores(text):
             self._numbers[box] = pixels, text
         else:
             self._numbers.pop(box, None)
@@ -339,6 +340,7 @@ class Player:
         else:
             missing += [name for name, value in (('弃牌剩余次数', discards), ('出牌剩余次数', plays)) if value is None]
         return {'data': data, 'discards': discards, 'plays': plays, 'missing': '、'.join(missing),
+                'unread': '' if data else unread_reason(frame, count, match),
                 'seen': {'cards': data[0] if data else None, 'selected': data[1] if data else None,
                          'discards': discards, 'plays': plays}}
 
@@ -390,7 +392,7 @@ class Player:
         playing = old['action'] == 'play'
         if (raised or plays != old['plays'] - int(playing)
                 or discards != old['discards'] - int(not playing)
-                or any(old['cards'][i] in cards for i in old['choice'])
+                or not thrown_gone(old['cards'], old['choice'], cards)
                 or (old['scores'] and (not scores or scores[1] != old['scores'][1]
                     or (scores[0] <= old['scores'][0] if playing else scores[0] != old['scores'][0])))):
             self._receipt = self._receipt_frame = None
@@ -585,7 +587,8 @@ class Player:
         edge = False
         if count is None:
             size = self._number_text(frame, task, size_box)
-            count = {'9/9': 9, '11/11': 11}.get(size)
+            # 八张只认模板；这里须整串相同，1/10、10/11、未发齐的 7/10 都不算。
+            count = HAND_TEXTS.get(size) if size != '8/8' else None
             edge = (count is None and (size == '8/8' or not re.search(r'[0-9]', size))
                     and bool(match('size', *size_box, threshold=SIZE_EDGE)))
             count = 8 if edge else count
@@ -596,7 +599,8 @@ class Player:
         review = (self._review_table(frame, match, count)
                   if order and not discard and count is not None and not edge else None)
         def gap(missing):
-            return {'page': 'unknown', 'missing': missing, 'seen': review['seen']}
+            why = review['unread']
+            return {'page': 'unknown', 'missing': missing, 'seen': review['seen'], **({'unread': why} if why else {})}
         if review and not review['missing']:
             table = True
         if count is None or not table:
@@ -605,15 +609,21 @@ class Player:
             if carousel_gap and not table:
                 return carousel_gap
             return gap(review['missing']) if review else unknown
+        if count not in vine_rules.LIVE_HAND_COUNTS:
+            # 牌位没有实机画面依据：数量已读准也不给出手牌状态，不会有点击（#193）。
+            # 弃牌按钮受亮底影响时，上面的局部复核已读过牌，结果在这里丢弃。
+            return {'page': 'unknown', 'reason': f'手牌 {count} 张的牌位还没有用实机画面核对，暂不操作',
+                    'unsupported': True}
         data = (review['data'] if review else read_hand(frame, match) if count == 8
                 else read_hand(frame, match, count))
-        if edge and (not data or any(read_hand(frame, match, n) for n in (9, 11))):
+        if edge and (not data or any(read_hand(frame, match, n) for n in HAND_COUNTS if n != 8)):
             # 边缘读数只认完整且唯一的八张布局；残牌、模糊或其他张数都不授权。
             if self._submitted:
                 self.wait_phase = 'count'
             return unknown
         if not data:
-            return {'page': 'unknown', 'reason': '手牌未读全'}
+            why = unread_reason(frame, count, match)
+            return {'page': 'unknown', 'reason': '手牌未读全', **({'unread': why} if why else {})}
         cards, raised = data
         active = bool(raised)
         if not review and not _play_ready(match, active):

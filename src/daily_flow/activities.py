@@ -5,6 +5,7 @@ from time import monotonic, sleep
 from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.key_runtime import check_key_runtime
+from src.daily_flow.modules import vine_rules
 from src.daily_flow.template_match import Feature, unique_hit
 from src.daily_flow.window_retry import RetryExhausted, WindowRetry, WindowTemporarilyBlocked
 from src.resolution import normalize_frame, supported_size
@@ -121,8 +122,8 @@ def _vine_win_stage(hit):
 def point_allowed(mode, page, point):
     x,y = point
     if mode == 'vine' and page == 'hand' and y in (780, 938, 965):
-        from src.daily_flow.modules.vine_recog import HAND_COUNTS, card_center_x
-        return any(x == card_center_x(n,i) for n in HAND_COUNTS for i in range(n))
+        from src.daily_flow.modules.vine_recog import card_center_x
+        return any(x == card_center_x(n,i) for n in vine_rules.LIVE_HAND_COUNTS for i in range(n))
     return any(l <= x < r and t <= y < b for l,t,r,b in AREAS[mode].get(page, ()))
 
 
@@ -334,6 +335,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
 
     def redeal_stop():
         phase = VINE_REDEAL_PHASES.get(redeal_phase or 'transition')
+        if state.get('unsupported'):
+            phase = state['reason']     # 换牌后张数变成实机未启用的：等待期满时写明真正的原因（#193）
         return (f'新手牌确认超过提交后 {redeal_limit():g} 秒（{phase}，复核 {redeal_reviews} 次），'
                 f'未接受迟到画面，停止操作')
 
@@ -385,7 +388,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             player.counter_pass = redeal_reviews if pending_hand is not None else 0
         state = player.step(frame, task, hit)
         page = state['page']
-        lacking = f"（缺少：{state['missing']}）" if state.get('missing') else ''
+        lacking = '，'.join(filter(None, (state.get('missing') and f"缺少：{state['missing']}", state.get('unread'))))
+        lacking = f'（{lacking}）' if lacking else ''
         if state.get('exit_block') != exit_block:
             # 只在原因变化时写一次。原因还在时，占住下面「等待牌局动画」的提示，不让它盖掉。
             exit_block = state.get('exit_block')
@@ -718,7 +722,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 round_due = False
                 progressed()
             hand_count = state.get('hand_size', len(state.get('cards', ())))
-            if hand_count in (8, 9, 11):
+            if hand_count in vine_rules.LIVE_HAND_COUNTS:
                 task.vine_hand_count = hand_count
         if mode == 'vine' and page == 'hand' and pending_hand and redeal_late(now):
             return redeal_stop()
@@ -869,7 +873,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             same = identity == last_click
             # 仅在原页原目标仍清晰可见时重试。牌序、已选、弃牌和出牌次数均在签名中。
             card = (mode == 'vine' and page == 'hand' and point[1] in (780, 965)
-                    and len(state.get('cards', ())) in (8, 9, 11) and state.get('selected') is not None)
+                    and len(state.get('cards', ())) in vine_rules.LIVE_HAND_COUNTS and state.get('selected') is not None)
             # 回合胜利点空白后仍停在同页：按原重试次数和间隔，经发送前复核后有限重试。
             safe_retry = (card or (mode == 'vine' and page in ('challenge','loss_summary','win_summary','round_win')))
             retry = (safe_retry and same and signature == previous
@@ -1022,10 +1026,15 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                             if current != state:
                                 if player.evidence_gap(current, state):
                                     more = f'，已补读 {looked} 张新帧' if looked else ''
+                                    # 停止文字按「目标：证据」归类，牌位说明里不再出现冒号。
+                                    slot = (current.get('unread') or '').replace('：', '，')
+                                    lack = current['missing'] + (f'（{slot}）' if slot else '')
                                     raise RuntimeError(f"红藤点击前牌桌证据不足，未点击（{label}："
-                                                       f"{current['missing']}未确认{more}）")
+                                                       f"{lack}未确认{more}）")
                                 detail = (current.get('reason') or current['page'] if not current.get('missing')
                                           else '手牌、抬起的牌或剩余次数已变化')
+                                if current.get('unread'):
+                                    detail += f"，{current['unread']}"
                                 raise RuntimeError(f'红藤牌面或选中位置变化，未提交（{label}：{detail}）')
                             return
                         if page == 'result':

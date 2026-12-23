@@ -235,12 +235,16 @@ def phone_marker(frame):
     b,g,r = cv2.split(frame[100:520,200:1700,:3].astype('int16'))
     mask = ((b>135)&(b-r>30)&(b>g)).astype('uint8')
     groups = cv2.morphologyEx(mask,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_RECT,(7,7)))
-    targets = [(int(x+w//2)+200,int(w)) for x,y,w,h,n in cv2.connectedComponentsWithStats(groups)[2][1:]
+    targets = [(int(x+w//2)+200,int(w),int(n)) for x,y,w,h,n in cv2.connectedComponentsWithStats(groups)[2][1:]
                if 18<=w<=78 and 14<=h<=75 and .75*h<=w<=1.65*h and n>=150
                and (r[y:y+h,x:x+w]>145).sum()>90]
-    if len(targets)!=1:
+    if not targets:
         return None
-    center,width = targets[0]
+    if len(targets) > 1:
+        targets.sort(key=lambda t: t[2], reverse=True)
+        if targets[0][2] < 3 * targets[1][2]:
+            return None
+    center,width,_ = targets[0]
     return center - max(710,min(845,935-4*width)),width
 
 

@@ -26,6 +26,11 @@ class WindowLeaseManager:
         self._owner = owner
         return WindowLease(self, owner)
 
+    @property
+    def held(self) -> bool:
+        """是否有任务正在操作游戏窗口。只读，供界面和切换保护判断。"""
+        return self._lock.locked()
+
     def _release(self, owner) -> None:
         if self._owner is owner:
             self._owner = None
@@ -64,6 +69,20 @@ def default_lease_manager() -> WindowLeaseManager:
 
 def acquire_window_lease(manager: WindowLeaseManager | None = None) -> WindowLease:
     return (manager or default_lease_manager()).acquire()
+
+
+def refused(message: str, error: type = RuntimeError) -> Exception:
+    """截图方式切换后，旧输入被拒绝时抛出的异常。
+
+    常驻任务（TriggerTask）改用 OK 的停止异常：框架只结束这一次运行。用普通异常的话，框架会关掉它的开关并保存。
+    """
+    from ok import og
+    executor = getattr(og, 'executor', None)
+    triggers = getattr(executor, 'trigger_tasks', None)
+    if isinstance(triggers, list) and executor.current_task in triggers:
+        from ok.task.exceptions import TaskDisabledException
+        return TaskDisabledException()
+    return error(message)
 
 
 def check_task_runtime(task: Any) -> None:

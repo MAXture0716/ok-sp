@@ -6,13 +6,14 @@ from src.resolution import supported_size
 from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.template_match import Feature, unique_hit
+from src.daily_flow.modules.training_reward_vision import hud_key
 
 
 def available():
     return any(Path('assets/templates').glob('sp_auto_settings_gear_1920x1080_*.png'))
 
 
-def classify(hit):
+def classify(hit, bright_key=None):
     def s(name, *box, threshold=.82):
         return hit('settings_'+name, *box, threshold)
 
@@ -51,7 +52,7 @@ def classify(hit):
             and hit('combat_e_key',1740,870,1855,928,.71)
             and hit('combat_shift',1740,601,1920,667,.67)):
         return 'in_combat', None
-    if (hit('hud_h',310,25,365,88,.80)
+    if ((hit('hud_h',310,25,365,88,.80) or bright_key and bright_key())
             and (hit('hud_tab',1780,1008,1895,1069,.80) or hit('hud_j',38,134,108,220,.81))
             and (hit('hud_esc',1780,77,1895,135,.81) or hit('hud_alt',1780,77,1895,135,.81))):
         return 'world', None
@@ -121,7 +122,7 @@ def ensure_simple(task, native, lease, journal, *, combat=False):
             raise RuntimeError('战斗设置检查中窗口绑定发生变化')
         def hit(key,x,y,r,b,threshold):
             return unique_hit(frame,features,Feature('sp_auto_'+key,(x/1920,y/1080,r/1920,b/1080)),threshold)
-        view = classify(hit)
+        view = classify(hit, lambda: hud_key(frame, features))
         guard()
         return view
 

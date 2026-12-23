@@ -30,7 +30,7 @@ def direct(frame, hit):
         return button
 
 
-def recognize(frame, task, hit, target):
+def recognize(frame, task, hit, target, *, bright_key=None):
     if target not in TARGETS or indirect(hit):
         return Scene()
 
@@ -40,7 +40,9 @@ def recognize(frame, task, hit, target):
         return tuple(w.text.strip().replace(' ', '') for w in _read(task,frame,box))
 
     if hit('training_heading', 560,182,784,290,.90):
-        step = list_target(frame, hit, target)
+        step = list_target(frame, hit, target, read=lambda box: [
+            (w.text.strip().replace(' ', ''), round(w.x*1920), round(w.y*1080)) for w in _read(task, frame, box)]
+            if callable(getattr(task, 'ocr', None)) else [])
         if step:
             return Scene(*step, _balance(task,frame,1571))
         return Scene()
@@ -54,7 +56,8 @@ def recognize(frame, task, hit, target):
                 return Scene('travel',point)
         return Scene()
 
-    if hit('hud_h',310,25,365,88,.84):
+    # H 键底板半透明，亮色天空下整块模板会不过线，改比键帽内部。
+    if hit('hud_h',310,25,365,88,.84) or bright_key and bright_key():
         # 传送后只允许朝正前方的同名、同分类标记短距离接近。
         if target == EXERCISE and any(
                 hit('training_'+key,641,221,1055,473,.76)

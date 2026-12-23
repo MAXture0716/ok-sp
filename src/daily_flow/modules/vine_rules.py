@@ -2,6 +2,12 @@ from collections import Counter
 from itertools import combinations
 
 RANKS = '23456789tjqka'
+# 支持的手牌数，读牌、数量读数、策略、点选和离线对照共用（#193）。新增张数时在 vine_recog._slot_x 补牌位。
+HAND_COUNTS = (8, 9, 10, 11)
+# 实机启用的手牌数：牌位须有该张数的实机画面依据。十张的牌位是按其他张数推算的，只供离线对照；
+# 用真实 10/10 画面核对牌位后，把 10 加进来即可启用。
+LIVE_HAND_COUNTS = (8, 9, 11)
+HAND_TEXTS = {f'{n}/{n}': n for n in HAND_COUNTS}   # 手牌已发齐的数量读数，须整串相同
 MASKED = '??'  # 仅由画面层确认的灰纹遮蔽牌；普通识别失败不能使用。
 # 国服《红藤》录像 270 秒，1 级「传闻 × 可信度」，不含知情者等加成。
 VALUES = {
@@ -10,11 +16,18 @@ VALUES = {
     '双发': (40, 2), '成对': (30, 2), '散证': (10, 1),
 }
 
+def _five_alike(cards):
+    """五张同点数只有出现重复牌时才可能凑出，计分没有证据，不作为候选。"""
+    return len(cards) == 5 and len({c[0] for c in cards}) == 1
+
+
 def score(cards, levels=None):
-    """返回牌型、估分和参与计分的牌索引。A 只按高位参与顺子。"""
-    if (not 1 <= len(cards) <= 5 or len(set(cards)) != len(cards)
+    """返回牌型、估分和参与计分的牌索引。A 只按高位参与顺子。同牌面的牌按张计，索引各自独立。"""
+    if (not 1 <= len(cards) <= 5
             or any(len(c) != 2 or c[0] not in RANKS or c[1] not in 'RYGB' for c in cards)):
         raise ValueError('牌组不合法')
+    if _five_alike(cards):
+        raise ValueError('五张相同点数未验证')
     ranks = [RANKS.index(c[0])+2 for c in cards]
     freq = Counter(ranks)
     flush = len(cards) == 5 and len({c[1] for c in cards}) == 1
@@ -50,11 +63,22 @@ def score(cards, levels=None):
                              for i in indices))*multiplier, indices
 
 
+def thrown_gone(before, chosen, after):
+    """提交后画面上的手牌里，所选的牌是否都已离手（#196）。按张数比较：同牌面没有选的那几张应当还在。
+
+    所选牌面多一张都不算。可能是旧牌还没换完，也可能真的补来同牌面的牌，单看画面无法区分，
+    仍按原来的等待和停止处理。没有重复牌时与「所选牌面都不再出现」完全相同。"""
+    kept = Counter(card for i, card in enumerate(before) if i not in chosen)
+    now = Counter(after)
+    return all(now[before[i]] == kept[before[i]] for i in chosen)
+
+
 def _draw_keep(cards, ranks, counted, *, seen=None):
     """弃牌时优先留四张同族、三张同点，再考虑三张同族、双发、近顺。"""
     suits = [tuple(i for i, card in enumerate(cards) if card[1] == suit) for suit in 'RYGB']
     def left(group):
-        return 13 - len(group) - (seen.get(cards[group[0]][1], 0) if group and seen else 0)
+        # 按牌面算剩余：手里有两张相同的牌时只占一种。
+        return 13 - len({cards[i] for i in group}) - (seen.get(cards[group[0]][1], 0) if group and seen else 0)
     suit = max(suits, key=lambda group: (len(group), left(group), sum(ranks[i] for i in group)))
     if len(suit) >= 4 and left(suit) > 0:
         return sorted(suit, key=ranks.__getitem__, reverse=True)[:4]
@@ -91,15 +115,15 @@ def _remainder(cards, ranks, play):
 
 
 def choose(cards, discards, plays, needed=None, levels=None):
-    """八或九个原牌位中只使用可见牌，不选择或猜测灰纹遮蔽牌。"""
-    if len(cards) not in (8, 9) or not 1 <= plays <= 4 or not 0 <= discards <= 4:
+    """支持的手牌数内，原牌位中只使用可见牌，不选择或猜测灰纹遮蔽牌。"""
+    if len(cards) not in HAND_COUNTS or not 1 <= plays <= 4 or not 0 <= discards <= 4:
         raise ValueError('手牌或剩余次数异常')
     visible = tuple(i for i, card in enumerate(cards) if card != MASKED)
     known = tuple(cards[i] for i in visible)
+    # 牌面可以重复（#196）：每个索引是一张实体牌。同一张牌被读两次由画面层按牌位拦截。
     if (len(known) < 5 or any(not isinstance(c, str) or len(c) != 2
-                            or c[0] not in RANKS or c[1] not in 'RYGB' for c in known)
-            or len(set(known)) != len(known)):
-        raise ValueError('可见手牌不足、重复或未识别')
+                            or c[0] not in RANKS or c[1] not in 'RYGB' for c in known)):
+        raise ValueError('可见手牌不足或未识别')
     action, selected, kind, value = _choose_visible(known, discards, plays, needed, levels)
     return action, tuple(visible[i] for i in selected), kind, value
 
@@ -107,6 +131,8 @@ def choose(cards, discards, plays, needed=None, levels=None):
 def _choose_visible(cards, discards, plays, needed, levels):
     options = []
     for ix in combinations(range(len(cards)), 5):
+        if _five_alike([cards[i] for i in ix]):
+            ix = ix[:4]     # 改按其中四张比较
         kind, value, counted = score([cards[i] for i in ix], levels)
         options.append((value, kind, tuple(ix[i] for i in counted), ix))
     value, kind, keep, _ = max(options, key=lambda a: a[0])

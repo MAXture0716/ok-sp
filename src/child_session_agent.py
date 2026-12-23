@@ -3,14 +3,16 @@
 Runs inside the Windows child session in place of ok/child_session/agent.py.
 The upstream capture, protocol, launcher helpers and pynput backend stay intact.
 This wrapper only adds strict input preflight, held-key ownership, release on
-input error, a read-only ok_probe command used by the host driver, and a stricter
-replacement for the upstream startup-app cleanup (child_session_guard).
+input error, a read-only ok_probe command used by the host driver, exact game-title
+matching, and a stricter replacement for the upstream startup-app cleanup
+(child_session_guard).
 """
 from __future__ import annotations
 
 import ctypes
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -23,6 +25,8 @@ LAUNCHER_TITLE = "白银之城"
 LAUNCHER_CLASS = "Qt693QWindowOwnDCIcon"
 LAUNCHER_EXES = {"silverpalacelaunchercn.exe", "launcher.exe"}
 LAUNCHER_START_LABELS = {"开始游戏", "start game"}
+# 与 src.config.GAME_TITLE_RE 相同；agent 不导入 src.config（会加载宿主的识图依赖）。
+GAME_TITLE_RE = re.compile(r"^\s*SilverPalace\s*\Z")
 
 
 def _boot_log(message):
@@ -552,11 +556,32 @@ def _install_guard_on_agent(agent):
     agent.close_startup_apps = lambda: guard.run_startup_cleanup(agent)
 
 
+def _install_game_window_title(agent_server):
+    """Require the exact game title besides the upstream exe/class match.
+
+    ok-script's window_spec only forwards string titles, so the compiled title of the
+    unified config reaches the agent as None and upstream would match exe and class only.
+    """
+    Window = agent_server.GameWindow
+    original_matches = Window._matches
+
+    def matches(self, hwnd):
+        if not original_matches(self, hwnd):
+            return False
+        import win32gui
+        try:
+            return GAME_TITLE_RE.search(win32gui.GetWindowText(hwnd) or "") is not None
+        except Exception:
+            return False
+    Window._matches = matches
+
+
 def _install():
     global _PATCHED
     if _PATCHED:
         return
     from ok.child_session import agent_input, agent_server, host
+    _install_game_window_title(agent_server)
     host.agent_script = lambda: _SCRIPT
     # The child-session profile may deny writes; both sides share this locator.
     # configure_child_state() honors OK_SP_CHILD_STATE_DIR; do not overwrite it

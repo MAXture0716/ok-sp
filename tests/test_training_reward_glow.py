@@ -8,7 +8,7 @@ try:
 except ModuleNotFoundError:
     cv2 = None
 
-from src.daily_flow.modules.training_reward_vision import GLOW_SHAPES, glow_marker, key_inside, observe_reward_marker
+from src.daily_flow.modules.training_reward_vision import GLOW_SHAPES, glow_marker, hud_key, key_inside, observe_reward_marker
 
 TEMPLATES = Path(__file__).resolve().parents[1] / 'assets' / 'templates'
 
@@ -42,6 +42,15 @@ class KeyInsideTests(unittest.TestCase):
         noise = np.random.default_rng(1).integers(0, 255, (1080, 1920, 3), np.uint8)
         self.assertFalse(key_inside(noise, key))
         self.assertFalse(key_inside(self.frame(cv2.flip(cv2.transpose(key), 0)[:key.shape[0], :key.shape[1]], None), key))
+
+    def test_hud_key_covers_a_washed_out_border_only(self):
+        from types import SimpleNamespace
+        key = template('hud_h')
+        features = SimpleNamespace(feature_dict={'sp_auto_hud_h': SimpleNamespace(mat=key)})
+        self.assertTrue(hud_key(self.frame(key, 255), features))
+        self.assertFalse(hud_key(np.full((1080, 1920, 3), 60, np.uint8), features))
+        self.assertFalse(hud_key(self.frame(key, 255), None))
+        self.assertFalse(hud_key(self.frame(key, 255), SimpleNamespace(feature_dict={})))
 
     def test_bright_key_also_needs_clear_alt(self):
         def hit(alt):

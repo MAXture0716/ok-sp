@@ -69,9 +69,9 @@ class VineTests(unittest.TestCase):
         action, chosen, kind, points = vine.choose(cards, 0, 1)
         self.assertEqual((action, chosen, kind), ('play', (0,1,2,3,8), '族中秘闻'))
         self.assertEqual(points, 1510)
-        for size in (7, 10):
+        for size in (7, 12):
             with self.assertRaises(ValueError):
-                vine.choose((cards+['2B'])[:size], 1, 1)
+                vine.choose((cards+['2B', '3B', '4Y'])[:size], 1, 1)
         action, chosen, _, _ = vine.choose(cards, 3, 4, 5000)
         self.assertLessEqual(len(chosen), 5)
         self.assertTrue(all(0 <= i < 9 for i in chosen))
@@ -89,7 +89,7 @@ class VineTests(unittest.TestCase):
         self.assertEqual(cards, tuple(n+'G' for n in 'akqjt9876'))
         self.assertEqual(raised, ())
         self.assertEqual([box[0]+33 for box in regions], [534+98*i for i in range(9)])
-        self.assertIsNone(vine.read_hand(frame, hit, 10))
+        self.assertIsNone(vine.read_hand(frame, hit, 12))
         self.assertIsNone(vine.read_hand(frame, _hit(expected[:-1]+('??',)), 9))
 
     def test_nine_card_player_requires_visible_count_and_maps_selection(self):
@@ -105,7 +105,7 @@ class VineTests(unittest.TestCase):
             self.assertEqual(view['click'], (569,965))
             self.assertEqual(view['hand_size'], 9)
             self.assertEqual(read.call_args.args[2], 9)
-        with patch.object(vine, '_text', return_value='10/10'), patch.object(vine, 'read_hand') as read:
+        with patch.object(vine, '_text', return_value='10/11'), patch.object(vine, 'read_hand') as read:
             self.assertNotIn('click', vine.Player().step(frame,None,hit))
             read.assert_not_called()
 
@@ -296,7 +296,7 @@ class VineTests(unittest.TestCase):
         self.assertEqual(vine.choose(cards, 4, 4)[:2], ('discard', (0, 5, 6, 7)))
         self.assertEqual(vine.choose(cards, 4, 4, 20)[:2], ('play', (4, 5)))
         self.assertEqual(vine.choose(cards, 0, 4)[0], 'play')
-        for invalid in (cards[:-1], cards[:-1]+cards[:1]):
+        for invalid in (cards[:-1], cards+cards[:4]):
             with self.assertRaises(ValueError):
                 vine.choose(invalid, 1, 1)
 

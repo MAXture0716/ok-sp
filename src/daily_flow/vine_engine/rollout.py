@@ -1,7 +1,7 @@
 # silverpalace-auto/rollout.py @ cb9afc49b2a3a82a46810cbf821d21b014a68244
 # Copyright (c) 2026 Gloaming02 · MIT · licenses/silverpalace-auto-MIT.txt
 """Shared deterministic multi-play search, independent of simulator and GUI."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 from itertools import combinations
 import random
@@ -15,6 +15,7 @@ def order(card):
 
 
 def unseen(cards, st):
+    """估算用的剩余牌：标准 52 种牌面去掉已见的。重复牌的来源和张数未知，不推测多出的牌；结果不会为负。"""
     known = set(cards) | set(st.get('seen', []))
     return [r+s for r in advise.RANKS if not (st.get('no_face') and r in 'JQK')
             for s in 'MRSF' if r+s not in known]
@@ -34,14 +35,14 @@ def proposals(hand, owned):
     # Cheap follow-up policy. Score representative hands with the real evaluator.
     ranks, suits = groups(hand, '同盟' in owned)
     yield hand[:1]
-    yield hand[:5]
+    yield hand[:4] if advise.five_alike(hand[:5]) else hand[:5]
     pairs = []
     for group in ranks.values():
         if len(group) >= 2:
             pairs.append(group)
             yield tuple(group[:2])
             if len(group) > 2:
-                yield tuple(group)
+                yield tuple(group[:4])   # 重复牌可使同点数超过四张
     for a,b in combinations(pairs,2):
         yield tuple(a[:2]+b[:2])
         if len(a)>=3:
@@ -49,7 +50,7 @@ def proposals(hand, owned):
         if len(b)>=3:
             yield tuple(a[:2]+b[:3])
     for group in suits.values():
-        if len(group)>=5:
+        if len(group)>=5 and not advise.five_alike(group[:5]):
             yield tuple(group[:5])
     high = [v[0] for v in ranks.values()]
     for start in range(len(high)-4):
@@ -81,7 +82,14 @@ def candidates(cards, st, base, choices):
             add('play', alt['位置'], alt)
     if st['disc']:
         def keep(group):
-            add('discard', [i for i,c in reversed(list(enumerate(cards,1))) if c not in group][:5], best)
+            left = Counter(group)
+            drop = []
+            for i,c in reversed(list(enumerate(cards,1))):
+                if left[c] > 0:
+                    left[c] -= 1      # 逐张保留：同牌面的另一张仍可弃
+                else:
+                    drop.append(i)
+            add('discard', drop[:5], best)
         keep(best['计分牌'])
         ranks, suits = groups(cards, '同盟' in strategy.names(st))
         keep([c for v in ranks.values() if len(v)>=2 for c in v])
@@ -164,7 +172,7 @@ def evaluator(cards, st, need):
             else:
                 disc -= 1
             end = offset+len(picked)
-            hand = tuple(sorted([c for c in hand if c not in picked]+deck[offset:end], key=order))
+            hand = tuple(sorted(advise.without(hand, picked)+deck[offset:end], key=order))
             offset = end
             (points, used, boost), combo = max(
                 ((score(x, plays == 1, disc, pairs, fives), x) for x in proposals(hand, owned)),
@@ -176,7 +184,7 @@ def evaluator(cards, st, need):
                 _, suits = groups(hand,'同盟' in owned)
                 suit = max(suits.values(),key=len)
                 keep = suit if len(suit)==4 and len(used)<4 else used
-                picked = tuple(c for c in reversed(hand) if c not in keep)[:5]
+                picked = tuple(reversed(advise.without(hand, keep)))[:5]
             else:
                 kind, picked = 'play', combo  # non-scoring cards leave too
 

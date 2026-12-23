@@ -80,14 +80,14 @@ def frames(spec, start=0.):
     return out
 
 
-def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False):
+def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False, simple=None, info=None, timed=True, touch_at=None):
     """返回 (sim, 结束信息或异常)。sequence 为 [(时间, 种类)]。"""
     sim = Sim()
-    base = dict(page='combat', label='限时战斗', timed=True, layout=0, ultimate_ready=False,
+    base = dict(page='combat', label='限时战斗', timed=timed, layout=0, ultimate_ready=False,
                 skill_ready=False, skill_dim=False, ultimate_dim=False, lock_hint=False,
                 parry=False, dodge=False)
     states = {'A': base, 'P': dict(base, parry=True), 'D': dict(base, dodge=True),
-              'U': {'page': 'unknown', 'label': '未确认'}}
+              'U': {'page': 'unknown', 'label': '未确认'}, 'C': {'page': 'cleared', 'label': '敌人已全部击败'}}
     pending = iter(sequence)
     current = [None]
     window = SimpleNamespace(hwnd=7)
@@ -101,7 +101,7 @@ def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False):
                                check_enabled=Mock(), _last_frame_time=1.)
     config = {'总超时（秒）': 90, combat.ATTACK: attack, combat.OPTIONAL['parry']: parry,
               combat.OPTIONAL['dodge']: dodge}
-    task = SimpleNamespace(executor=executor, config=config, info_set=Mock(), sleep=Mock())
+    task = SimpleNamespace(executor=executor, config=config, info_set=info or Mock(), sleep=Mock())
 
     def next_frame():
         try:
@@ -134,10 +134,14 @@ def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False):
             patch.object(combat, 'AttackHold', return_value=hold), \
             patch.object(combat, '_controller', side_effect=controller), \
             patch.object(combat, 'prompt_regions', return_value={}), \
+            patch.object(combat.fight_icon, 'simple_mode', side_effect=lambda _: simple), \
             patch.object(combat.Player, 'step', side_effect=lambda *_: current[0]):
         try:
             result = combat.run_combat(task, native, SimpleNamespace(assert_valid=Mock()),
-                                       SimpleNamespace(assert_clear=Mock()))
+                                       SimpleNamespace(assert_clear=Mock()),
+                                       **({} if simple is None else dict(
+                                           untimed=True, lost_after=8.,
+                                           player_acting=lambda: touch_at is not None and sim.now >= touch_at)))
         except RuntimeError as error:
             result = error
     sim.advance(sim.now + 1)  # 剩余计时器到点也不得再按下
@@ -375,6 +379,44 @@ class DodgeTimingTests(unittest.TestCase):
         presses = [b for _, k, b in sim.events if k == 'down' and b != 'left']
         self.assertEqual(presses, ['right', 'shift'])
         self.assertEqual(sim.down, set())
+
+    def test_untimed_fight_releases_when_all_down_and_ends_soon_after(self):
+        info = Mock()
+        sim, result = run(frames('20A 30C 200U'), simple=True, info=info)
+        lefts = [t for t, kind, button in sim.events if button == 'left' and kind == 'down']
+        self.assertTrue(lefts and max(lefts) < 20*DT)  # 数字相同后不再普攻
+        self.assertEqual(sim.down, set())
+        self.assertIn('战斗画面消失', result)
+        self.assertLess(sim.now, 50*DT + combat.CLEARED_LOST + 1.5)  # 不等满 8 秒
+        info.assert_any_call('操作模式', '简化模式已开启')
+
+    def test_player_input_during_held_attack_releases_at_once(self):
+        touch = 20*DT
+        sim, result = run(frames('200A'), simple=True, touch_at=touch)
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn('手动', str(result))
+        self.assertEqual(sim.down, set())
+        ups = [t for t, kind, button in sim.events if (kind, button) == ('up', 'left')]
+        self.assertLess(max(ups)-touch, 2*DT)
+        self.assertFalse([t for t, kind, _ in sim.events if kind == 'down' and t > touch])
+
+    def test_own_input_does_not_stop_the_fight(self):
+        sim, result = run(frames('60A'), simple=True)
+        self.assertNotIsInstance(result, RuntimeError)
+        self.assertTrue(any(kind == 'down' for _, kind, _ in sim.events))
+
+    def test_next_wave_after_all_down_is_fought(self):
+        sim, _ = run(frames('10A 20C 20A'), simple=True)
+        self.assertTrue(any(t >= 30*DT for t, kind, button in sim.events if (kind, button) == ('down', 'left')))
+
+    def test_missing_simple_mode_warns_once_without_stopping(self):
+        for timed, words in ((False, '没看到简化模式'), (True, '对决强敌')):
+            info = Mock()
+            sim, _ = run(frames('150A'), simple=False, info=info, timed=timed)
+            notes = [c.args[1] for c in info.call_args_list if c.args[0] == '操作模式']
+            self.assertEqual(len(notes), 1)
+            self.assertIn(words, notes[0])
+            self.assertTrue(any(t > combat.MODE_WAIT for t, kind, button in sim.events if button == 'left'))
 
 
 if __name__ == '__main__':

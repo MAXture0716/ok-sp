@@ -42,9 +42,11 @@ def _text(size):
 
 
 class StartupResize:
-    """一次开始点击中的调窗状态。requested 为 --resize 尺寸，auto_enabled 返回自动调窗是否开启。"""
+    """一次开始点击中的调窗状态。requested 为 --resize 尺寸，auto_enabled 返回自动调窗是否开启。
 
-    def __init__(self, requested=None, auto_enabled=lambda: False):
+    launched 为 True 表示游戏由本次启动打开：没有调窗也须取得连续新帧（#211）。"""
+
+    def __init__(self, requested=None, auto_enabled=lambda: False, launched=False):
         if requested is not None:
             requested = tuple(requested)
             reason = unsupported_reason(requested)
@@ -52,6 +54,7 @@ class StartupResize:
                 raise RuntimeError(f'--resize 指定的尺寸不受支持：{reason}。未改动游戏窗口，未运行任务。')
         self.requested = requested
         self.auto_enabled = auto_enabled
+        self.launched = launched
         self.resizes = 0
         self.reason = ''
         self._reached = False  # 最近一次调窗后，客户区达到过目标
@@ -66,7 +69,7 @@ class StartupResize:
 
     def interrupted(self, reason='窗口或客户区仍在变化'):
         """窗口、客户区或截图状态有变化，或取帧中断：已计的帧作废，须重新连续取得。"""
-        if self.resizes:
+        if self.resizes or self.launched:
             self._not_confirmed(reason)
 
     def accepts(self, size):
@@ -119,8 +122,8 @@ class StartupResize:
         self._deadline = now + stable_for + CONFIRM_SECONDS
 
     def confirm(self, window, target, grab):
-        """调过窗时，每次取一张新帧核对，连续 CONFIRM_FRAMES 张一致才返回 True。"""
-        if not self.resizes:
+        """调过窗或由本次启动打开游戏时，每次取一张新帧核对，连续 CONFIRM_FRAMES 张一致才返回 True。"""
+        if not self.resizes and not self.launched:
             return True
         if target != self._counted:
             self._fresh, self._counted = 0, target
@@ -135,7 +138,7 @@ class StartupResize:
         except RuntimeError as exc:
             return self._not_confirmed(str(exc))
         self._fresh += 1
-        self.reason = '等待调窗后的画面稳定'
+        self.reason = '等待调窗后的画面稳定' if self.resizes else '等待游戏画面稳定'
         if self._fresh < CONFIRM_FRAMES:
             return False
         self._deadline = None  # 已确认；若之后又中断，重新计时

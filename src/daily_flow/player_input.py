@@ -1,0 +1,121 @@
+"""玩家最近一次键盘或鼠标输入。只读系统记录，不发送输入。"""
+import ctypes
+import threading
+import time
+
+
+class _LastInput(ctypes.Structure):
+    _fields_ = [('cbSize', ctypes.c_uint), ('dwTime', ctypes.c_uint)]
+
+
+def last_input_tick():
+    """最后一次输入的系统时刻（毫秒）。只用来比较前后是否变化。"""
+    info = _LastInput(ctypes.sizeof(_LastInput), 0)
+    ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
+    return info.dwTime
+
+
+def player_idle():
+    """距最后一次键盘或鼠标输入的秒数。"""
+    return ((ctypes.windll.kernel32.GetTickCount() - last_input_tick()) & 0xffffffff) / 1000
+
+
+class _Device(ctypes.Structure):
+    _fields_ = [('page', ctypes.c_ushort), ('usage', ctypes.c_ushort), ('flags', ctypes.c_uint), ('target', ctypes.c_void_p)]
+
+
+class _Header(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_uint), ('size', ctypes.c_uint), ('device', ctypes.c_void_p), ('param', ctypes.c_void_p)]
+
+
+class _Mouse(ctypes.Structure):
+    _fields_ = [('flags', ctypes.c_ushort), ('buttons', ctypes.c_uint), ('raw', ctypes.c_uint),
+                ('x', ctypes.c_long), ('y', ctypes.c_long), ('extra', ctypes.c_uint)]
+
+
+class _Keyboard(ctypes.Structure):
+    _fields_ = [('code', ctypes.c_ushort), ('flags', ctypes.c_ushort), ('reserved', ctypes.c_ushort),
+                ('key', ctypes.c_ushort), ('message', ctypes.c_uint), ('extra', ctypes.c_uint)]
+
+
+class _Data(ctypes.Union):
+    _fields_ = [('mouse', _Mouse), ('keyboard', _Keyboard)]
+
+
+class _Input(ctypes.Structure):
+    _fields_ = [('header', _Header), ('data', _Data)]
+
+
+class PlayerInput:
+    """接手期间留意玩家亲手的键盘和鼠标操作。
+
+    用系统的原始输入（Raw Input），不装钩子、不拦截、不改动输入。SendInput 等程序模拟的输入没有设备句柄，
+    因此助手自己的按键不会被算作玩家操作。精确式触摸板和部分远程控制软件也没有设备句柄，认不出来。"""
+    STEP = 12         # 鼠标累计移动这么多才算，桌面轻微震动不算
+    WINDOW = .3
+    IGNORED = (0x77, 0x79)  # F8、F10 另有用途
+
+    def __init__(self):
+        self.touched = False
+        self.moved = 0
+        self.since = 0.
+        self.window = None
+        self.ready = threading.Event()
+
+    def feed(self, item, now):
+        """处理一条原始输入。"""
+        if not item.header.device:
+            return
+        if item.header.type == 1:
+            key = item.data.keyboard
+            self.touched |= not key.flags & 1 and key.key not in self.IGNORED
+        elif item.header.type == 0:
+            mouse = item.data.mouse
+            if now - self.since > self.WINDOW:
+                self.since, self.moved = now, 0
+            self.moved += abs(mouse.x) + abs(mouse.y)
+            self.touched |= bool(mouse.buttons & 0xffff) or self.moved >= self.STEP
+
+    def _receive(self, hwnd, message, wparam, lparam):
+        item, size = _Input(), ctypes.c_uint(ctypes.sizeof(_Input))
+        read = ctypes.windll.user32.GetRawInputData
+        read.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        if 0 < read(lparam, 0x10000003, ctypes.byref(item), ctypes.byref(size), ctypes.sizeof(_Header)) < 0xffffffff:
+            self.feed(item, time.monotonic())
+        import win32gui
+        return win32gui.DefWindowProc(hwnd, message, wparam, lparam)
+
+    def _listen(self):
+        import win32con
+        import win32gui
+        name = f'ok-sp-player-input-{id(self)}'
+        kind = win32gui.WNDCLASS()
+        kind.lpszClassName = name
+        kind.lpfnWndProc = {0x00FF: self._receive, win32con.WM_DESTROY: lambda *_: win32gui.PostQuitMessage(0) or 0}
+        try:
+            win32gui.RegisterClass(kind)
+            self.window = win32gui.CreateWindowEx(0, name, name, 0, 0, 0, 0, 0, win32con.HWND_MESSAGE, 0, 0, None)
+            devices = (_Device*2)(_Device(1, 2, 0x100, self.window), _Device(1, 6, 0x100, self.window))
+            if not ctypes.windll.user32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(_Device)):
+                raise ctypes.WinError()
+            self.working = True
+        finally:
+            self.ready.set()
+        win32gui.PumpMessages()
+        devices = (_Device*2)(_Device(1, 2, 1, None), _Device(1, 6, 1, None))
+        ctypes.windll.user32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(_Device))
+        win32gui.UnregisterClass(name, None)
+
+    working = False
+
+    def __enter__(self):
+        threading.Thread(target=self._listen, name='PlayerInput', daemon=True).start()
+        self.ready.wait(2)
+        if not self.working:  # 听不到玩家操作就不能保证让开，宁可不接手
+            raise RuntimeError('无法监听玩家的键盘鼠标，未接手')
+        return self
+
+    def __exit__(self, *_):
+        import win32con
+        import win32gui
+        win32gui.PostMessage(self.window, win32con.WM_CLOSE, 0, 0)

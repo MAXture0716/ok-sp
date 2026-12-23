@@ -45,6 +45,10 @@ class 地产前台键鼠(只读):
     def _new_input(self, driver):
         from ok import og
         initial, self._fresh_task = self._fresh_task, False
+        from src.config import host_input_ready
+        if not host_input_ready(getattr(og, 'device_manager', None)):
+            from src.daily_flow.actions import refused
+            raise refused('当前使用子会话，或切换截图方式尚未完成，未发送宿主输入。')
         capture = self.capture
         if (initial and not _capture_ready(capture, self.hwnd_window)
                 and (capture is None or getattr(og, 'device_manager', None) is not None)):
@@ -103,8 +107,6 @@ def configure(config):
     if config.get('child_session'):
         from src.child_session_runtime import install as install_child_session
         install_child_session()
-        config['windows']['interaction'] = [只读]
-        config['windows']['capture_method'] = ['ChildSession']
     win32_window.get_exe_by_hwnd = image_path
     config['windows'].setdefault('interaction', [只读])
     if config.get('oksp_start_from_ui') and not config.get('child_session'):
@@ -114,12 +116,11 @@ def configure(config):
 
 
 def connect_child_session():
-    """Build the opt-in configuration without touching any host game window."""
-    from src.config import build_config, child_session_config, GAME_CLASS, GAME_EXE
-    config = build_config(GAME_EXE, GAME_CLASS, 'SilverPalace', child_session=child_session_config())
+    """--child-session：与普通入口相同的配置，另加子会话。OK 会把 ChildSession 列在 WGC 之后供切换。"""
+    from src.config import child_session_config
+    config = game_config()
+    config['child_session'] = child_session_config()
     config['windows']['start_exe'] = True
-    config['windows']['capture_method'] = ['ChildSession']
-    config['windows']['interaction'] = [只读]
     return config
 
 
@@ -226,13 +227,20 @@ def _clear_stale_selected(dm):
         config['selected_hwnd'] = 0
 
 
+def _use_child_backend(dm):
+    from src.config import child_selected
+    if getattr(dm, '_ok_switch_failed', False) is True:
+        raise RuntimeError('切换截图方式失败。请在连接面板点刷新重试，或换一种截图方式。')
+    return child_selected(dm)
+
+
 def _maybe_auto_connect():
     from ok import og
     exit_event = getattr(og, 'exit_event', None)
     if exit_event is not None and exit_event.is_set():
         return
     dm = getattr(og, 'device_manager', None)
-    if dm is None:
+    if dm is None or _use_child_backend(dm):
         return
     hwnd_window = getattr(dm, 'hwnd_window', None)
     if (hwnd_window is None or not getattr(hwnd_window, 'exists', False)
@@ -325,6 +333,10 @@ def _f10_pressed():
     return bool(win32api.GetAsyncKeyState(0x79) & 0x8000)
 
 
+AFTER_PLAY_SECONDS = 60.0  # 点击「开始游戏」后至少再等这么久，只会延长一次
+HINT_SECONDS = {'missing': 15.0, 'running': 30.0}  # 持续多久才提示，默认 5 秒；打开启动器和加载游戏本身较慢
+
+
 def _start_game_device(controller, *, initial_refresh_done=False):
     """OK 开始按钮的 Windows 启动步骤。任何交互任务仍由原控制器排队。"""
     from PySide6.QtCore import QStandardPaths
@@ -332,7 +344,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
     from ok.core.events import communicate
     from src.estate_live import AspectMismatch, Window, approve_start
     from pynput import keyboard
-    from src.game_start import LauncherPlay, native_launcher, request_start
+    from src.game_start import LauncherPlay, request_start
     from src.resolution import RESIZE_TO, supported_size, unsupported_reason
     from src.startup_resize import (BLOCKED, READY, RESIZE, StartupResize, auto_resize_enabled,
                                     release_enforced_size, requested_size)
@@ -349,6 +361,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
     next_refresh = 0.0
     reason = '未找到游戏窗口。若未自动开始或遇到登录、更新，请在官方启动器继续。'
     deadline = time.monotonic() + controller.start_timeout
+    hint, hint_since, hinted = None, 0.0, set()
 
     emergency_stop = threading.Event()
     listener = None
@@ -418,6 +431,25 @@ def _start_game_device(controller, *, initial_refresh_done=False):
             raise RuntimeError('调窗后无法确认游戏窗口，请重新点击开始。')
         sizing.resized(current.size, time.monotonic(), stable_for)
 
+    def notify(message):
+        communicate.notification.emit(message, '白银之城启动', False, True, 'start', None, None)
+
+    def follow_launcher(now):
+        """游戏窗口出现前检查启动器，最多调用一次「开始游戏」；同一原因持续几秒时提示一次。"""
+        nonlocal reason, deadline, hint, hint_since
+        result = play.poll(lambda: cancelled() or time.monotonic() >= deadline)
+        if result:
+            controller._oksp_last_play = time.monotonic()
+            deadline = max(deadline, time.monotonic() + AFTER_PLAY_SECONDS)
+            notify({'invoked': '已调用官方「开始游戏」，等待游戏窗口。',
+                    'uncertain': '无法确认「开始游戏」的回执，未重复点击。请检查官方启动器。'}[result])
+        reason = play.reason
+        if play.hint != hint:
+            hint, hint_since = play.hint, now
+        elif hint and hint not in hinted and now - hint_since >= HINT_SECONDS.get(hint[0], 5.0):
+            hinted.add(hint)
+            notify(reason)
+
     def dispatch(path, **options):
         if cancelled():
             return False
@@ -432,8 +464,8 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         listener.start()
         listener.wait()
         release_enforced_size(getattr(manager, 'hwnd_window', None))  # 上次开始留下的尺寸保持
-        sizing = StartupResize(requested_size(og), lambda: auto_resize_enabled(og))
         original = _visible_game()
+        sizing = StartupResize(requested_size(og), lambda: auto_resize_enabled(og), launched=original is None)
         match = original
         if original is None:
             lock = _start_lock()
@@ -442,21 +474,19 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                 raise RuntimeError('另一个助手正在等待白银之城，未重复启动。')
             match = _visible_game()
             if match is None and not cancelled():
-                game_path = manager.config.get('pc_full_path')
-                launcher = native_launcher(game_path)
-                if launcher and time.monotonic() - getattr(controller, '_oksp_last_play', -999.0) >= 20:
-                    play = LauncherPlay(launcher)
+                play = LauncherPlay(not_before=getattr(controller, '_oksp_last_play', -999.0) + 20)
                 if time.monotonic() - getattr(controller, '_oksp_last_launch', -999.0) < 20:
                     message = '已发送启动请求，正在等待，未重复启动。'
+                elif play.already_open():
+                    message = '官方启动器已打开。'
                 else:
                     desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
                     message = request_start(
                         desktop, psutil.process_iter(['name']), dispatch,
-                        game_path=game_path, open_launcher=lambda path: dispatch(path, cwd=str(path.parent)),
+                        game_path=manager.config.get('pc_full_path'),
+                        open_launcher=lambda path: dispatch(path, cwd=str(path.parent)),
                     )
-                if play:
-                    message += '会尝试点击前台官方启动器的「开始游戏」，不处理登录或更新。'
-                communicate.notification.emit(message, '白银之城启动', False, True, 'start', None, None)
+                notify(message + '会尝试点击前台官方启动器的「开始游戏」，不处理登录或更新。')
 
         if match:
             verify_client(match)
@@ -468,16 +498,9 @@ def _start_game_device(controller, *, initial_refresh_done=False):
             sizing.check_deadline(now)
             match = _visible_game()
             if not match and play and confirmed is None:
-                result = play.poll(lambda: cancelled() or time.monotonic() >= deadline)
-                if result in ('invoked', 'uncertain'):
-                    controller._oksp_last_play = time.monotonic()
-                if result:
-                    messages = {
-                        'invoked': '已调用官方「开始游戏」，等待游戏窗口。',
-                        'uncertain': '无法确认「开始游戏」的回执，未重复点击。请检查官方启动器。',
-                        'manual': '不能核验「开始游戏」按钮。请切到官方启动器手动继续。',
-                    }
-                    communicate.notification.emit(messages[result], '白银之城启动', False, True, 'start', None, None)
+                follow_launcher(now)
+            elif not match and confirmed is not None:
+                reason = '游戏窗口出现后又消失了。请确认游戏没有关闭或最小化。'
             target = verify_client(match)
             if target is None:
                 previous = None  # 再次出现时按变化处理，重新稳定并重新计帧
@@ -494,7 +517,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                 reason = sizing.reason
                 if sizing.requested is None and not explained:
                     explained = True
-                    communicate.notification.emit(reason, '白银之城启动', False, True, 'start', None, None)
+                    notify(reason)
             else:
                 window = getattr(manager, 'hwnd_window', None)
                 capture = getattr(manager, 'capture_method', None)
@@ -555,7 +578,18 @@ def install_game_start(app):
     controller = app.start_controller
     if getattr(controller, '_oksp_ui_start', False):
         return
-    controller.start_device = partial(_start_game_device, controller)
+    if app.config.get('child_session'):
+        native_start = controller.start_device
+
+        def start_device(initial_refresh_done=False):
+            from ok import og
+            if _use_child_backend(og.device_manager):
+                return native_start(initial_refresh_done=initial_refresh_done)
+            return _start_game_device(controller, initial_refresh_done=initial_refresh_done)
+
+        controller.start_device = start_device
+    else:
+        controller.start_device = partial(_start_game_device, controller)
     controller.start_exe = True  # 保留 OK 的等待/排队分支，不启用原生直接启动 EXE。
     controller._oksp_ui_start = True
 
