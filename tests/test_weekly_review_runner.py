@@ -651,6 +651,8 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertFalse(self.gateway.journal.has_pending())
 
     def test_walk_without_prompt_still_fires_f_while_held_then_stops(self):
+        sleeps = []
+        self.task.sleep = lambda seconds: sleeps.append(seconds)
         result = self._run_claim(prompt_at=99.0)
         self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
         self.assertIn('未确认领奖面板', result.note)
@@ -661,6 +663,10 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(walks[0][2], runner.CLAIM_WALK_SECONDS)
         self.assertGreater(len(self._activities('f')), 1)
         self.assertEqual(self.game.during_walk_f, len(self._activities('f')))
+        # 沿用自动战斗“卡平A”的修复：每次 F 松开后等满120ms再允许重按。
+        self.assertEqual(runner.CLAIM_F_REPRESS_SECONDS, .12)
+        self.assertEqual(sleeps.count(runner.CLAIM_F_REPRESS_SECONDS),
+                         len(self._activities('f')))
         self.assertEqual(self.game.claim_clicks, 0)
         self.assertFalse(self.gateway.journal.has_pending())
 

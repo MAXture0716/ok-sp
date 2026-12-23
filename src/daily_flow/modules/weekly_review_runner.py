@@ -141,7 +141,7 @@ CLAIM_VICTORY_FRAMES = 14
 CLAIM_PROMPT_FRAMES = 12
 CLAIM_PANEL_FRAMES = 10
 CLAIM_F_TRIES = 20
-CLAIM_NOTICE_PROBES = 4  # 实机 F 后 35ms 只见弹窗淡入；同一按 F 隔约100ms复读，不追加输入
+CLAIM_F_REPRESS_SECONDS = .12  # 与自动战斗普攻一致：松开后至少留120ms，避免游戏吞掉重按
 CLAIM_DEADLINE_SECONDS = 90  # 战斗控制器有自己的超时；战后领奖阶段单独计时，不挤占导航的 120 秒
 CLAIM_CLOSE_FRAMES = 12
 # 实机 23:24 已确认：点击「领取奖励」后面板消失，出现「历练成功 / 获得」结算页；
@@ -855,20 +855,19 @@ class WeeklyReviewModule:
                 guard()
                 native.activity_tap_during_hold('f', guard)
                 f_taps += 1
-                # 实机 05:16：按住 F 后 35ms 仍是旧冲刺画面，耗尽提示尚在淡入。
-                # 只对这一按 F 的后续帧复读；不等同于再次按 F，也不加任何点击。
-                for probe in range(CLAIM_NOTICE_PROBES):
-                    task.sleep(.10 if probe else .035)
-                    guard()
-                    after_f = capture()
-                    found = _claim_panel(task, after_f)
-                    if isinstance(found, ClaimPanel):
-                        panel = found
-                        return True
-                    if _claim_exhausted_notice(task, after_f):
-                        # F 已打开耗尽提示：立刻释放 Shift+W，不再把它当作路上白光去校向。
-                        exhausted_notice = True
-                        return True
+                # 不能松键 35ms 就重按 F：沿用自动战斗防吞键的 120ms 下限。
+                # 这段等待也给界面淡入留时间；实机 35ms 时耗尽提示文字尚未显示。
+                task.sleep(CLAIM_F_REPRESS_SECONDS)
+                guard()
+                after_f = capture()
+                found = _claim_panel(task, after_f)
+                if isinstance(found, ClaimPanel):
+                    panel = found
+                    return True
+                if _claim_exhausted_notice(task, after_f):
+                    # F 已打开耗尽提示：立刻释放 Shift+W，不再把它当作路上白光去校向。
+                    exhausted_notice = True
+                    return True
             except RuntimeError as error:
                 f_error = str(error)
                 return False
