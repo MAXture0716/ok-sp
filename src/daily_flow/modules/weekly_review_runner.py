@@ -141,6 +141,7 @@ CLAIM_VICTORY_FRAMES = 14
 CLAIM_PROMPT_FRAMES = 12
 CLAIM_PANEL_FRAMES = 10
 CLAIM_F_TRIES = 20
+CLAIM_NOTICE_PROBES = 4  # 实机 F 后 35ms 只见弹窗淡入；同一按 F 隔约100ms复读，不追加输入
 CLAIM_DEADLINE_SECONDS = 90  # 战斗控制器有自己的超时；战后领奖阶段单独计时，不挤占导航的 120 秒
 CLAIM_CLOSE_FRAMES = 12
 # 实机 23:24 已确认：点击「领取奖励」后面板消失，出现「历练成功 / 获得」结算页；
@@ -854,20 +855,23 @@ class WeeklyReviewModule:
                 guard()
                 native.activity_tap_during_hold('f', guard)
                 f_taps += 1
-                task.sleep(.035)
-                guard()
-                after_f = capture()
-                found = _claim_panel(task, after_f)
+                # 实机 05:16：按住 F 后 35ms 仍是旧冲刺画面，耗尽提示尚在淡入。
+                # 只对这一按 F 的后续帧复读；不等同于再次按 F，也不加任何点击。
+                for probe in range(CLAIM_NOTICE_PROBES):
+                    task.sleep(.10 if probe else .035)
+                    guard()
+                    after_f = capture()
+                    found = _claim_panel(task, after_f)
+                    if isinstance(found, ClaimPanel):
+                        panel = found
+                        return True
+                    if _claim_exhausted_notice(task, after_f):
+                        # F 已打开耗尽提示：立刻释放 Shift+W，不再把它当作路上白光去校向。
+                        exhausted_notice = True
+                        return True
             except RuntimeError as error:
                 f_error = str(error)
                 return False
-            if isinstance(found, ClaimPanel):
-                panel = found
-                return True
-            if _claim_exhausted_notice(task, after_f):
-                # F 已打开耗尽提示：立刻释放 Shift+W，不再把它当作路上白光去校向。
-                exhausted_notice = True
-                return True
             # 抬头朝屋顶前进只负责“走到能看见白光”。白光在前进途中出现
             # 且偏出中轴时，立即停止前进，先按白光实际方位重新对中；
             # 不再继续沿屋顶盲走。居中的白光不打断连续冲刺。
