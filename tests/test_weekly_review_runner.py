@@ -662,6 +662,9 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertFalse(self.gateway.journal.has_pending())
 
     def test_no_glow_or_roof_stops_after_scan_without_walking_or_f(self):
+        # 旧流程 24 步×500=12000 单位是一圈；18000 实机多转半圈，浪费且无益。
+        self.assertEqual(runner.CLAIM_SCAN_UNITS, 12000)
+        self.assertEqual(runner.CLAIM_ROOF_SCAN_UNITS, 12000)
         result = self._run_claim(glow=None, roof=None)
         self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
         self.assertIn('屋顶圆形缺口', result.note)
@@ -784,7 +787,30 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(len(walks), 2)
         self.assertEqual(walks[0][1], ('w', 'shift'))
         self.assertEqual(walks[1][1], ('w', 'shift'))
-        self.assertLess(walks[1][2], runner.CLAIM_WALK_SECONDS)
+        self.assertEqual(walks[1][2], runner.CLAIM_WALK_SECONDS)
+        self.assertEqual(self.game.claim_clicks, 1)
+        self.assertEqual(self.game.result_clicks, 1)
+        self.assertFalse(self.gateway.journal.has_pending())
+
+    def test_roof_walk_continues_when_centered_glow_appears_at_end_of_first_hold(self):
+        """04:38 实机：6 秒结束时白光才在中央 (995,534)；必须继续 Shift+W+F，不能 break。"""
+        def centered_after_six(_frame):
+            if self.game.state == 'victory' and self.game.walked >= 6.0:
+                return (995, 534)
+            return None
+
+        with patch.object(runner, '_current_glow', side_effect=centered_after_six):
+            result = self._run_claim(glow=None, roof=(960, 200), prompt_at=6.3)
+        self.assertIs(result.status, ModuleStatus.COMPLETED)
+        self.assertIn('已领取周本奖励', result.note)
+        walks = self._activities('w')
+        self.assertEqual(len(walks), 2)
+        self.assertEqual(walks[0], ('activity', ('w', 'shift'), 6.0))
+        self.assertEqual(walks[1], ('activity', ('w', 'shift'), 6.0))
+        self.assertGreaterEqual(self.game.walked, 6.3)
+        self.assertLess(self.game.walked, 6.4)
+        # 居中白光只继续冲刺，不为了对准而停下转向。
+        self.assertFalse([c for c in self.native.calls if c[0] == 'smooth_turn'])
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertEqual(self.game.result_clicks, 1)
         self.assertFalse(self.gateway.journal.has_pending())

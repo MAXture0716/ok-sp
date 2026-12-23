@@ -84,10 +84,10 @@ CLAIM_POINT = (1133, 762)  # 面板底部右侧「领取奖励」（1708x961 截
 # 实机：对中 980 后连续 Shift+W 约 6.5 秒才出现 F 提示；2.9 秒在半路就停了。
 # 中途一次走完，不因 960±24 的微小透视漂移松开 W（用户明确要求）。
 CLAIM_WALK_SECONDS = 6.0  # activity_keys 的长按 W 上限是 6 秒；多段由 CLAIM_APPROACH_BURSTS 控制
-CLAIM_ROOF_WALK_SECONDS = 6.0
+CLAIM_ROOF_WALK_SECONDS = 12.0  # 从屋顶起步的总前进预算；单次 Shift+W 仍最多 6 秒
 CLAIM_APPROACH_BURSTS = 8  # 最多 8 段连续 W；每段看见白光偏出中轴就立即松开重对中
-CLAIM_SCAN_UNITS = 18000  # 连续按住右键完整扫一圈的鼠标位移预算（与实机 helper 相同）
-CLAIM_ROOF_SCAN_UNITS = 18000  # 抬头后的朝向同样不确定；抬着视角最多再完整一圈
+CLAIM_SCAN_UNITS = 12000  # 一圈：旧流程 24 步 × 500 单位；18000 实测是一圈半多
+CLAIM_ROOF_SCAN_UNITS = 12000  # 抬头后的朝向同样不确定；抬着视角也只转一圈
 CLAIM_STEER_OFF_AXIS_PX = 55  # 前进中白光仍可见但偏出中轴超过此值：先停步按白光重对中
 # 扫描必须是小步闭环：实拍 500 单位约 1/24 圈，24 步才覆盖整圈；
 # right_far=1500 的跨步会直接跳漏光球可见区，不能拿它充当“原地一圈”。
@@ -759,30 +759,40 @@ class WeeklyReviewModule:
         # 从起步就开始连点 F；每次回调本身包含 F 持键与面板读取，因此频率约为
         # 每次 F/OCR 的耗时，不会在 5ms 轮询中空转刷键。
         walked = 0.0
+        bursts = 0
         while walked < walk_limit - .05 and steer_count < CLAIM_APPROACH_BURSTS:
+            if bursts >= CLAIM_APPROACH_BURSTS:
+                break
+            bursts += 1
             steer_to = None
             remaining = max(.05, walk_limit - walked)
+            # 底层 activity_keys 的单次持键上限为 6 秒。总预算没用完时必须
+            # 继续下一段，而不是把“这一按的 6 秒到了”误当成“接近结束”。
+            hold_seconds = min(remaining, CLAIM_WALK_SECONDS)
             burst_started = monotonic()
-            native.activity_keys(('w', 'shift'), remaining, guard,
+            native.activity_keys(('w', 'shift'), hold_seconds, guard,
                                  release_when=tap_f_while_walking)
-            elapsed = max(0.0, min(remaining, monotonic() - burst_started))
+            elapsed = max(0.0, min(hold_seconds, monotonic() - burst_started))
             if panel is not None:
                 walked += elapsed
                 break
-            if steer_to is None:
-                # 整段持键自然跑满剩余时间；没有偏轴白光就不做任何额外转向。
-                walked = min(walk_limit, walked + (elapsed if elapsed > .05 else remaining))
-                break
-            # 实机按墙钟累计已走时间；纯 Fake 没有耗时，用名义小段推进预算。
-            walked += elapsed if elapsed > .05 else min(remaining, .2)
             if f_taps == 0 and f_error is not None:
                 raise RuntimeError(f'周本持键前进期间连点 F 失败：{f_error}')
-            if not aim_glow():
-                return stop(ModuleStatus.UNCONFIRMED,
-                            f'前进约 {walked:.1f} 秒后看见白色领奖光点偏出屏幕中线，'
-                            f'但未能重新对准（已校正 {steer_count} 次）；'
-                            '未继续盲走、未按 F 领取、未发送其他输入，需人工核对。')
-            steer_count += 1
+            if steer_to is not None:
+                # 只在校正动作完成后继续下一段冲刺；居中白光不中断 Shift+W+F。
+                walked += elapsed if elapsed > .05 else min(remaining, .2)
+                if not aim_glow():
+                    return stop(ModuleStatus.UNCONFIRMED,
+                                f'前进约 {walked:.1f} 秒后看见白色领奖光点偏出屏幕中线，'
+                                f'但未能重新对准（已校正 {steer_count} 次）；'
+                                '未继续盲走、未按 F 领取、未发送其他输入，需人工核对。')
+                steer_count += 1
+                continue
+            # 白光居中或本段尚未看到可校正的偏轴白光：继续朝原方向前进。
+            # 实测单次 6 秒结束时白光刚出现；这里曾 break 导致停得太早。
+            walked += elapsed if elapsed > .05 else hold_seconds
+            if walk_limit <= CLAIM_WALK_SECONDS:
+                break
         if panel is None and f_taps == 0 and f_error is not None:
             raise RuntimeError(f'周本持键前进期间连点 F 失败：{f_error}')
 
