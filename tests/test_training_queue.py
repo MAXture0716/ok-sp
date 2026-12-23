@@ -149,7 +149,7 @@ class FakeGame:
         self.now = [0.]
 
     # 会话与取帧 -----------------------------------------------------------
-    def open_session(self, task, native, lease, *, target, settings, navigable=False):
+    def open_session(self, task, native, lease, *, target, settings, navigable=False, auto_rate=False):
         self.case.assertTrue(navigable)
         self.target = target
         self.sessions.append(target)
