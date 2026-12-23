@@ -916,6 +916,48 @@ class WeeklyClaimTests(_FakeGameCase):
                                                 runner.CLAIM_RESULT_CONFIRM_POINT))
 
 
+class _RoofFragmentedSkyCase(TestCase):
+    """抬头找屋顶缺口：同一块高亮冷色天空不能被灯带切碎后误判消失。"""
+
+    def setUp(self):
+        try:
+            import cv2  # noqa: F401
+            import numpy as np  # noqa: F401
+        except ModuleNotFoundError:
+            self.skipTest('需要 OpenCV 和 NumPy')
+
+    def test_cold_sky_fragments_bridged_by_bright_band_form_one_roof(self):
+        """04:46 实机：两块天空各自低于 20000，合并后是约 540px 宽的同一缺口。"""
+        import numpy as np
+
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        cold_sky = (180, 120, 100)  # BGR：满足蓝>红、蓝>绿且 40<V<190
+        frame[280:390, 800:950] = cold_sky
+        frame[280:390, 958:1108] = cold_sky
+        point = runner._roof_point(frame)
+        self.assertIsNotNone(point)
+        self.assertLessEqual(abs(point[0] - 954), 8)
+        self.assertLessEqual(abs(point[1] - 334), 8)
+
+    def test_upper_roof_opening_wins_over_larger_lower_cool_light_shaft(self):
+        """屋顶在上方；下方更大块的冷色光柱不应当抢走屋顶的中心。"""
+        import numpy as np
+
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        cold_sky = (180, 120, 100)
+        frame[5:120, 760:1160] = cold_sky    # 顶部缺口：46,000 px
+        frame[300:560, 700:1250] = cold_sky  # 下方光柱：140,000 px
+        point = runner._roof_point(frame)
+        self.assertIsNotNone(point)
+        self.assertLessEqual(abs(point[0] - 960), 8)
+        self.assertLessEqual(abs(point[1] - 60), 8)
+
+    def test_empty_ceiling_still_has_no_roof_candidate(self):
+        import numpy as np
+
+        self.assertIsNone(runner._roof_point(np.zeros((1080, 1920, 3), np.uint8)))
+
+
 class _RealFrameGlowCase(TestCase):
     """真实战后帧回归：20:48 实机转镜采集，全分辨率无损保存。
 

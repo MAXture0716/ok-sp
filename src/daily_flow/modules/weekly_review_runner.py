@@ -132,6 +132,11 @@ GLOW_EDGE_H_MAX = 170
 GLOW_LINE_MIN_RUN = 18  # 远处实拍中央竖线约 34px、近处更长；横线/文字达不到
 ROOF_REGION = (200, 0, 1700, 610)
 ROOF_MIN_AREA = 20000
+# 抬头靠近圆形缺口后，冷色天空会被高亮灯带切成数块。5px 闭运算只能补小裂缝，
+# 会把一整块可见缺口误判为消失（04:46 实机：最大碎片 18765 < 20000）。21px 只
+# 桥接相邻冷色碎片，连通域的尺寸门槛不变。候选按上沿位置优先：屋顶缺口在画面上方，
+# 下方同样带冷色的白色光柱/地面光雾即使面积更大，也不是抬头要找的屋顶。
+ROOF_CLOSE_KERNEL = 21
 CLAIM_VICTORY_FRAMES = 14
 CLAIM_PROMPT_FRAMES = 12
 CLAIM_PANEL_FRAMES = 10
@@ -413,7 +418,8 @@ def _roof_point(frame):
     mask[y1:, :] = 0
     mask[:, :x0] = 0
     mask[:, x1:] = 0
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    kernel = np.ones((ROOF_CLOSE_KERNEL, ROOF_CLOSE_KERNEL), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     count, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
     best = None
     for index in range(1, count):
@@ -421,8 +427,10 @@ def _roof_point(frame):
         width = int(stats[index, cv2.CC_STAT_WIDTH])
         height = int(stats[index, cv2.CC_STAT_HEIGHT])
         if area >= ROOF_MIN_AREA and width >= 150 and height >= 100:
-            if best is None or area > best[0]:
-                best = (area, index)
+            # 缺口在屋顶（画面上方）；不能只按面积挑，下方的冷色光柱碎片可能更大。
+            rank = (float(centroids[index][1]), -area, index)
+            if best is None or rank < best[0]:
+                best = (rank, index)
     if best is None:
         return None
     return int(round(centroids[best[1]][0])), int(round(centroids[best[1]][1]))
