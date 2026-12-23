@@ -867,7 +867,8 @@ class WeeklyReviewModule:
 
         # 所有按键已由 activity_keys 释放；只在这里做一次 OCR，绝不在连点回路里。
         if notice_darkened:
-            task.sleep(.12)
+            # 实机 05:52：暗屏后 0.12s 仍在前景淡入，OCR 尚未读全耗尽说明；停手后再等淡入。
+            task.sleep(.35)
         released_frame = capture()
         try:
             found = _claim_panel(task, released_frame)
