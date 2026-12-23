@@ -472,7 +472,9 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
             current, pressed = leave_with_retry(current, destinations, stable, send, gateway, module)
             if pressed:
                 notes.append(f'Esc 后未及时切页，补按 {pressed} 次后返回')
-    if current.page == MENU and (not keep_menu or partial):
+    # 菜单型模块可以停在主菜单交接；未完成（partial）并不等于页面不明。
+    # 后续模块同样支持从主菜单进入时，不为“重开菜单”先 Esc 回大世界。
+    if current.page == MENU and not keep_menu:
         current = goto(current, ESC, {HOME})
     if current.page not in (HOME, MENU):
         raise FlowError('未确认返回主界面')
