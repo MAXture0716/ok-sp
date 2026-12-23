@@ -58,7 +58,7 @@ class _FakeGameCase(TestCase):
         self.task.executor.interaction = SimpleNamespace(foreground_input=Mock(return_value=self.native))
         self.task.executor.method = SimpleNamespace(hwnd_window=self.window)
         self.task.executor.feature_set = Mock()
-        self.task.executor.next_frame = lambda: SimpleNamespace(shape=(1080, 1920, 3), state=self.game.state)
+        self.task.executor.next_frame = lambda: SimpleNamespace(shape=(1080, 1920, 3), state=self.game.state, mean=lambda: 37.0 if self.game.state in ('panel', 'exhausted', 'claimed') else 100.0)
         self.task.config['自动执行授权'] = True
         self.task.config['重案回顾（每周）'] = True
         self.task.config['重案回顾副本'] = self.game.title
@@ -788,8 +788,8 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self.game.claim_clicks, 0)
         roof.assert_not_called()
 
-    def test_eternal_glow_lost_inside_veil_stops_immediately_not_blind_sprint(self):
-        """已见光后贴近至铺满画面：连续8个采样无能定位便停步，不冲满6秒。"""
+    def test_eternal_glow_lost_inside_veil_never_interrupts_or_reaims(self):
+        """已对中开冲后不再读光：即使贴到光幕里，也只保持一段 Shift+W 和固定节拍 F。"""
         self.game.title = wr.DUNGEONS[0]
         self.task.config['重案回顾副本'] = wr.DUNGEONS[0]
 
@@ -798,15 +798,11 @@ class WeeklyClaimTests(_FakeGameCase):
 
         with patch.object(runner, '_eternal_glow_point', side_effect=lost_near):
             result = self._run_claim(glow=None, roof=None, prompt_at=5.0)
-        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
-        self.assertIn('连续 8 帧无法定位', result.note)
-        self.assertIn('已立即松开 Shift+W', result.note)
-        self.assertGreaterEqual(self.game.walked, .5)
-        self.assertLess(self.game.walked, 1.5)
-        self.assertEqual(self.game.state, 'victory')
-        self.assertEqual(self.game.claim_clicks, 0)
-        self.assertFalse(self.gateway.journal.has_pending())
-
+        self.assertIs(result.status, ModuleStatus.COMPLETED)
+        walks = self._activities('w')
+        self.assertEqual(walks, [('activity', ('w', 'shift'), runner.CLAIM_WALK_SECONDS)])
+        self.assertEqual(self.game.claim_clicks, 1)
+        self.assertGreater(len(self._activities('f')), 10)
     def test_eternal_f_exhausted_notice_stops_at_once_without_steering_or_click(self):
         """实机回归：按 F 只打开次数耗尽提示；不能追旧白光、再按 F 或点确认。"""
         self.game.title = wr.DUNGEONS[0]
@@ -826,11 +822,10 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self.game.state, 'exhausted')
         self.assertEqual(self._activities('w')[0][2], 6.0)
         presses = self._activities('f')
-        # 耗尽提示不是靠 OCR 才停：按F后还留8拍轮廓漏检宽限，约0.8s内连点到8下。
-        self.assertGreaterEqual(len(presses), 6)
-        self.assertLessEqual(len(presses), 12)
+        # 非OCR暗屏：F按下后第一帧压暗就松键，不再转视角或继续连点。
+        self.assertEqual(len(presses), 1)
         self.assertEqual(self.game.during_walk_f, len(presses))
-        # 宽限期满必须立即松W+Shift停手；最后一拍F之后不得再发任何输入或点击。
+        # 暗屏立即松W+Shift停手；最后一拍F之后不得再发任何输入或点击。
         last_f = max(index for index, call in enumerate(self.native.calls)
                      if call == presses[-1])
         self.assertEqual(self.native.calls[last_f + 1:], [])
@@ -869,8 +864,8 @@ class WeeklyClaimTests(_FakeGameCase):
         walks = self._activities('w')
         self.assertTrue(walks)
         self.assertGreaterEqual(self.game.walked, 2.0)
-        # 旧副本无光只靠屋顶起步时没有轮廓可判暗场，保持连点到长持结束后OCR。
-        self.assertGreater(len(self._activities('f')), 30)
+        # 固定约100ms节拍贯穿整段进入范围；F出现后按暗屏立即收手。
+        self.assertGreater(len(self._activities('f')), 10)
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertEqual(self.game.result_clicks, 1)
         self.assertFalse(self.gateway.journal.has_pending())
@@ -907,52 +902,34 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertFalse(self.gateway.journal.has_pending())
 
-    def test_roof_walk_switches_to_live_glow_bearing_then_resumes_sprint(self):
-        """朝屋顶前进只负责接近；白光出现且偏轴就停步按白光校正后继续。"""
+    def test_roof_walk_never_interrupts_for_later_glow_or_reaim(self):
+        """开冲后即使视野里后来出现偏轴白光，也不拆段、不再转视角打断 Shift+W+F。"""
         def bearing(_frame):
             if self.game.state != 'victory' or self.game.walked < .8:
                 return None
-            turned = sum(c[1] for c in self.native.calls if c[0] == 'smooth_turn')
-            return (1400 - turned * .7, 300)
+            return (1400, 300)
 
         with patch.object(runner, '_current_glow', side_effect=bearing):
             result = self._run_claim(glow=None, roof=(960, 200), prompt_at=2.2)
         self.assertIs(result.status, ModuleStatus.COMPLETED)
-        self.assertIn('已领取周本奖励', result.note)
-        self.assertEqual([c[1] for c in self.native.calls if c[0] == 'smooth_turn'],
-                         [660])
+        self.assertFalse([c for c in self.native.calls if c[0] == 'smooth_turn'])
         walks = self._activities('w')
-        self.assertEqual(len(walks), 2)
-        self.assertEqual(walks[0][1], ('w', 'shift'))
-        self.assertEqual(walks[1][1], ('w', 'shift'))
-        self.assertEqual(walks[1][2], runner.CLAIM_WALK_SECONDS)
+        self.assertEqual(walks, [('activity', ('w', 'shift'), runner.CLAIM_WALK_SECONDS)])
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertEqual(self.game.result_clicks, 1)
         self.assertFalse(self.gateway.journal.has_pending())
-
-    def test_roof_walk_continues_when_centered_glow_appears_at_end_of_first_hold(self):
-        """04:38 实机：6 秒结束时白光才在中央 (995,534)；必须继续 Shift+W+F，不能 break。"""
-        def centered_after_six(_frame):
-            if self.game.state == 'victory' and self.game.walked >= 6.0:
-                return (995, 534)
-            return None
-
-        with patch.object(runner, '_current_glow', side_effect=centered_after_six):
-            result = self._run_claim(glow=None, roof=(960, 200), prompt_at=6.3)
+    def test_roof_walk_keeps_one_uninterrupted_hold_until_modal_darkens(self):
+        """整个接近过程只发一段 Shift+W+F；F 打开弹窗压暗屏幕后立刻松开。"""
+        result = self._run_claim(glow=None, roof=(960, 200), prompt_at=5.7)
         self.assertIs(result.status, ModuleStatus.COMPLETED)
-        self.assertIn('已领取周本奖励', result.note)
         walks = self._activities('w')
-        self.assertEqual(len(walks), 2)
-        self.assertEqual(walks[0], ('activity', ('w', 'shift'), 6.0))
-        self.assertEqual(walks[1], ('activity', ('w', 'shift'), 6.0))
-        self.assertGreaterEqual(self.game.walked, 6.3)
-        self.assertLess(self.game.walked, 7.2)
-        # 居中白光只继续冲刺，不为了对准而停下转向。
+        self.assertEqual(walks, [('activity', ('w', 'shift'), runner.CLAIM_WALK_SECONDS)])
+        self.assertGreaterEqual(self.game.walked, 5.7)
+        self.assertLess(self.game.walked, runner.CLAIM_WALK_SECONDS)
         self.assertFalse([c for c in self.native.calls if c[0] == 'smooth_turn'])
         self.assertEqual(self.game.claim_clicks, 1)
         self.assertEqual(self.game.result_clicks, 1)
         self.assertFalse(self.gateway.journal.has_pending())
-
     def test_transient_frame_error_during_hold_is_surfaced_after_the_short_hold(self):
         """持键连点期间的偶发采样错误不导致盲点确认；结束仍停在未确认。"""
         original = self.task.executor.next_frame
