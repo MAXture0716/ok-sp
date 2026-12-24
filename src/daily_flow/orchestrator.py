@@ -351,13 +351,21 @@ class DailyOrchestrator:
                 if hasattr(self.task, 'info_set'):
                     self.task.info_set('当前模块', module.title)
                 following = enabled[index+1] if index+1 < len(enabled) else None
+                # 菜单型模块不必把“结束”定义成大世界：最后一项也可以停在已确认的
+                # 主菜单，下一次一键日常直接从同一菜单继续。只有后续模块确实
+                # 支持菜单入口时才把交接意图传给它；不支持的项目仍各自回主界面。
                 keep_menu = (getattr(module, 'supports_menu', False) is True
-                             and getattr(following, 'supports_menu', False) is True
-                             and self._evidence(following) in AUTO_EVIDENCE)
+                             and (following is None or (
+                                 getattr(following, 'supports_menu', False) is True
+                                 and self._evidence(following) in AUTO_EVIDENCE)))
                 result, stop_round = self._run_resumable(module, lease, keep_menu, report)
 
+                # 模块已经用新画面确认停在主菜单时，不因为“本项部分完成”就把
+                # 交接降级成回大世界。失败仍按既有恢复流程处理；结果不明由下面的
+                # UNCERTAIN 分支硬停，有待核记录、失焦、超时在上方先行拦截。
                 if result.returned_menu and not (keep_menu and result.status in (
-                        ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK)):
+                        ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK,
+                        ModuleStatus.PARTIAL)):
                     result.returned_menu = False
                     result.returned_home = False
                 can_follow = next((m for m in enabled[index+1:] if self._evidence(m) in AUTO_EVIDENCE), None)
@@ -424,9 +432,10 @@ class DailyOrchestrator:
             else:
                 status = 'partial'
 
-            homes = [result.returned_home for result in report.modules
-                     if result.returned_home is not None]
-            report.returned_home = homes[-1] if homes else None
+            ends = [(result.returned_home, result.returned_menu) for result in report.modules
+                    if result.returned_home is not None or result.returned_menu]
+            report.returned_home = ends[-1][0] if ends else None
+            report.returned_menu = bool(ends and ends[-1][1])
             return report.finish(status)
         finally:
             lease.release()

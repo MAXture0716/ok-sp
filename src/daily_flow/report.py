@@ -416,6 +416,7 @@ class DailyReport:
     verified_count: int = 0
     pending: bool = False
     returned_home: bool | None = None
+    returned_menu: bool = False
     notes: list[str] = field(default_factory=list)
 
     @classmethod
@@ -428,7 +429,8 @@ class DailyReport:
         return self
 
     def summary(self) -> str:
-        home = {True: '是', False: '否', None: '未确认'}[self.returned_home]
+        home = ('是' if self.returned_home else '否（停在主菜单）' if self.returned_menu else
+                '否' if self.returned_home is False else '未确认')
         status = {'completed': '完成', 'partial': '部分完成', 'not_authorized': '未授权',
                   'no_work': '无启用项目', 'busy': '已有任务在运行', 'uncertain': '结果待核验',
                   'not_returned': '未确认返回', 'failed': '有模块失败', 'unconfirmed': '结果未确认',
