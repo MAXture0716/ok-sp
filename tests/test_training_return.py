@@ -60,6 +60,16 @@ class ReturnTests(TestCase):
         self.assertEqual(result.status, ModuleStatus.SKIPPED_NO_WORK)
         self.assertTrue(result.returned_home)
 
+    def test_post_reward_prompt_or_gate_walk_returns_once_then_to_world(self):
+        for page in ('open_prompt', 'gate_walk'):
+            self.setUp()
+            states = [(page, None)]*3 + [('world', None)]*2
+            with acquire_window_lease() as lease, patch.object(training_return, 'recognize', side_effect=states):
+                result = training_return.back(self.task, self.native, lease, self.gateway, tr.EXERCISE,
+                                              home_only=True, settings=lambda: None)
+            self.assertEqual(result, 'world')
+            self.assertEqual(self.inputs, ['esc'])
+
     def test_no_blind_escape_or_repeated_map_input(self):
         for states, expected in (([None]*48, []), ([('map', None)]*53, ['esc']),
                                  ([('map', None)]*2+[None], [])):

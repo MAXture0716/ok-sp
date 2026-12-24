@@ -79,7 +79,8 @@ class DailyTraining:
                     or not training_run.authorized(task)):
                 return result(ModuleStatus.NOT_AUTHORIZED, '历练目标或精力授权未确认')
         else:
-            valid = (task.config.get(consumption_plan.TRAIN_MODE_KEY) == consumption_plan.MODE_ALL
+            valid = (task.config.get(training_options.AUTO) is True
+                     and task.config.get(consumption_plan.TRAIN_MODE_KEY) == consumption_plan.MODE_ALL
                      and consumption_plan.training_plan(task.config).ok
                      and tuple(consumption_plan.training_all_targets_from_config(task.config) or ())
                      == self.plan_targets)
@@ -120,8 +121,11 @@ class DailyTraining:
                     message = training_plan_executor.run_all_training(
                         task, native, lease, gateway.journal, receipt=self.receipt)
             except training_run.TrainingSkip as error:
-                if gateway.journal.has_pending() or self.receipt.submitted:
+                pending = any(r.submitted and not r.verified for r in self.receipt.rounds)
+                if gateway.journal.has_pending() or pending:
                     return result(ModuleStatus.UNCERTAIN, '已有待核验操作，未执行返回')
+                if any(r.entered and not (r.verified and r.exited) for r in self.receipt.later_rounds):
+                    return result(ModuleStatus.UNCONFIRMED, f'{error}；后续场次进入后未确认结束')
                 if self.receipt.entered:
                     return result(ModuleStatus.FAILED, '已进入历练，未执行自动返回')
                 page = training_return.back(task, native, lease, gateway, self.target,

@@ -7,7 +7,7 @@ try:
     from src.daily_flow import consumption_plan as cp
     from src.daily_flow.modules import training_plan_executor as ex
     from src.daily_flow.modules import training_run as tr
-    from src.daily_flow.modules.training_run import TrainingReceipt, TrainingSkip
+    from src.daily_flow.modules.training_run import LimitReached, TrainingReceipt, TrainingSkip
     from tests.test_consumption_plan import all_config, count_config
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
@@ -49,17 +49,19 @@ class AllPlanExecutionTests(TestCase):
             samples += 1
             return SimpleNamespace(energy=task._energy)
 
-        with patch.object(tr, 'run_training', side_effect=fake_run), patch.object(ex.training_nav, 'prepare'):
+        with patch.object(tr, 'run_training', side_effect=fake_run), patch.object(ex.training_nav, 'prepare'), \
+                patch.object(ex.training_return, 'back', return_value='world') as back:
             out = ex.run_all_training(task, 'native', 'lease', 'journal', receipt=TrainingReceipt())
-        return out, calls
+        return out, calls, back
 
     def test_95_energy_rotates_a_b_a_and_restores_user_config(self):
         task = self.task(95)
         before = dict(task.config)
-        out, calls = self.run_plan(task)
+        out, calls, back = self.run_plan(task)
         self.assertEqual([c['target'] for c in calls], [A, B, A])
         self.assertEqual([c['receipt'].verified for c in calls], [True, True, True])
         self.assertEqual(task.config, before)
+        self.assertEqual(back.call_count, 3)
         plan_log = ' '.join(str(call.args[1]) for call in task.info_set.call_args_list if call.args[0] == '历练分配')
         self.assertIn('×2', plan_log)
         self.assertIn('×1', plan_log)
@@ -75,7 +77,7 @@ class AllPlanExecutionTests(TestCase):
 
     def test_60_energy_only_two_targets(self):
         task = self.task(60)
-        _, calls = self.run_plan(task)
+        _, calls, _ = self.run_plan(task)
         self.assertEqual([c['target'] for c in calls], [A, B])
         self.assertEqual(task.config, executable(A, B))
 
@@ -95,10 +97,78 @@ class AllPlanExecutionTests(TestCase):
         task = self.task(95)
         def fail(n, receipt):
             return TrainingSkip('未找到副本入口') if n == 2 else None
-        out, calls = self.run_plan(task, fail=fail)
-        self.assertEqual([c['target'] for c in calls], [A, B])
-        self.assertIn('第 2 场', out)
-        self.assertIn('未入场', out)
+        with self.assertRaisesRegex(RuntimeError, '第 2 场.*未入场'):
+            self.run_plan(task, fail=fail)
+        self.assertEqual(task.config, executable(A, B))
+
+    def test_real_budget_limit_after_verified_round_is_named_limit(self):
+        task = self.task(95)
+        receipt = TrainingReceipt()
+        calls, samples = [], 0
+        def fake_run(task_, native, lease, journal, prepare=None, *, target=None, receipt=None, direct_only=False):
+            calls.append(target)
+            prepare(task_, native, lease, journal, lambda: SimpleNamespace(energy=task_._energy), lambda: None)
+            if len(calls) == 2:
+                raise LimitReached('余额不足 30，未进入下一场')
+            receipt.entered = receipt.submitted = receipt.verified = receipt.exited = True
+            if len(calls) == 1:
+                receipt.planned_runs = 3
+            return '已完成'
+        with patch.object(tr, 'run_training', side_effect=fake_run), patch.object(ex.training_nav, 'prepare'), \
+                patch.object(ex.training_return, 'back', return_value='world'):
+            out = ex.run_all_training(task, 'native', 'lease', 'journal', receipt=receipt)
+        self.assertEqual(calls, [A, B])  # 首场后第二场入场前余额不足，正常停止；不会尝试第三场。
+        self.assertTrue(receipt.limit_reached)
+        self.assertEqual(len(receipt.later_rounds), 1)
+        self.assertEqual(out.count('已完成'), 1)
+        self.assertEqual(task.config, executable(A, B))
+
+    def test_later_entered_but_unfinished_skip_is_not_marked_limit(self):
+        task = self.task(95); receipt = TrainingReceipt(); calls = []
+        def fake_run(task_, native, lease, journal, prepare=None, *, target=None, receipt=None, direct_only=False):
+            calls.append(target)
+            prepare(task_, native, lease, journal, lambda: SimpleNamespace(energy=task_._energy), lambda: None)
+            if len(calls) == 1:
+                receipt.entered = receipt.submitted = receipt.verified = receipt.exited = True
+                receipt.planned_runs = 3
+                return '已完成'
+            receipt.entered = True
+            raise TrainingSkip('入场读帧异常，未提交领奖')
+        with patch.object(tr, 'run_training', side_effect=fake_run), patch.object(ex.training_nav, 'prepare'), \
+                patch.object(ex.training_return, 'back', return_value='world'):
+            with self.assertRaises(TrainingSkip):
+                ex.run_all_training(task, 'native', 'lease', 'journal', receipt=receipt)
+        self.assertEqual(calls, [A, B])
+        self.assertFalse(receipt.limit_reached)
+        self.assertTrue(receipt.later_rounds[0].entered)
+        self.assertEqual(task.config, executable(A, B))
+
+    def test_changing_budget_rate_or_target_between_rounds_stops_and_keeps_edit(self):
+        for key, value in ((tr.BUDGET, 480), (tr.RATE, tr.DOUBLE), (tr.training_options.TARGET, '日常筹备'),
+                           (cp.training_category(A), '实战锻炼')):
+            task = self.task(95)
+            def change(n, t, key=key, value=value):
+                if n == 1: t.config[key] = value
+            with self.assertRaisesRegex(RuntimeError, '设置已变化|设置已改变'):
+                self.run_plan(task, change=change)
+            self.assertEqual(task.config[key], value)
+            self.assertNotIn(tr.ALLOW, task.config)
+
+    def test_neat_return_to_world_required_after_each_verified_round(self):
+        task = self.task(60)
+        with self.assertRaisesRegex(RuntimeError, '未确认回到大世界'):
+            # 60→A、B；首场已领奖退出但明确状态丢失时，不能继续第二场。
+            calls = []
+            def fake_run(task_, native, lease, journal, prepare=None, *, target=None, receipt=None, direct_only=False):
+                calls.append(target)
+                prepare(task_, native, lease, journal, lambda: SimpleNamespace(energy=task_._energy), lambda: None)
+                receipt.entered = receipt.submitted = receipt.verified = receipt.exited = True
+                receipt.planned_runs = 2 if len(calls) == 1 else 1
+                return '已完成'
+            with patch.object(tr, 'run_training', side_effect=fake_run), patch.object(ex.training_nav, 'prepare'), \
+                    patch.object(ex.training_return, 'back', return_value=None):
+                ex.run_all_training(task, 'native', 'lease', 'journal', receipt=TrainingReceipt())
+        self.assertEqual(calls, [A])
         self.assertEqual(task.config, executable(A, B))
 
     def test_disabling_auto_between_rounds_stops_and_keeps_user_false(self):

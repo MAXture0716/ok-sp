@@ -7,8 +7,8 @@
 from __future__ import annotations
 
 from src.daily_flow import consumption_plan as consumption
-from src.daily_flow.modules import training_nav, training_options, training_run
-from src.daily_flow.modules.training_run import TrainingReceipt, TrainingSkip
+from src.daily_flow.modules import training_nav, training_options, training_return, training_run
+from src.daily_flow.modules.training_run import LimitReached, TrainingReceipt, TrainingSkip
 
 
 def _selected_targets(config):
@@ -45,6 +45,10 @@ def run_all_training(task, native, lease, journal, *, receipt=None):
         current = _selected_targets(task.config)
         if current != original_targets:
             raise RuntimeError('全部消耗清单或模式已变化，本轮停止')
+        # 临时预算/倍率/分组只用于本次单场调用。用户若在运行中调整设置，不覆盖新值，
+        # 也不把它带入下一场导致单目标连战或预算变成多场。
+        if any(task.config.get(key, _MISSING) != value for key, value in written.items()):
+            raise RuntimeError('历练设置已变化，本轮停止')
 
     try:
         # 单场策略调用既有 run_training。ALLOW/倍率/预算/分组只是本次调用的受控子策略，
@@ -77,7 +81,17 @@ def run_all_training(task, native, lease, journal, *, receipt=None):
             group = consumption.training_category(target)
             if not group:
                 raise TrainingSkip(f'全部消耗清单包含不可执行的副本：{target}')
+            if group not in written and task.config.get(group, _MISSING) != original.get(group, _MISSING):
+                raise RuntimeError('历练副本设置已变化，本轮停止')
             set_config(**{training_options.TARGET: group, group: target})
+
+        def return_world(target):
+            # 首场/任意一场退出后可能落在入口提示或自动寻路途中。复用统一的有界返回；
+            # 使用本计划的校验器，而不是旧单目标授权，拒绝用未知页面盲按。
+            page = training_return.back(task, native, lease, journal, target,
+                                        home_only=True, settings=check_plan)
+            if page != 'world':
+                raise RuntimeError('已核验领奖，但未确认回到大世界，停止下一场')
 
         # 首场在既有调用内完成导航和读精力；读完后 schedule 才被填充。
         use_target(original_targets[0])
@@ -89,11 +103,12 @@ def run_all_training(task, native, lease, journal, *, receipt=None):
         if not (receipt.submitted and receipt.verified and receipt.exited):
             return message
         # 其余每场：回到大世界后重新导航并进入编排好的下一个本，绝不在结算页"再来一次"。
+        return_world(original_targets[0])
         for index, target in enumerate(schedule[1:], 2):
             check_plan()
-            current = TrainingReceipt()
-            receipt.later_rounds.append(current)
             use_target(target)
+            current = TrainingReceipt(planned_runs=1)
+            receipt.later_rounds.append(current)
             try:
                 message = training_run.run_training(task, native, lease, journal,
                                                     prepare=training_nav.prepare, target=target,
@@ -101,13 +116,17 @@ def run_all_training(task, native, lease, journal, *, receipt=None):
             except TrainingSkip as error:
                 if current.entered or current.submitted:
                     raise
-                messages.append(f'第 {index} 场（{target}）未入场：{error}')
-                receipt.limit_reached = True
-                break
+                if isinstance(error, LimitReached):
+                    messages.append(f'第 {index} 场（{target}）未入场：{error}')
+                    receipt.limit_reached = True
+                    break
+                # 导航失败、目标不可达或授权变化不能当作“正常达到精力上限”。
+                raise RuntimeError(f'第 {index} 场（{target}）未入场：{error}')
             messages.append(f'第 {index} 场（{target}）：{message}')
             if not (current.submitted and current.verified and current.exited):
                 break
             task.info_set(training_run.VERIFIED, index)
+            return_world(target)
         return '\n'.join(messages)
     finally:
         for key, value in saved.items():
