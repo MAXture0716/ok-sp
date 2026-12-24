@@ -76,6 +76,58 @@ class AssistTests(unittest.TestCase):
                 for _ in range(2):
                     task.run()
 
+    def test_qte_is_taken_on_first_sight(self):
+        class Story(Probe, module.StoryAssist):
+            _skips = _control_since = _stuck_tick = None
+            seen = module.StoryAssist.seen
+        task = Story()
+        with patch.object(module.story, 'skip_button', return_value=(0., None)), \
+                patch.object(module.qte, 'find', return_value=(600, 720)):
+            self.assertTrue(task.seen(None))
+        self.assertEqual(task._hits, 1)  # run 再加一次就够两次
+
+    def test_unfinished_qte_is_left_alone_until_the_disc_is_gone(self):
+        """真的跑 qte.play：放弃后外层再来多少轮都不接手，圆盘确认消失后才认下一个。"""
+        qte, now, shown, pressed = module.qte, [0.], [True], []
+
+        class Story(Probe, module.StoryAssist):
+            _skips = _control_since = _stuck_tick = None
+            seen, run = module.StoryAssist.seen, module.StoryAssist.run
+
+            def engage(self, native, lease):
+                self.engaged += 1
+                def keys(names, seconds, guard, release_when=None):
+                    pressed.append(names)
+                    now[0] += seconds
+                    if release_when:  # 按住时照常看画面
+                        release_when()
+                return qte.play(self, SimpleNamespace(activity_keys=keys), lambda: None, lambda: None, (600, 720))
+        task = Story()
+        self.addCleanup(setattr, qte, '_left', None)
+        with patch.object(qte, 'monotonic', lambda: now[0]), patch.object(qte, 'yellow', return_value=False), \
+                patch.object(qte, 'find', side_effect=lambda _: (600, 720) if shown[0] else None), \
+                patch.object(module.story, 'skip_button', return_value=(0., None)), \
+                patch.object(module, 'player_idle', return_value=5), patch.object(module, 'f10_down', return_value=False):
+            def rounds(count):
+                for _ in range(count):
+                    task.run()
+                    now[0] += .15
+            rounds(1)
+            self.assertEqual((task.engaged, task.info['状态']), (1, qte.GIVE_UP))
+            count = len(pressed)
+            rounds(20)
+            self.assertEqual((task.engaged, len(pressed)), (1, count))
+            shown[0] = False
+            rounds(1)  # 只是被火光盖住一下
+            shown[0] = True
+            rounds(3)
+            self.assertEqual(task.engaged, 1)
+            shown[0] = False
+            rounds(5)
+            shown[0] = True
+            rounds(1)
+            self.assertEqual(task.engaged, 2)
+
     def test_story_ends_only_after_control_is_back(self):
         class Story(Probe, module.StoryAssist):
             _skips = _control_since = _stuck_tick = None
@@ -83,7 +135,8 @@ class AssistTests(unittest.TestCase):
             run_loop = lambda self, *_, **__: 1
         task, now = Story(), [0.]
         with patch.object(module, 'monotonic', side_effect=lambda: now[0]), \
-                patch.object(module.story, 'skip_button') as button, patch.object(module.story, 'in_control') as control:
+                patch.object(module.story, 'skip_button') as button, patch.object(module.story, 'in_control') as control, \
+                patch.object(module.qte, 'find', new=lambda _: None):
             def watch(shown, able, seconds):
                 button.return_value, control.return_value = (1. if shown else 0., None), able
                 for _ in range(int(seconds*5)):
@@ -187,21 +240,49 @@ class PlayerInputTests(unittest.TestCase):
             setattr(part, name, value)
         return item
 
-    def touched(self, *items, step=.01):
+    def acting(self, *items, until=None):
+        """items：(时刻, 输入)。返回最后（或 until 时刻）算不算玩家要接管。"""
         watch = player_input.PlayerInput()
-        for i, item in enumerate(items):
-            watch.feed(item, 100+i*step)
-        return watch.touched
+        for at, item in items:
+            watch.feed(item, 100+at)
+        self.watch = watch
+        return watch.acting(100+(items[-1][0] if until is None else until))
 
-    def test_keys_buttons_and_mouse_movement_count(self):
-        self.assertTrue(self.touched(self.item(1, key=0x57)))
-        self.assertTrue(self.touched(self.item(0, buttons=1)))
-        self.assertTrue(self.touched(*[self.item(0, x=-3)]*5))
+    def tap(self, at, key=0x57, **more):
+        return (at, self.item(1, key=key, **more)), (at+.08, self.item(1, key=key, flags=1, **more))
 
-    def test_simulated_input_key_release_tremor_and_hotkeys_do_not_count(self):
-        self.assertFalse(self.touched(self.item(1, device=None, key=0x57), self.item(0, device=None, buttons=1, x=500)))
-        self.assertFalse(self.touched(self.item(1, key=0x57, flags=1), self.item(1, key=0x79)))
-        self.assertFalse(self.touched(*[self.item(0, x=2)]*20, step=.2))
+    def test_one_or_two_accidental_touches_do_not_take_over(self):
+        self.assertFalse(self.acting(*self.tap(0), until=5))
+        self.assertFalse(self.acting(*self.tap(0), *self.tap(.3, key=0x51), until=5))
+        self.assertFalse(self.acting(*self.tap(0), *self.tap(2), *self.tap(4), until=9))
+        self.assertFalse(self.acting((0, self.item(0, buttons=1)), (.1, self.item(0, buttons=2)), until=5))
+        self.assertFalse(self.acting(*[(i*.01, self.item(0, x=60)) for i in range(10)], until=5))  # 碰到鼠标，一下就停
+        self.assertFalse(self.acting(*[(i*.2, self.item(0, x=60)) for i in range(20)], until=9))  # 断断续续地抖
+
+    def test_holding_repeating_or_turning_takes_over(self):
+        self.assertFalse(self.acting((0, self.item(1, key=0x57)), until=.3))
+        self.assertTrue(self.acting((0, self.item(1, key=0x57)), until=.4))
+        self.assertTrue(self.acting((0, self.item(0, buttons=4)), until=.4))
+        self.assertTrue(self.acting(*self.tap(0), *self.tap(.3), *self.tap(.6)))
+        self.assertTrue(self.acting(*[(i*.01, self.item(0, x=-10)) for i in range(40)]))
+
+    def test_touched_follows_a_key_that_is_still_held(self):
+        watch = player_input.PlayerInput()
+        with patch.object(player_input.time, 'monotonic', side_effect=[100.3, 100.4]):
+            watch.feed(self.item(1, key=0x57), 100)
+            self.assertEqual((watch.touched, watch.touched), (False, True))
+
+    def test_key_repeat_is_one_press(self):
+        self.assertFalse(self.acting(*[(i*.03, self.item(1, key=0x57)) for i in range(8)], until=.3))
+
+    def test_simulated_input_and_hotkeys_do_not_count(self):
+        self.assertFalse(self.acting((0, self.item(1, device=None, key=0x57)),
+                                     *[(i*.01, self.item(0, device=None, buttons=1, x=90)) for i in range(40)], until=5))
+        self.assertFalse(self.acting((0, self.item(1, key=0x79)), until=5))
+
+    def test_left_click_is_reported_once_so_attack_can_be_held_again(self):
+        self.acting((0, self.item(0, buttons=1)), (.1, self.item(0, buttons=2)))
+        self.assertEqual((self.watch.take_click(), self.watch.take_click()), (True, False))
 
 
 if __name__ == '__main__':

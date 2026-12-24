@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from src import child_session_runtime as rt, child_title
 from src.estate_run import BONUS
 from tests.child_agent_fakes import FakeAgentClient
-from tests.child_title_fakes import CONFIRM, HOME, LOADING, WAKE, enter
+from tests.child_title_fakes import CONFIRM, HOME, LOADING, WAKE, F10Keys, enter
 
 HAS_OK = importlib.util.find_spec('ok') is not None
 if HAS_OK:
@@ -553,7 +553,9 @@ class AutoStartTests(SwitchCase):
         for mocker in (patch.object(rt, 'find_launcher', return_value='D:/Game/Launcher.exe'),
                        patch.dict('sys.modules', {'ok.child_session.win_api': win_api}),
                        patch('ok.child_session.win_api', win_api, create=True),
-                       patch.object(rt._AutoLaunchController, '_wait_until_started_window_stable', return_value=True)):
+                       patch('src.child_start.wait_for_window', return_value=(True, None)),
+                       patch('src.child_start._listen_f10', F10Keys().listen),
+                       patch('src.child_start.request_entry', lambda dm, f10: None)):
             mocker.start()
             self.addCleanup(mocker.stop)
 
@@ -664,7 +666,7 @@ class RefusalTests(SwitchCase):
             self.dm.set_capture('WGC')
             return True
         with patch('src.child_title.ensure_title_entered', side_effect=enter):
-            self.assertTrue(rt.maybe_enter_title_for_executor(executor))
+            self.assertTrue(rt.maybe_enter_title_for_executor(executor, None))
         self.assertEqual(self.dm.config['capture'], 'ChildSession')
         self.assertTrue(adapter.should_capture())
 
@@ -741,6 +743,7 @@ class ExecutorLoopTests(SwitchCase):
     def finish(self):
         self.fight.clear()
         self.executor.exit_event.set()
+        self.executor._wake_executor()  # 否则空闲的执行器要等满 1 秒才看到退出
         self.executor.thread.join(5)
         self.assertFalse(self.executor.thread.is_alive())
 
@@ -1096,7 +1099,8 @@ class TitleClickInFlightTests(SwitchCase):
     def reserving(self, name):
         """停在登记之后、得到结果之前。"""
         entry = child_title.TitleEntry(self.first, SimpleNamespace(executor=SimpleNamespace(
-            check_enabled=lambda check_pause=True: None, blocked_by_pause=lambda: False), paused=False, info_set=Mock()))
+            check_enabled=lambda check_pause=True: None, blocked_by_pause=lambda: False), paused=False, info_set=Mock()),
+                                       SimpleNamespace(pressed=False))
         entry.open()
         entry.frame_at = child_title.time.monotonic()
         self.addCleanup(entry.close)

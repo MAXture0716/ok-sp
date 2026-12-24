@@ -331,7 +331,7 @@ class SigninRewardTests(unittest.TestCase):
         for config in (task.default_config, {**task.default_config, '活动签到': True}):
             task.config = config
             self.assertEqual([m.module_id for m in task.build_modules()],
-                             ['estate', 'mail', 'roam', 'detective'])
+                             ['estate', 'mail', 'gift', 'roam', 'detective'])
 
     def test_missing_mail_anchor_still_classifies_signin(self):
         profile = Profile(

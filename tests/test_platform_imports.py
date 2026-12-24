@@ -31,6 +31,7 @@ NEEDS_PLATFORM = {
     'src.preview': 'OK 调试界面与 Qt',
     'src.tasks.ActivityTask': 'OK BaseTask',
     'src.tasks.AutoEstateTask': 'OK BaseTask、psutil、pywintypes',
+    'src.tasks.BountyTask': 'OK BaseTask',
     'src.tasks.CombatTask': 'OK BaseTask',
     'src.tasks.ConnectionCheckTask': 'OK BaseTask',
     'src.tasks.DailyInspectionTask': 'OK BaseTask',

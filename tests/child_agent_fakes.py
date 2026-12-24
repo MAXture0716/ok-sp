@@ -51,6 +51,13 @@ class WireClient:
             self._sock = self._reader = _Wire(self)
             self._agent = info['pid'], info['port']
 
+    def try_call(self, cmd, **kwargs):
+        try:
+            reply = self.call(cmd, **kwargs)
+        except Exception:
+            return None
+        return None if reply.get('error') else reply
+
     def close(self):
         self._sock = self._reader = self._agent = None
 
@@ -72,7 +79,7 @@ class FakeAgentClient(WireClient):
             'agent_pid': 12, 'session': 2, 'elevated': True, 'exists': True, 'hwnd': GAME_HWND,
             'title': 'SilverPalace ', 'width': size[0], 'height': size[1], 'visible': True, 'iconic': False,
             'foreground': True, 'match_count': 1, 'match_hwnds': [GAME_HWND], 'target_matches_spec': True,
-            'game_class': rt.GAME_CLASS, 'game_pid': 88, 'game_exe': rt.GAME_EXE,
+            'game_class': rt.GAME_CLASS, 'game_pid': 88, 'game_exe': rt.GAME_EXE, 'game_age': 1000,
             'cursor_client': [500, 400], 'cursor_inside': True, 'cursor_on_game': True,
             'point_clear': True, 'cursor_at_point': True, 'down': [], 'safety_stop': False,
         }
@@ -88,6 +95,7 @@ class FakeAgentClient(WireClient):
         reply['cursor_on_game'] = bool(reply['cursor_inside'] and reply['cursor_on_game'])
         reply['cursor_window'] = reply['hwnd'] if reply['cursor_on_game'] else 999
         reply['foreground_hwnd'] = reply['hwnd'] if reply['foreground'] else 999
+        reply['stopped_before'] = self.latched
         # 真实 agent 只有收到坐标才判断这两项。
         given = x is not None and y is not None
         reply['point_clear'] = bool(given and reply['point_clear'])

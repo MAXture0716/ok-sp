@@ -9,7 +9,7 @@ from ok.ui.qt.kit import icon
 
 from src.daily_flow.actions import acquire_window_lease, check_task_runtime
 from src.daily_flow.frame_gate import FrameGate
-from src.daily_flow.modules import story
+from src.daily_flow.modules import qte, story
 from src.daily_flow.player_input import last_input_tick
 from src.daily_flow.window_retry import WindowTemporarilyBlocked
 
@@ -73,6 +73,20 @@ class StoryTask(BaseTask):
                 frame = gate.accept(self.next_frame(), self.executor, client_size=native.size)
                 if frame.shape[:2] != (1080, 1920):
                     raise RuntimeError('画面不是受支持的 16:9 尺寸，已停止')
+                if qte.unfinished(frame):  # 留给玩家按，圆盘消失前什么都不做
+                    if lost_after:
+                        return skips
+                    pending = None
+                    self.sleep(.1)
+                    continue
+                spot = qte.find(frame)
+                if spot:
+                    note = qte.play(self, native, lambda: gate.accept(self.next_frame(), self.executor,
+                                                                      client_size=native.size), guard, spot)
+                    if note:
+                        self.info_set('状态', note)
+                    pending, story_seen = None, monotonic()
+                    continue
                 now = monotonic()
                 target = None
                 in_story = story.skip_button(frame)[0] >= story.SKIP_SCORE

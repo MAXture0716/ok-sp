@@ -6,6 +6,7 @@
 
 - `main.py` + `src/config.py`：OK（ok-script 3.0.26）应用入口与配置；`--tools` 进入本地工具，`--child-session` 打开可选的 Windows 子会话，可在同一窗口切换 WGC 与 ChildSession。
 - `src/child_session_runtime.py`：子会话适配器与驱动；`_install_switch_guards` 包装设备管理器的切换和 `do_start`，决定当前哪一方可以发送输入（状态说明见函数注释，用户说明见 `docs/child-session.md`）。
+- `src/child_start.py`：子会话里的游戏启动与启动后的自动进入；启动器命令只经 `StartRequest.send` 发送。从点「开始」到任务可以运行，F10 只由这里的 `F10Watch` 记录：每个环节先 `hold()`，前一环节再 `release()`，新增环节也要这样接上。`RunHandover` 接着记到任务第一次取得子会话输入驱动，任务结束时一定关闭。
 - `src/child_title.py`：子会话任务开始前的标题进入，由 `_wrap_prepare_task_for_run` 调用。标题识别和 `_task_start_page` 与本机 `src/launcher.py` 共用，改动时两边一起复核。
 - `src/windows.py`：自动绑定游戏窗口；只在自动任务运行时创建带窗口校验的键鼠实例。升级 ok-script 时复核其中替换的窗口元数据查询。
 - `src/tasks/`：OK 原生任务入口（BaseTask），每个文件一项任务，例如 `DailyUnifiedTask.py`（一键日常）、`CombatTask.py`、`TrainingTask.py`、`ActivityTask.py`、`AutoEstateTask.py`。

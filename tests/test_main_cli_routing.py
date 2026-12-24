@@ -21,7 +21,7 @@ FACTORIES = ('choose', 'game_config', 'connect_child_session')
 
 
 def _config(route):
-    # 与 build_config 一致：普通入口给出六项手动任务，register_tasks 只按 --combat/--activities 收窄。
+    # 与 build_config 一致：普通入口给出七项手动任务，register_tasks 只按 --combat/--activities 收窄。
     return {'route': route, 'onetime_tasks': [list(item) for item in MANUAL_TASKS]}
 
 

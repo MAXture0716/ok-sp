@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from src import child_session_runtime as rt
-from src import child_title
+from src import child_start, child_title
 from tests.child_agent_fakes import FakeAgentClient
 
 HAS_OK = importlib.util.find_spec('ok') is not None
@@ -64,6 +64,8 @@ class Game(FakeAgentClient):
         return self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
 
     def call(self, cmd, **kwargs):
+        if cmd == 'window_info':
+            return {'exists': self.state['exists']}
         action = self.replies.get(cmd)
         if action == 'refuse':
             self.calls.append((cmd, kwargs))
@@ -76,6 +78,24 @@ class Game(FakeAgentClient):
         if action == 'lose':
             raise OSError('lost reply')
         return reply
+
+
+class F10Keys:
+    """代替键盘监听。tap() 是一次短按：只有正在监听的才收得到，随后读取按键状态已经是松开。"""
+
+    def __init__(self):
+        self.active, self.opened = [], 0
+
+    def listen(self, pressed):
+        listener = SimpleNamespace(stop=lambda: self.active.remove(entry))
+        entry = pressed
+        self.active.append(entry)
+        self.opened += 1
+        return listener
+
+    def tap(self):
+        for pressed in list(self.active):
+            pressed()
 
 
 class Executor:
@@ -150,9 +170,10 @@ def enter(adapter, *views):
     executor = SimpleNamespace(check_enabled=lambda check_pause=True: None, blocked_by_pause=lambda: False)
     task = SimpleNamespace(executor=executor, paused=False, sleep=lambda seconds: None, info_set=lambda key, value: None)
     with patch.object(rt, '_task_needs_title_entry', return_value=True), \
+            patch.object(child_start, '_listen_f10', F10Keys().listen), \
             patch.object(child_title.TitleEntry, 'look', look), \
             patch.object(child_title, 'time', SimpleNamespace(monotonic=lambda: clock[0])):
-        return child_title.ensure_title_entered(adapter, task), len(used)
+        return child_title.ensure_title_entered(adapter, task, child_start.join(None)), len(used)
 
 
 CONFIRM, WAKE, HOME, LOADING = ('confirm', PROMPT_POINT), ('wake', WAKE_POINT), ('page', 'home'), ('other', None)
@@ -167,9 +188,13 @@ class TitleCase(unittest.TestCase):
         self.game, self.adapter = None, None
         self.addCleanup(rt.INTERRUPTIONS.clear)
         self.f10 = self.start(patch.object(rt, '_f10_pressed', return_value=False))
-        self.start(patch('ok.og', SimpleNamespace(executor=None)))
+        self.keys = F10Keys()
+        self.start(patch.object(child_start, '_listen_f10', self.keys.listen))
+        self.og = SimpleNamespace(executor=None)
+        self.start(patch('ok.og', self.og))
         self.start(patch.object(rt.time, 'sleep', side_effect=self.advance))
-        self.start(patch.object(child_title, 'time', SimpleNamespace(monotonic=lambda: self.now)))
+        for module in (child_title, child_start):
+            self.start(patch.object(module, 'time', SimpleNamespace(monotonic=lambda: self.now)))
         self.start(patch.object(child_title, 'LOAD_TIMEOUT', 30.))
         for name in ('std', 'mean'):  # 黑屏判断只抽样统计，否则每张整帧画面要几十毫秒
             self.start(patch.object(np, name, lambda pixels, real=getattr(np, name): real(pixels[::9, ::7])))
@@ -204,7 +229,10 @@ class TitleCase(unittest.TestCase):
         executor.current_task, executor.interaction = task, self.adapter
         self.game.call('ok_clear_stop')
         rt._wrap_prepare_task_for_run(lambda *args: None)(executor, False)
-        task.run()
+        try:
+            task.run()
+        finally:
+            executor._ok_run_handover.close()
         return task
 
     def refuse(self, pattern, task=None):
@@ -220,3 +248,4 @@ class TitleCase(unittest.TestCase):
     def assert_clean(self):
         self.assertEqual((self.adapter._drivers, self.adapter.hwnd_window.visible_monitors), ([], []))
         self.assertEqual(self.game.state['down'], [])
+        self.assertEqual(self.keys.active, [])  # 键盘监听总是关闭

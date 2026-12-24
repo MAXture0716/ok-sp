@@ -1,11 +1,12 @@
 """Offline tests for the host-side child-session driver. No real agent or desktop input."""
+from contextlib import nullcontext
 import importlib.util
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from src.config import GAME_CLASS, GAME_EXE, build_config, child_session_config
 from src.estate_run import BONUS, ESC, INCOME
@@ -51,6 +52,21 @@ def make_adapter(client=None):
 
 
 APPLIED = dict(child_session_config={'resolution': (1920, 1080)}, _active_capture=lambda: 'ChildSession')
+
+
+class LauncherClient:
+    """只有启动器命令的 agent 客户端；子类实现 call。"""
+    def agent_info(self):
+        return {"pid": 12, "session": 2}
+    def try_call(self, cmd, **kwargs):
+        return None if cmd in ("window_info", "ok_clear_stop") else self.call(cmd, **kwargs)
+
+
+def start_parts(calls):
+    """单次发送直接交给 call；等窗口只记录为 stable。两者的行为见 tests/test_child_start.py。"""
+    return (patch.object(rt, "_send_once", lambda client, identity, cmd, kwargs: client.call(cmd, **kwargs)),
+            patch.object(rt, "_ready_connection", lambda *args: nullcontext()),
+            patch("src.child_start.wait_for_window", lambda *args: calls.append(("stable", {})) or (True, None)))
 
 
 def fake_manager(config):
@@ -538,14 +554,24 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             seen.append(('prepare', is_trigger_task, executor.current_task))
             return 'prepared'
         wrapped = rt._wrap_prepare_task_for_run(original)
-        task = SimpleNamespace()
+        run, listener = Mock(), Mock()
+        task = SimpleNamespace(run=run)
         child = rt.ChildSessionAdapter.__new__(rt.ChildSessionAdapter)
         executor = SimpleNamespace(current_task=task, interaction=child)
+        self.enterContext(patch('src.child_start._listen_f10', return_value=listener))
         with patch('src.child_title.ensure_title_entered', return_value=True) as enter:
             self.assertEqual(wrapped(executor, False), 'prepared')
-            enter.assert_called_once_with(child, task)
+            enter.assert_called_once_with(child, task, ANY)
             # on_run preparation happened before the title-screen check.
             self.assertIs(seen[-1][1], False)
+            # 准备结束后继续监听 F10；任务结束时恢复原来的 run，并只关闭一次监听。
+            self.assertIsNot(task.run, run)
+            listener.stop.assert_not_called()
+            executor._ok_run_handover.close()
+            executor._ok_run_handover.close()
+            self.assertIs(task.run, run)
+            listener.stop.assert_called_once_with()
+            run.assert_not_called()
             enter.reset_mock()
             self.assertEqual(wrapped(executor, True), 'prepared')
             enter.assert_not_called()
@@ -650,7 +676,9 @@ class ChildSessionRuntimeTests(unittest.TestCase):
 
     def test_launcher_start_flow_launches_waits_and_clicks_only_when_startable(self):
         calls = []
-        class Client:
+        for mocker in start_parts(calls):
+            self.enterContext(mocker)
+        class Client(LauncherClient):
             def __init__(self, infos):
                 self.infos = list(infos)
                 self.calls = calls
@@ -668,9 +696,6 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             exit_event = __import__("threading").Event()
             def _cancelled(self):
                 return False
-            def _wait_until_started_window_stable(self):
-                calls.append(("stable", {}))
-                return True
             def tr(self, m):
                 return m
         device = {"device": "windows"}
@@ -698,18 +723,18 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             self.assertEqual([c[0] for c in calls], ["launcher_info", "launch", "launcher_info", "launcher_start", "stable"])
             self.assertEqual(calls[1][1]["path"], str(launcher))
             # Already idle -> no duplicate launcher launch; click once.
-            calls.clear()
+            calls.clear(); vars(dm).pop('_ok_game_start', None)  # 与上一次启动无关
             client = Client([startable])
             self.assertTrue(rt.start_game_via_launcher(Controller(), client, device))
             self.assertEqual([c[0] for c in calls], ["launcher_info", "launcher_start", "stable"])
             # Running -> never clicks start, proceeds to wait for existing game window.
-            calls.clear()
+            calls.clear(); vars(dm).pop('_ok_game_start', None)  # 与上一次启动无关
             running = {"ok": True, "launcher_found": True, "startable": False, "status": "游戏运行中", "invoked": False}
             client = Client([running])
             self.assertTrue(rt.start_game_via_launcher(Controller(), client, device))
             self.assertEqual([c[0] for c in calls], ["launcher_info", "stable"])
             # Covered/foreground refusal -> false, no stable wait.
-            calls.clear()
+            calls.clear(); vars(dm).pop('_ok_game_start', None)  # 与上一次启动无关
             refused = {"ok": True, "launcher_found": True, "startable": True, "status": "开始游戏", "invoked": False}
             class Refuse(Client):
                 def call(self, cmd, **kwargs):
@@ -725,7 +750,9 @@ class ChildSessionRuntimeTests(unittest.TestCase):
         clock = [0.0]
         def tick(seconds=0):
             clock[0] += seconds
-        class Client:
+        for mocker in start_parts(calls):
+            self.enterContext(mocker)
+        class Client(LauncherClient):
             def __init__(self, reply):
                 self.reply = reply
             def call(self, cmd, **kwargs):
@@ -739,9 +766,6 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             start_timeout = 60
             exit_event = __import__("threading").Event()
             def _cancelled(self): return False
-            def _wait_until_started_window_stable(self):
-                calls.append(("stable", {}))
-                return True
             def tr(self, m): return m
         device = {"device": "windows"}
         dm = SimpleNamespace(**APPLIED, get_exe_path=lambda d: "D:/Game/SilverPalace/" + GAME_EXE,
@@ -785,7 +809,7 @@ class ChildSessionRuntimeTests(unittest.TestCase):
         seen = []
         def original(controller, device, initial_refresh_done):
             seen.append((controller.start_timeout, device, initial_refresh_done))
-            return "upstream-result"
+            return True
         wrapped = rt._wrap_start_child_session(original)
         class Client:
             def __init__(self, ping):
@@ -793,16 +817,20 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             def try_call(self, cmd):
                 self.assert_cmd = cmd
                 return {"ok": True} if self.ping else None
+            def wait_until_reachable(self, *args):
+                self.ping = True
+                return True
         class Controller:
             start_timeout = 60
             exit_event = __import__("threading").Event()
             def _cancelled(self): return False
+            def _wait_until_device_ready(self): return True
             def tr(self, m): return m
         for exists, ping, launcher_ok, expected_original, expected_launcher in [
-                (False, True, True, "upstream-result", 1),
+                (False, True, True, True, 1),
                 (False, True, False, False, 1),
-                (True, True, False, "upstream-result", 0),
-                (False, False, True, "upstream-result", 0)]:
+                (True, True, False, True, 0),
+                (False, False, True, True, 1)]:
             with self.subTest(exists=exists, ping=ping, launcher_ok=launcher_ok):
                 seen.clear()
                 launches = []
@@ -816,9 +844,12 @@ class ChildSessionRuntimeTests(unittest.TestCase):
                     launches.append(c.start_timeout)
                     return launcher_ok
                 with patch("ok.og", SimpleNamespace(device_manager=dm)), \
-                     patch.object(rt, "start_game_via_launcher", fake_launch):
+                     patch.object(rt, "start_game_via_launcher", fake_launch), \
+                     patch("src.child_start._listen_f10", return_value=None), \
+                     patch("src.child_start.request_entry") as entry:
                     result = wrapped(controller, {"device": "windows"}, True)
                 self.assertEqual(result, expected_original)
+                self.assertEqual(entry.call_count, 1 if expected_launcher and expected_original else 0)
                 self.assertEqual(len(launches), expected_launcher)
                 self.assertEqual(len(seen), 1 if expected_original else 0)
                 if launches:
@@ -918,10 +949,9 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             start_timeout = 5
             def _cancelled(self): return False
             def tr(self, m): return m
-            def _wait_until_started_window_stable(self): return True
         emitted = []
         calls = []
-        class C:
+        class C(LauncherClient):
             def call(self, cmd, **kw):
                 calls.append(cmd)
                 if cmd == 'launcher_info':
@@ -934,6 +964,7 @@ class ChildSessionRuntimeTests(unittest.TestCase):
              patch.object(rt, 'start_game_via_launcher', wraps=rt.start_game_via_launcher), \
              patch('ok.og', SimpleNamespace(device_manager=SimpleNamespace(**APPLIED, get_exe_path=lambda d: 'D:/Game/' + GAME_EXE))), \
              patch.object(rt.time, 'monotonic', return_value=0.0), \
+             start_parts([])[0], start_parts([])[1], start_parts([])[2], \
              patch.object(events.communicate.starting_emulator, 'emit', side_effect=lambda *a: emitted.append(a)):
             self.assertTrue(rt.start_game_via_launcher(EndController(), C(), {'device': 'windows'}))
         self.assertEqual(calls, ['launcher_info', 'launcher_start'])
@@ -1122,7 +1153,9 @@ class ChildSessionRuntimeTests(unittest.TestCase):
 
     def test_start_flow_stops_on_ambiguous_launcher_without_launch_or_click(self):
         calls = []
-        class Client:
+        for mocker in start_parts(calls):
+            self.enterContext(mocker)
+        class Client(LauncherClient):
             def __init__(self, reply): self.reply = reply
             def call(self, cmd, **kwargs): calls.append(cmd); return self.reply
         class Controller:

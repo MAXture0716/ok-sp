@@ -6,6 +6,7 @@ from src.resolution import supported_size
 from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.template_match import Feature, unique_hit
+from src.daily_flow.modules import fight_icon
 from src.daily_flow.modules.training_reward_vision import hud_key
 
 
@@ -13,7 +14,8 @@ def available():
     return any(Path('assets/templates').glob('sp_auto_settings_gear_1920x1080_*.png'))
 
 
-def classify(hit, bright_key=None):
+def classify(hit, bright_key=None, simple=None):
+    """bright_key、simple：左上角 H 键和「简化模式」的模板没过线时，各自的补充核对。"""
     def s(name, *box, threshold=.82):
         return hit('settings_'+name, *box, threshold)
 
@@ -48,7 +50,7 @@ def classify(hit, bright_key=None):
     if hit('menu_anchor',250,255,475,355,.84) and hit('menu_label',490,568,632,644,.82):
         gear = s('gear', 1519, 281, 1600, 359)
         return ('menu', gear) if gear else None
-    if (s('simple_hud', 1730,483,1906,536,threshold=.70)
+    if ((s('simple_hud', 1730,483,1906,536,threshold=.70) or simple and simple())
             and hit('combat_e_key',1740,870,1855,928,.71)
             and hit('combat_shift',1740,601,1920,667,.67)):
         return 'in_combat', None
@@ -122,7 +124,7 @@ def ensure_simple(task, native, lease, journal, *, combat=False):
             raise RuntimeError('战斗设置检查中窗口绑定发生变化')
         def hit(key,x,y,r,b,threshold):
             return unique_hit(frame,features,Feature('sp_auto_'+key,(x/1920,y/1080,r/1920,b/1080)),threshold)
-        view = classify(hit, lambda: hud_key(frame, features))
+        view = classify(hit, lambda: hud_key(frame, features), lambda: fight_icon.simple_mode(frame))
         guard()
         return view
 

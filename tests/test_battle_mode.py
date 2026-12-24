@@ -19,6 +19,19 @@ class BattleModeTest(unittest.TestCase):
         seen.add('simple')
         self.assertIsNone(classify(hit))
 
+    def test_in_combat_rechecks_label_by_strokes(self):
+        # 背景偏亮时右侧「简化模式」的模板分不够，由去掉背景只比笔画的判断补核；其余标志仍须都在。
+        seen = {'combat_e_key', 'combat_shift'}
+        def hit(name, *args):
+            return (1, 1) if name in seen else None
+        self.assertIsNone(classify(hit))
+        self.assertIsNone(classify(hit, simple=lambda: False))
+        self.assertEqual(classify(hit, simple=lambda: True), ('in_combat', None))
+        for key in ('combat_e_key', 'combat_shift'):
+            seen.remove(key)
+            self.assertIsNone(classify(hit, simple=lambda: True), key)
+            seen.add(key)
+
     def simulate(self,path,**options):
         actions = []
         screens = iter((p,None) for p in path)

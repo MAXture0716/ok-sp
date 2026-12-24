@@ -9,6 +9,7 @@ from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.modules import (
     combat,
+    fight_icon,
     hotel_cards,
     hotel_difficulty,
     hotel_door,
@@ -798,9 +799,30 @@ def run_hotel(task, native, lease, journal):
                           else tier)
         return raw, effective_tier, action, names
 
+    icon_since = None
+
+    def battle_view(frame, hit):
+        """只比图标：'on' 正在战斗，'soon' 目标行已换成击败敌人、倒计时还没出来，None 不是战斗画面。
+
+        读一遍各处文字要半秒到一秒多，开打后不能等，所以先看这个，认到就不读文字。"""
+        nonlocal icon_since
+        if (not run.room or not authorized or shop_wait or '退房离店' in run.sent
+                or run.door_walked and run.room[0] >= run.room[1]):
+            return None
+        if detector.step(frame, task, hit)['page'] == 'combat':
+            return 'on'
+        fought = '旅馆战斗' in run.sent and not run.door_walked  # 打完后图标还会留一两秒，照常往下读
+        if fought or not fight_icon.visible(frame):
+            icon_since = None
+            return None
+        icon_since = icon_since or monotonic()
+        return 'soon' if monotonic()-icon_since < 5 else None  # 倒计时一般一两秒内出来
+
     while True:
         frame, hit = sample()
-        raw, tier = hotel_door.room_evidence(frame, task)
+        battle = battle_view(frame, hit)
+        # 刚穿过门、新房号还没核对时，开打前仍要读房号。
+        raw, tier = (None, None) if battle and not run.door_walked else hotel_door.room_evidence(frame, task)
         # 中途接手必须在同一房号连续核实难度；登记后暂时漏读可沿用已复核的目标。
         if raw and expected and tier == expected and last_tier_room == raw:
             authorized = True
@@ -830,7 +852,7 @@ def run_hotel(task, native, lease, journal):
             changed = monotonic()
             task.info_set('旅馆房间', f'{raw[0]}/{raw[1]}')
             sync_team_from_frame(frame)
-        elif run.room and (getattr(task, '_hotel_team', None) is None or not wheel_learned):
+        elif run.room and not battle and (getattr(task, '_hotel_team', None) is None or not wheel_learned):
             sync_team_from_frame(frame)
         if run.conflict:
             return stop('房号或总数与已确认进度不符，未继续输入。')
@@ -862,7 +884,7 @@ def run_hotel(task, native, lease, journal):
                 return stop(f'未确认辉煌岁月难度 {expected}。请从旅馆大厅或显示房间进度和难度的页面启动。')
             return stop('未确认旅馆下一步，已停止输入。请检查当前界面。')
 
-        reason = stop_reason(frame, raw, tier)
+        reason = None if battle else stop_reason(frame, raw, tier)
         if reason and reason not in (hotel_special.SOUVENIR_STOP, hotel_special.SHOP_PAGE):
             if reason == last_problem:
                 return stop(reason)
@@ -882,7 +904,11 @@ def run_hotel(task, native, lease, journal):
                 task.sleep(.12)
                 continue
 
-        action = propose(frame, hit, raw, reason, tier)
+        if battle == 'soon':
+            previous = None
+            task.sleep(.03)
+            continue
+        action = ('旅馆战斗', 'combat') if battle else propose(frame, hit, raw, reason, tier)
         if roster_ready_msg:
             return stop(roster_ready_msg)
         if not action:
@@ -975,7 +1001,7 @@ def run_hotel(task, native, lease, journal):
 
         if target == 'combat':
             if not prepared:
-                mode = battle_mode.classify(matcher)
+                mode = battle_mode.classify(matcher, simple=lambda: fight_icon.simple_mode(current))
                 if not mode or mode[0] != 'in_combat':
                     missing_mode = True
                     task.sleep(.12)

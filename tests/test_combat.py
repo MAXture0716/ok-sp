@@ -4,6 +4,7 @@ import unittest
 
 try:
     import numpy as np
+    from src.daily_flow.modules import combat
     from src.daily_flow.modules.combat import Player
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
@@ -61,6 +62,21 @@ class CombatReadTests(unittest.TestCase):
         self.image[258:258+icon.shape[0], 38:38+icon.shape[1]] = icon[..., ::-1]  # 同形状但不是红色
         self.assertEqual(self.detect()['page'], 'unknown')
 
+    def test_red_swords_stand_in_for_unreadable_objective_text(self):
+        import cv2
+        from src.daily_flow.modules import fight_icon
+        from src.daily_flow.modules.combat import training_visible
+        self.markers.remove('objective')
+        icon = fight_icon._image('sp_auto_fight_icon_1920x1080_38_258.png', cv2.IMREAD_COLOR)
+        self.image[:] = 60
+        self.image[258:258+icon.shape[0], 38:38+icon.shape[1]] = icon
+        hit = lambda name, *a, **kw: (1, 1) if name.removeprefix('combat_') in self.markers else None
+        self.assertTrue(training_visible(self.image, hit))
+        self.assertEqual(self.detect()['page'], 'combat')
+        self.markers.remove('clock')
+        self.assertFalse(training_visible(self.image, hit))
+        self.assertEqual(self.detect()['page'], 'unknown')
+
     def test_equal_kill_count_stops_the_fight_before_the_swords_fade(self):
         import cv2
         from src.daily_flow.modules import fight_icon
@@ -93,6 +109,34 @@ class CombatReadTests(unittest.TestCase):
             self.assertFalse(fight_icon.simple_mode(self.image))
             self.image[497:522, 1814:1914] = np.clip(ground+mark.astype(int), 0, 255)[..., None]
             self.assertTrue(fight_icon.simple_mode(self.image))
+
+    def test_any_character_skill_buttons(self):
+        import cv2
+        def draw(color, glow, icon, e):
+            image = np.full((1080, 1920, 3), 60, np.uint8)
+            if glow:
+                cv2.circle(image, (1694, 975), 50, color, -1)
+            cv2.circle(image, (1694, 975), 40, tuple(int(c*.5) for c in color) if glow else (50, 50, 50), -1)
+            cv2.circle(image, (1694, 975), 12, (icon,)*3, -1)
+            cv2.circle(image, (1805, 882), 36, (40, 40, 40), -1)
+            cv2.circle(image, (1805, 882), 12, (e,)*3, -1)
+            return image
+        for color in ((240, 60, 200), (30, 110, 250), (230, 200, 40), (250, 170, 180)):  # 紫、橙、青、淡紫
+            image = draw(color, True, 250, 250)
+            self.assertEqual(combat.any_ultimate(image, 0, 0), (True, False))
+            self.assertEqual(combat.any_skill(image, 0, 0), (True, False))
+        image = draw((0, 0, 0), False, 250, 150)  # 冷却数字和灰图标
+        self.assertEqual(combat.any_ultimate(image, 0, 0), (False, True))
+        self.assertEqual(combat.any_skill(image, 0, 0), (False, True))
+
+    def test_lit_skill_is_repeated_only_when_allowed_and_spaced(self):
+        for recast, expected in ((True, 3), (False, 1)):
+            decision, count = combat.Decision(), 0
+            state = dict(page='combat', timed=False, layout=0, lock_hint=False, parry=False, dodge=False,
+                         ultimate_ready=False, skill_ready=True, ultimate_dim=True, skill_dim=False, recast=recast)
+            for tick in range(80):
+                count += decision.next_action(dict(state), {'技能 E': True}, tick*.1) == 'skill_ready'
+            self.assertEqual(count, expected)
 
     def draw_lights(self):
         x, y = 1694+self.dx, 975

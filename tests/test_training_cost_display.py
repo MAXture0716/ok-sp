@@ -51,6 +51,7 @@ def _training_task():
 class StandaloneTrainingDisplayTests(unittest.TestCase):
     def setUp(self):
         self.module, self.task = _training_task()
+        self.task.default_config['按培养目标选副本'] = False  # 这里和子类只测下拉框里的副本
         self.task.info_set = Mock()
         self.task.exit_after_task = False
         native = SimpleNamespace(hwnd_window=SimpleNamespace(visible_monitors=[]))

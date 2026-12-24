@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -110,11 +111,12 @@ os.environ['OK_SP_CHILD_STATE_DIR'] = STATE.name
 import psutil  # noqa: E402
 from ok.child_session import agent_server, client as ok_client, protocol, win_api  # noqa: E402
 
-from src import child_session_agent as agent_module, child_session_runtime as rt  # noqa: E402
+from src import child_session_agent as agent_module, child_session_runtime as rt, child_start  # noqa: E402
 from tests.child_agent_fakes import FakeAgentClient  # noqa: E402
 from tests.child_title_fakes import CONFIRM, HOME, enter  # noqa: E402
 
-psutil.Process = lambda pid=None: SimpleNamespace(exe=lambda: rt.GAME_EXE, name=lambda: rt.GAME_EXE)
+psutil.Process = lambda pid=None: SimpleNamespace(exe=lambda: rt.GAME_EXE, name=lambda: rt.GAME_EXE,
+                                                  create_time=lambda: time.time() - 1000.5)
 win_api.current_session_id = lambda: 2
 win_api.is_elevated = lambda: True
 agent_module._install()
@@ -328,6 +330,22 @@ class RealAgentTests(unittest.TestCase):
                 # 点击不明只等待；只移动过则可以再点
                 self.assertTrue(enter(session.adapter, CONFIRM, CONFIRM, CONFIRM, HOME)[0])
                 self.assertEqual(desk.log.count(('press', 'left')), 1)
+
+    def test_start_commands_are_executed_once_when_the_reply_is_lost(self):
+        """AgentClient.call 会重发；启动命令不能重发。"""
+        done = []
+        with patch.object(agent_server.os, 'startfile', lambda path, **kwargs: done.append(path), create=True), \
+                patch.object(agent_module, '_launcher_control',
+                             lambda invoke=False: done.append(invoke) or {'invoked': invoke}):
+            for cmd, kwargs in (('launch', {'path': 'Launcher.exe'}), ('launcher_start', {})):
+                with self.subTest(cmd=cmd):
+                    session = self.session()
+                    session.lose[cmd] = 1
+                    request = child_start.StartRequest(child_start.GameStart(), session.client)
+                    done.clear()
+                    self.assertIsNone(request.send(cmd, **kwargs))
+                    self.assertRaises(rt.InputNotSent, request.send, cmd, **kwargs)
+                    self.assertEqual((len(done), session.seen.count(cmd)), (1, 1))
 
     def test_stalled_click_lands_once_after_the_caller_stopped(self):
         session = self.session()

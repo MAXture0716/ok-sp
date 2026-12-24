@@ -32,6 +32,7 @@ MANUAL_TASKS = (
     ('src.tasks.ActivityTask', 'CoffeeTask'),
     ('src.tasks.ActivityTask', 'VineTask'),
     ('src.tasks.HotelTask', 'HotelTask'),
+    ('src.tasks.BountyTask', 'BountyTask'),
 )
 
 # 实时辅助：开着就一直看画面，出现对应场景才动手。默认都不开。

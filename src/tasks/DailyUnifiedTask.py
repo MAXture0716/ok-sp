@@ -9,10 +9,11 @@ from src.daily_flow.journal import ActionJournal
 from src.daily_flow.local_profile import load_local_profiles
 from src.daily_flow.modules.estate import EstateModule
 from src.daily_flow.modules.detective import DetectiveModule
+from src.daily_flow.modules import gift, gift_plan
 from src.daily_flow.modules.mail import MailModule
 from src.daily_flow.modules.roam import RoamModule
 from src import task_settings, weekly_ledger_ui
-from src.daily_flow.modules import combat, training_run, weekly_review, weekly_review_runner
+from src.daily_flow.modules import combat, energy_refill, training_run, weekly_review, weekly_review_runner
 from src.daily_flow.modules.daily_training import DailyTraining
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
@@ -54,7 +55,8 @@ class DailyUnifiedTask(BaseTask):
         self.icon = icon('scan')
         self.name = '一键日常'
         self.description = '从大世界或主菜单开始。开启自动历练后按配置消耗精力。按住 F10 停止。'
-        self.instructions = ('从大世界或主菜单开始，依次处理城市地产、邮件、历练、城中漫游/足迹和侦探行令。'
+        self.instructions = ('从大世界或主菜单开始，依次处理城市地产、邮件、历练、每日送礼、城中漫游/足迹和侦探行令。'
+                             '每日送礼默认关闭；开启后给同伴送他喜欢的礼物，不够时用古董币买，可以关掉购买或限制花费。'
                              '历练默认关闭；开启自动历练即视为授权消耗精力，按分类选择直达副本。默认最高已解锁难度，'
                              '每场在领奖页按实际余额自动选倍率：余额至少 60 用双倍 60，余额 30–59 用单倍 30，低于 30 停止。'
                              '不设固定场数，按实际余额自动续战；每场结算核验后才继续。'
@@ -77,6 +79,7 @@ class DailyUnifiedTask(BaseTask):
             combat.OPTIONAL['dodge']: True,
             '城中漫游/足迹': True,
             '侦探行令': True,
+            **gift_plan.DEFAULTS,
             '保存执行报告': True,
             TIMEOUT: 600,
             weekly_review_runner.DUNGEON_KEY: weekly_review.DUNGEONS[0],
@@ -100,10 +103,12 @@ class DailyUnifiedTask(BaseTask):
             'type': 'drop_down', 'options': list(weekly_review.DUNGEONS)}
         self.config_type[weekly_review_runner.STAGE_KEY] = {
             'type': 'drop_down', 'options': [weekly_review_runner.STAGE, *weekly_review_runner.STAGE_NAMES]}
+        self.config_type.update(gift_plan.CONFIG_TYPE)
         task_settings.arrange(
-            self, ['城市地产', '邮件', COMBAT_SECTION, '城中漫游/足迹', '侦探行令'],
-            ['保存执行报告', TIMEOUT, weekly_review.LEDGER_UI_KEY],
+            self, ['城市地产', '邮件', COMBAT_SECTION, '城中漫游/足迹', '侦探行令', gift_plan.ENABLED],
+            ['保存执行报告', TIMEOUT, energy_refill.LIMIT, weekly_review.LEDGER_UI_KEY],
             descriptions={
+                **gift_plan.DESCRIPTIONS,
                 COMBAT_SECTION: '统一控制历练、重案回顾和战斗选项；关闭时跳过这些项目。',
                 training_run.training_options.AUTO: '开启后选择副本；开启即视为授权消耗精力。',
                 WEEKLY_TOGGLE: '开启后自动处理重案回顾每周奖励。',
@@ -150,6 +155,7 @@ class DailyUnifiedTask(BaseTask):
             MailModule(profiles.get('mail')),
             *([weekly_review_runner.WeeklyReviewModule()] if weekly_enabled else []),
             *([DailyTraining(target)] if target != training_run.OFF else []),
+            gift.GiftModule(),  # 足迹里有「向任意角色送出1份礼物」，先送再领
             RoamModule(profiles.get('roam')),
             DetectiveModule(profiles.get('detective')),
         ]
@@ -246,6 +252,7 @@ class DailyUnifiedTask(BaseTask):
         # 一次性手动任务。显式禁用始终优先，旧设置无需迁移。
         config.setdefault('自动执行授权', True)
         config.setdefault('侦探行令', False)
+        config.setdefault(gift_plan.ENABLED, False)
         self.check_runtime()
         self._daily_simple_confirmed = False
         journal = ActionJournal()

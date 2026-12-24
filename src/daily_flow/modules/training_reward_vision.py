@@ -70,13 +70,14 @@ def glow_marker(frame, templates):
     return one if max(abs(p-q) for p, q in zip(one, two)) <= 6 else None
 
 
-def key_inside(frame, template):
-    """左上角 H 键：模板外圈带着原来的背景色，奖励强光一照就对不上。只比不透明的键帽内部，门槛反而提高。"""
+def key_inside(frame, template, area=(310, 25, 365, 88), rows=slice(3, -3), cols=slice(3, -3)):
+    """键帽模板外圈带着原来的背景色，换了背景就对不上。只比不透明的键帽内部，门槛反而提高。默认找左上角 H 键。"""
     import cv2
     # 键帽只有二十多像素，差半个像素就掉分：两边都放大 4 倍再对齐。实机 18 帧在强光内外都是 0.97。
-    area = cv2.resize(frame[25:88, 310:365, :3], None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
-    inner = template[3:-3, 3:-3, :3]
-    return any(cv2.matchTemplate(area, cv2.resize(inner, None, fx=4*s, fy=4*s, interpolation=cv2.INTER_CUBIC),
+    x, y, r, b = area
+    crop = cv2.resize(frame[y:b, x:r, :3], None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+    inner = template[rows, cols, :3]
+    return any(cv2.matchTemplate(crop, cv2.resize(inner, None, fx=4*s, fy=4*s, interpolation=cv2.INTER_CUBIC),
                                  cv2.TM_CCOEFF_NORMED).max() >= KEY_INSIDE for s in (1., 1.02, .98))
 
 
@@ -87,6 +88,12 @@ def hud_key(frame, features):
     """整块 H 模板没过线时的补充判断：键帽底板半透明，多云天空或强光会拉低整块得分。"""
     feature = getattr(features, 'feature_dict', {}).get('sp_auto_hud_h') if features is not None else None
     return feature is not None and key_inside(frame, feature.mat)
+
+
+def prompt_key(frame, template):
+    """画面中间的交互 F 键：退出历练后白色沙漏底座正好在键帽后面，整块模板只有 0.74。
+    录像 46 帧有提示的都在 0.94 以上，没有提示的最高 0.54；缩到 2K、1K 相同。"""
+    return key_inside(frame, template, (896, 504, 986, 628), slice(3, 29), slice(4, 30))
 
 
 def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint=None, glow=None, bright_key=None):

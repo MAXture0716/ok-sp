@@ -2,6 +2,7 @@
 import ctypes
 import threading
 import time
+from collections import deque
 
 
 class _LastInput(ctypes.Structure):
@@ -47,18 +48,23 @@ class _Input(ctypes.Structure):
 
 
 class PlayerInput:
-    """接手期间留意玩家亲手的键盘和鼠标操作。
+    """接手期间留意玩家亲手的键盘和鼠标操作，持续操作才算要接管，碰一两下不算。
 
     用系统的原始输入（Raw Input），不装钩子、不拦截、不改动输入。SendInput 等程序模拟的输入没有设备句柄，
     因此助手自己的按键不会被算作玩家操作。精确式触摸板和部分远程控制软件也没有设备句柄，认不出来。"""
-    STEP = 12         # 鼠标累计移动这么多才算，桌面轻微震动不算
-    WINDOW = .3
+    HOLD = .4         # 按键或鼠标键按住这么久算接管
+    TAPS, SPAN = 3, 1.5  # 或 SPAN 秒内按下 TAPS 次
+    TURN, STEP, GAP = .25, 200, .15  # 或鼠标连续移动 TURN 秒且累计 STEP；停顿超过 GAP 重新算
     IGNORED = (0x77, 0x79)  # F8、F10 另有用途
+    BUTTONS = (1, 4, 0x10, 0x40, 0x100)  # 各鼠标键按下的标志，松开为其两倍
 
     def __init__(self):
-        self.touched = False
+        self._touched = False
+        self.clicked = False
+        self.held = {}
+        self.taps = deque(maxlen=self.TAPS)
         self.moved = 0
-        self.since = 0.
+        self.move_from = self.move_last = 0.
         self.window = None
         self.ready = threading.Event()
 
@@ -68,13 +74,45 @@ class PlayerInput:
             return
         if item.header.type == 1:
             key = item.data.keyboard
-            self.touched |= not key.flags & 1 and key.key not in self.IGNORED
+            if key.key not in self.IGNORED:
+                self._press(('key', key.key), not key.flags & 1, now)
         elif item.header.type == 0:
             mouse = item.data.mouse
-            if now - self.since > self.WINDOW:
-                self.since, self.moved = now, 0
-            self.moved += abs(mouse.x) + abs(mouse.y)
-            self.touched |= bool(mouse.buttons & 0xffff) or self.moved >= self.STEP
+            for button in self.BUTTONS:
+                if mouse.buttons & button:
+                    self._press(('mouse', button), True, now)
+                if mouse.buttons & button*2:
+                    self._press(('mouse', button), False, now)
+                    self.clicked |= button == 1
+            distance = abs(mouse.x) + abs(mouse.y)
+            if distance:
+                if now - self.move_last > self.GAP:
+                    self.move_from, self.moved = now, 0
+                self.move_last = now
+                self.moved += distance
+                self._touched |= now - self.move_from >= self.TURN and self.moved >= self.STEP
+
+    def _press(self, key, down, now):
+        if not down:
+            began = self.held.pop(key, now)
+            self._touched |= now - began >= self.HOLD
+        elif key not in self.held:  # 按住时系统会反复报告按下，只算一次
+            self.held[key] = now
+            self.taps.append(now)
+            self._touched |= len(self.taps) == self.TAPS and now - self.taps[0] <= self.SPAN
+
+    def acting(self, now=None):
+        """玩家是否在持续操作。成立后一直为真，由外层让开后重新开始。"""
+        now = time.monotonic() if now is None else now
+        self._touched |= any(now - began >= self.HOLD for began in list(self.held.values()))
+        return self._touched
+
+    touched = property(lambda self: self.acting())
+
+    def take_click(self):
+        """玩家是否点过左键。游戏会把这次松开当成普攻松开，助手须重新按住。"""
+        clicked, self.clicked = self.clicked, False
+        return clicked
 
     def _receive(self, hwnd, message, wparam, lparam):
         item, size = _Input(), ctypes.c_uint(ctypes.sizeof(_Input))

@@ -9,7 +9,7 @@ from ok.ui.qt.kit import icon
 from src import task_settings
 from src.daily_flow.actions import acquire_window_lease
 from src.daily_flow.journal import ActionJournal
-from src.daily_flow.modules import combat, story
+from src.daily_flow.modules import combat, qte, story
 from src.daily_flow.player_input import PlayerInput, last_input_tick, player_idle
 from src.daily_flow.window_retry import INTERRUPTIONS, RetryExhausted, WindowTemporarilyBlocked
 from src.tasks.CombatTask import CombatTask
@@ -31,6 +31,7 @@ def f10_down():
 
 class Assist(TriggerTask):
     """两项共用的等待、接手和让开。子类给出 seen(frame) 和 engage(native, lease)。"""
+    live_assist = True  # 小窗快捷键据此认出实时辅助；只在后台取帧的常驻任务没有这个标记
 
     def on_foreground(self):
         import win32gui
@@ -56,6 +57,9 @@ class Assist(TriggerTask):
             self.info_set('状态', '已按 F10 停止实时辅助')
             return False
         frame = self.picture()
+        if frame is not None and qte.unfinished(frame):  # 没按完的 QTE 留给玩家，消失前不接手
+            self._hits = 0
+            return False
         self._hits = getattr(self, '_hits', 0) + 1 if frame is not None and self.seen(frame) else 0
         if self._hits < 2:  # 连续两次看到才接手
             return False
@@ -95,7 +99,7 @@ class CombatAssist(Assist, CombatTask):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')
         self.name = '自动战斗（常驻）'
-        self.description = '开着时，看到战斗就自动打，打完继续等。你一动键盘鼠标就让开，松手约一秒后接着打。'
+        self.description = '开着时，看到战斗就自动打，打完继续等。你持续操作（按住、连按或转视角）就让开，误碰一两下不停；松手约一秒后接着打。'
         self.instructions = ('副本、剧情和街头揭发后的战斗都认；观察路人和按「揭发」仍由你来。'
                              '边打边看有没有开简化模式，没开会提醒，不停手。长按 F10 停止。')
         self.trigger_interval = .3
@@ -113,7 +117,7 @@ class CombatAssist(Assist, CombatTask):
         self.info_set('状态', '看到战斗，接手')
         with PlayerInput() as player:
             result = combat.run_combat(self, native, lease, journal, lost_after=FIGHT_LOST, untimed=True,
-                                       player_acting=lambda: player.touched)
+                                       person=player)
         return '战斗结束，继续等下一场' if result.startswith('战斗画面消失') else result
 
 
@@ -130,6 +134,9 @@ class StoryAssist(Assist, StoryTask):
         in_story = story.skip_button(frame)[0] >= story.SKIP_SCORE
         if self._skips is not None:
             self.watch_ending(not in_story and story.in_control(frame))
+        if not in_story and qte.find(frame):
+            self._hits = 1  # QTE 时间短，看到一次就接手；圆盘判断够严
+            return True
         return in_story
 
     def watch_ending(self, control):

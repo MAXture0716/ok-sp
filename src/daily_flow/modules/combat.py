@@ -4,7 +4,7 @@ from threading import Event, Lock, Timer
 from types import SimpleNamespace
 
 import numpy as np
-from src.daily_flow.modules import fight_icon
+from src.daily_flow.modules import fight_icon, qte
 from src.daily_flow.window_retry import WindowRetry, WindowTemporarilyBlocked
 from src.resolution import supported_size
 
@@ -16,6 +16,7 @@ _Y, _X = np.ogrid[-45:46, -45:46]
 _RADIUS = _X**2 + _Y**2
 _RING = (_RADIUS > 35**2) & (_RADIUS < 44**2)
 RECEIPT_WINDOW = .8
+RECAST_AFTER = 3.  # 实时辅助：按过 Q/E 后图标一直亮着，至少隔这么久才再按
 HOTEL_FRAME_SECONDS = .25
 HOTEL_HUD_SECONDS = 25
 SLOW_FRAMES = 3  # 连续这么多次两帧间隔超过 PROMPT_PAIR 才提示取帧过慢，单次卡顿不提示
@@ -38,6 +39,46 @@ def _ultimate_lit(frame, dx, dy):
         return False
     return sum(np.count_nonzero(orange[a:a+45, b:b+45]) >= 12
                for a in (0, 46) for b in (0, 46)) >= 3
+
+
+_FAR_Y, _FAR_X = np.ogrid[-68:69, -68:69]
+_FAR = np.hypot(_FAR_X, _FAR_Y)
+_SECTOR = ((np.arctan2(_FAR_Y, _FAR_X)+np.pi)*8/np.pi).astype(int) % 16
+
+
+def _patch(frame, x, y, r):
+    """以 (x, y) 为中心、边长 2r+1 的小块；超出画面的部分用边缘像素补齐。"""
+    rows, cols = np.clip(np.arange(y-r, y+r+1), 0, 1079), np.clip(np.arange(x-r, x+r+1), 0, 1919)
+    return frame[np.ix_(rows, cols)][:, :, :3].astype(np.float32)
+
+
+def any_ultimate(frame, dx, dy):
+    """任何角色的 Q 是否可放：圆盘填满颜色、图案亮白，外面有一整圈比周围更亮的彩色光环。返回 (可放, 确认不可放)。
+
+    不看图案和颜色。冷却数字、没充满的细圈和大招后的第二种图案都没有光环。
+    实测六个以上角色 529 张：可放时光环比外侧亮 22 以上，不可放最多 7；4K、2K、1K 相同。"""
+    icon = _patch(frame, 1694+dx, 975+dy, 68)
+    high, low = icon.max(2), icon.min(2)
+    color = high-low
+
+    def ring(image, a, b):
+        part = (_FAR >= a) & (_FAR < b)
+        return np.bincount(_SECTOR[part], image[part], 16)/np.bincount(_SECTOR[part], minlength=16)
+    glow = float(np.percentile(ring(high, 43, 50)-ring(high, 61, 67), 20))
+    vivid = float(np.percentile(ring(color, 43, 50), 20))
+    white = np.count_nonzero(low[_FAR < 30] > 180)
+    return glow >= 15 and vivid >= 40 and white >= 260, glow < 10 and vivid < 60
+
+
+def any_skill(frame, dx, dy):
+    """任何角色的 E 是否可放：图标亮白，圆盘边缘仍是暗的。返回 (可放, 确认不可放)。
+
+    取最亮的 150 个点（约为图标笔画）的平均：可放 202 以上（1K 184），冷却的灰图标最高 174。"""
+    import cv2
+    low = _patch(frame, 1805+dx, 882+dy, 40).min(2)
+    far = _FAR[28:109, 28:109]
+    light = float(np.sort(cv2.blur(low, (3, 3))[far < 27])[-150:].mean())
+    return light >= 180 and float(np.percentile(low[(far > 30) & (far < 36)], 75)) < 170, light <= 175
 
 
 SINGLE = '允许无计时单目标（0/1）'
@@ -142,16 +183,18 @@ def frame_hit(frame, features):
     return hit
 
 
-def _timed_objective(hit):
-    # 同一行的字在浅色天空前会加深描边。两种底色均须同时看到计时器。
-    return (hit('combat_objective', 54, 235, 275, 308, threshold=.67)
+def _timed_objective(frame, hit):
+    # 字的背后正好是浅色柱子或灯时，整行文字对不上；前面的红底交叉剑不透明，不受背景影响。
+    # 同一行的字在浅色天空前会加深描边。几种认法均须同时看到计时器。
+    return (fight_icon.visible(frame)
+            or hit('combat_objective', 54, 235, 275, 308, threshold=.67)
             or hit('combat_objective_light', 54, 235, 275, 308, threshold=.78))
 
 
 def training_visible(frame, hit):
     """历练入口和战斗循环共享同一套限时目标条件。"""
     return bool(hit('combat_clock', 870, 140, 999, 214, threshold=.74)
-                and _timed_objective(hit)
+                and _timed_objective(frame, hit)
                 and hit('combat_e_key', 1740, 870, 1855, 928, threshold=.71))
 
 
@@ -291,7 +334,7 @@ class Player:
         timed = self.clock = bool(find('clock', 870, 140, 999, 214, .74))
         bridged = False
         if timed:
-            if not (fighting or _timed_objective(hit)  # 对决强敌：有倒计时，目标行仍是「击败所有敌人」
+            if not (fighting or _timed_objective(frame, hit)  # 对决强敌：有倒计时，目标行仍是「击败所有敌人」
                     or find('boss', 54, 235, 275, 308, .80)
                     or (self.extra_objective and self.extra_objective(frame))):
                 bridged = self.bridging = bridge is not None and self._dim_objective(hit)
@@ -358,6 +401,11 @@ class Player:
         if self.timed_only or bridged:
             return dict(state, ultimate_ready=False, skill_ready=False,
                         ultimate_dim=False, skill_dim=False)
+        if self.untimed:  # 实时辅助：玩家可能用任何角色
+            ultimate, ultimate_dim = any_ultimate(frame, dx, dy)
+            skill, skill_dim = any_skill(frame, dx, dy)
+            return dict(state, ultimate_ready=ultimate, skill_ready=skill,
+                        ultimate_dim=ultimate_dim, skill_dim=skill_dim, recast=True)
         e = right('e_lit', (1775, 834, 1844, 909), .77)
         lit = frame[845+dy:899+dy, 1781+dx:1835+dx, :3].min(axis=2) > 180
         white = np.count_nonzero(lit)
@@ -535,6 +583,10 @@ class Decision:
             self.prompts = {k: v for k, v in self.prompts.items() if v[1]}
         for flag in () if changed else tuple(self.consumed):
             dim = state.get(flag.replace('_ready', '_dim')) is True
+            if (state.get('recast') and state[flag]
+                    and now >= self.locked_until.get(flag, now)+RECAST_AFTER-RECEIPT_WINDOW):
+                del self.consumed[flag]  # 放完仍亮着：能连放，或上次没放出来
+                continue
             if state[flag] or not dim or now < self.locked_until.get(flag, 0):
                 self.consumed[flag] = 0
                 continue
@@ -646,9 +698,16 @@ def _cursor_covered(native):
             and win32gui.WindowFromPoint(pos) != native.target)
 
 
-def _check_manual_skills():
+def _check_manual_skills(guard=None):
     import win32api
-    if any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (69, 81)):
+    from time import monotonic, sleep
+    # 实时辅助：玩家碰一下 Q/E 不停手，等松开再继续；按住不放时由 guard 判定为接管。
+    end = monotonic() + getattr(guard, '__dict__', {}).get('tap_grace', 0)
+    while any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (69, 81)):
+        if monotonic() < end:
+            guard()
+            sleep(.02)
+            continue
         raise RuntimeError('检测到手动技能按键，停止战斗任务')
 
 
@@ -672,7 +731,7 @@ def _controller(native, guard, on_attempt=None):
         native.manual_keys_pressed()
         return child_controller
     import win32gui
-    _check_manual_skills()
+    _check_manual_skills(guard)
     def controller(button):
         if button not in ('left', 'right', 'middle'):
             if _cursor_covered(native):
@@ -860,7 +919,7 @@ def should_hold_training_attack(training, entered, state, action, clock_visible)
 
 
 def run_combat(task, native, lease, journal, *, training=False, extra_objective=None,
-               allow_manual_skills=True, hotel=False, lost_after=None, untimed=False, player_acting=None):
+               allow_manual_skills=True, hotel=False, lost_after=None, untimed=False, person=None):
     """旅馆由外层先核实简化模式；此处仅处理本房限时战斗，不操作战后页面。
 
     untimed、lost_after 只供实时辅助：也接无倒计时战斗；战斗画面消失 lost_after 秒算打完。"""
@@ -886,6 +945,7 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
     cleared = 0
     fight_began = mode_note = None
     read_dodge = slow_shown = False
+    qte_turn = False
 
     def guard():
         exit_policy = getattr(task, 'check_exit_policy', None)
@@ -893,11 +953,13 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
             exit_policy()
         lease.assert_valid()
         check_key_runtime(task)
-        if player_acting is not None and player_acting():
+        if person is not None and person.acting():
             raise RuntimeError('检测到手动操作键盘或鼠标')
         if monotonic() >= deadline:
             raise RuntimeError('限时战斗任务达到总超时')
         native.check()
+
+    guard.tap_grace = .6 if person is not None else 0
 
     def cover_sleep(seconds):
         # 等待期间本程序没有按住任何键。逐段检查，急停、手动接管和窗口变化不必等满 2 秒。
@@ -910,7 +972,7 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
             guard()
             native.clickable()
             if not getattr(native, 'is_child_session', False):
-                _check_manual_skills()
+                _check_manual_skills(guard)
             left = end - monotonic()
             if left <= 0:
                 return
@@ -975,6 +1037,20 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
                 prompts_config = prompt_regions(features, regions_config)
                 player = Player(prompts_config, extra_objective=extra_objective, timed_only=hotel,
                                 read_dodge=read_dodge, untimed=untimed)
+
+            qte_turn = untimed and not qte_turn  # 隔一帧找一次，把时间留给格挡和闪避
+            spot = qte.find(frame) if qte_turn else None
+            if spot:
+                attack_hold.stop()
+                decision.interrupt()
+                note = qte.play(task, native, lambda: gate.accept(task.next_frame(), task.executor,
+                                                                  client_size=native.size), guard, spot)
+                if note:
+                    task.info_set('状态', note)
+                if note == qte.GIVE_UP:  # 交给玩家，由外层等圆盘消失
+                    return note
+                last_seen, last_frame = monotonic(), None
+                continue
 
             hit = frame_hit(frame, features)
 
@@ -1107,6 +1183,8 @@ def run_combat(task, native, lease, journal, *, training=False, extra_objective=
                 started = False
                 try:
                     if action == 'attack':
+                        if person is not None and person.take_click():
+                            attack_hold.stop()
                         started = attack_hold.start(native, guard)
                     else:
                         send_action(native, action, guard, on_attempt=attempted)

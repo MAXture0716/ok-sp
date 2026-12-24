@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from src import child_session_runtime as rt
-from src import child_title
+from src import child_start, child_title
 from tests.child_title_fakes import HAS_OK, POPUPS, PROMPT, PROMPT_POINT, TITLE, WAKE_POINT, Task, TitleCase, boxes
 
 if HAS_OK:
@@ -60,8 +60,11 @@ class EnterTests(TitleCase):
         for scene in ('home', 'menu', 'battle'):
             with self.subTest(scene=scene):
                 self.play(scene)
+                before = self.now
                 self.launch()
-                self.assertEqual(self.game.names(), ['ok_clear_stop'])
+                self.assertLessEqual(len(self.game.names()), 2)
+                self.assertEqual(set(self.game.names()) - {'ok_clear_stop', 'ok_probe'}, set())  # 最多一次只读核验
+                self.assertLess(self.now - before, 2)
 
     def test_tasks_outside_the_list_and_the_host_never_enter(self):
         class Preview(Task):
@@ -70,7 +73,7 @@ class EnterTests(TitleCase):
         self.launch(Preview(self))
         self.assertEqual(self.game.names(), ['ok_clear_stop'])
         with patch.object(child_title, 'ensure_title_entered') as enter:
-            rt.maybe_enter_title_for_executor(SimpleNamespace(current_task=Task(self), interaction=object()))
+            rt.maybe_enter_title_for_executor(SimpleNamespace(current_task=Task(self), interaction=object()), None)
         enter.assert_not_called()
 
     def test_blinking_prompt_is_clicked_once(self):
@@ -189,6 +192,17 @@ class FrameTests(TitleCase):
 
 
 class OnceTests(TitleCase):
+    def test_unclear_click_is_still_reported_when_f10_was_pressed(self):
+        game = self.play('prompt')
+        game.replies, real = {'click': 'lose'}, game.call
+
+        def call(cmd, **kwargs):
+            if cmd == 'click':
+                self.keys.tap()
+            return real(cmd, **kwargs)
+        game.call = call
+        self.assertIn('提交结果不明', self.refuse('结果不明').info['结果'])
+
     def test_unclear_click_is_recorded_and_never_repeated(self):
         for scene, point, record in (('prompt', PROMPT_POINT, '_ok_title_clicked_pid'),
                                      ('static', WAKE_POINT, '_ok_title_wake_pid')):
@@ -234,7 +248,7 @@ class OnceTests(TitleCase):
     def test_two_entries_on_one_adapter_share_the_reservation(self):
         """两个线程同时走到发送前：只有一个能登记并点击。"""
         game = self.play('prompt')
-        entries = [child_title.TitleEntry(self.adapter, Task(self)) for _ in range(2)]
+        entries = [child_title.TitleEntry(self.adapter, Task(self), child_start.join(None)) for _ in range(2)]
         results, barrier = [], threading.Barrier(2)
         for entry in entries:
             entry.open()
@@ -281,7 +295,7 @@ class OnceTests(TitleCase):
         self.assertEqual(self.game.clicks, [PROMPT_POINT])
 
     def test_title_appearing_after_the_task_began(self):
-        """任务开始时还是加载画面：运行中不点击，下一次启动才处理，两次点击各一次。"""
+        """认不出的画面放行了任务，随后出现标题：运行中不点击，下一次启动才处理，两次点击各一次。"""
         game = self.play('loading')
         task = self.launch()
         game.show('static')
@@ -441,6 +455,112 @@ class LimitTests(TitleCase):
         self.play('static', 'home', 'static')
         task = self.refuse('没有发送点击')
         self.assertNotIn('又回到', task.info['结果'])
+        self.assertEqual(self.game.clicks, [])
+
+
+class ColdStartTests(TitleCase):
+    """进程刚启动：有画面的加载页不能放行任务。"""
+
+    def setUp(self):
+        super().setUp()
+        self.start(patch.object(child_title, 'LOAD_TIMEOUT', 300.))
+        self.frame_cost = 2
+
+    def young(self, *frames, age=20):
+        self.play(*frames)
+        self.game.state['game_age'] = age
+        return self.game
+
+    def test_task_waits_through_a_long_loading_page(self):
+        self.young(*['loading'] * 120, 'static').after = [['prompt'], ['loading', 'home']]
+        self.assertEqual(self.launch().runs, 1)
+        self.assertGreater(self.now, 300)
+        self.assertEqual(self.game.clicks, [WAKE_POINT, PROMPT_POINT])
+        self.assertEqual(self.adapter._ok_title_entered_pid, 88)
+
+    def test_wait_is_bounded_with_advice(self):
+        self.young('loading')
+        self.refuse('回到大世界或主菜单')
+        self.assertTrue(600 < self.now < 620)
+        self.assertEqual(self.game.clicks, [])
+
+    def test_next_task_is_not_released_by_the_loading_page(self):
+        self.young('loading')
+        self.on_sleep = lambda: self.now > 60 and setattr(self.f10, 'return_value', True)
+        self.refuse('F10')
+        self.on_sleep, self.f10.return_value = None, False
+        self.game.state['game_age'] = 1000
+        self.start(patch.object(child_title, 'AWAY_TIMEOUT', 30.))
+        self.refuse('回到大世界或主菜单')
+        self.assertTrue(600 < self.now < 620)  # 从启动算起，不是每个任务重新计时
+        self.game.show('home')
+        self.launch()
+
+    def test_older_process_or_agent_without_the_time_starts_at_once(self):
+        for age in (child_title.YOUNG_PROCESS, 5000, None, -50):
+            with self.subTest(age=age):
+                before = self.now
+                self.young('loading', age=age)
+                self.launch()
+                self.assertLess(self.now - before, 10)
+
+    def test_late_task_still_gets_a_minimum_wait(self):
+        """快到 10 分钟时才启动的任务，也至少等 2 分钟，不会一开始就放弃。"""
+        self.young('loading')
+        self.on_sleep = lambda: self.now > 550 and setattr(self.f10, 'return_value', True)
+        self.refuse('F10')
+        self.on_sleep, self.f10.return_value = None, False
+        self.game.show(*['loading'] * 30, 'home')
+        self.launch()
+        self.assertTrue(610 < self.now < 660)
+
+    def test_start_long_ago_no_longer_blocks_an_unknown_page(self):
+        """由本程序启动后一直没有确认进入：10 分钟后，认不出的游戏页面不再被当成加载。"""
+        self.young('loading', age=200)
+        record = child_start.GameStart()
+        record.launched = 2, self.now
+        self.start(patch('ok.og', SimpleNamespace(executor=None, device_manager=SimpleNamespace(_ok_game_start=record))))
+        self.start(patch.object(rt, '_ok_active_child_adapter', return_value=True))
+        self.refuse('回到大世界或主菜单')
+        self.assertTrue(600 < self.now < 620)
+        self.game.state['game_age'] = 3600
+        before = self.now
+        self.assertEqual(self.launch().runs, 1)
+        self.assertLess(self.now - before, 15)
+
+    def test_launch_belongs_to_one_process_of_that_session(self):
+        """启动记录过期、来自别的子会话，或已经认领给上一个进程时，都不影响现在的游戏。"""
+        record = child_start.GameStart()
+        self.start(patch('ok.og', SimpleNamespace(executor=None, device_manager=SimpleNamespace(_ok_game_start=record))))
+        self.start(patch.object(rt, '_ok_active_child_adapter', return_value=True))
+        self.now = 1000.
+        for launched in ((2, 1000. - child_title.START_TIMEOUT), (3, 1000.)):
+            with self.subTest(launched=launched):
+                record.launched = launched
+                self.young('loading', age=1000)
+                self.assertEqual(self.launch().runs, 1)
+        record.launched = 2, self.now
+        self.young('home', age=1000)
+        self.launch()
+        self.assertEqual((self.adapter._ok_title_entered_pid, record.launched), (88, None))
+        self.restart(99, 'loading')
+        before = self.now
+        self.launch()
+        self.assertLess(self.now - before, 15)
+
+    def test_no_game_window(self):
+        for known in (False, True):
+            with self.subTest(known=known):
+                self.play('black').state.update(exists=False, visible=False, hwnd=0, game_pid=0, match_count=0)
+                if known:
+                    self.adapter._ok_title_seen_pid = 88
+                task = self.refuse('没有看到游戏窗口')
+                self.assertIn('用顶部的「开始」启动游戏', task.info['结果'])
+
+    def test_young_process_already_in_the_world(self):
+        self.young('home')
+        self.launch()
+        self.assertLess(self.now, 15)
         self.assertEqual(self.game.clicks, [])
 
 
@@ -650,6 +770,85 @@ class CancelTests(TitleCase):
                              (lambda: self.game.state.update(exists=False), '不存在')):
             for task in self.cancel(action, RuntimeError):
                 self.assertIn(text, task.info['结果'])
+
+    def test_short_f10_while_waiting_or_reading_the_agent(self):
+        """短按时按键状态读不到按下：落在等待、识别或读取 agent 期间都不能漏掉。"""
+        for moment in ('sleep', 'ocr', 'probe', 'move', 'loading'):
+            with self.subTest(moment=moment):
+                game, count = self.play('static', 'static', 'loading' if moment == 'loading' else 'static'), [0]
+                before = self.now
+                game.after = [['prompt'], ['home']]
+                real, waiting = game.call, SimpleNamespace(enabled=True, paused=False, disable=lambda: setattr(waiting, 'enabled', False))
+
+                def tap(*args):
+                    count[0] += 1
+                    if count[0] == 2:
+                        self.keys.tap()
+
+                def call(cmd, **kwargs):
+                    if cmd == {'probe': 'ok_probe', 'move': 'move'}.get(moment):
+                        count[0] = 1 if moment == 'move' else count[0]
+                        tap()
+                    return real(cmd, **kwargs)
+                self.on_sleep, self.on_ocr = tap if moment in ('sleep', 'loading') else None, tap if moment == 'ocr' else None
+                game.call, task = call, Task(self)
+                self.og.executor = SimpleNamespace(onetime_tasks=[waiting])
+                self.refuse('F10', task)
+                self.assertEqual(game.clicks, [])
+                self.assertLess(self.now - before, 10)
+                self.assertFalse(waiting.enabled)  # 后面排队的任务不会接着点
+        self.on_sleep = self.on_ocr = self.og.executor = None
+
+    def test_short_f10_while_waiting_for_the_connection(self):
+        """登记和点击前要等其他命令结束：等待期间按下 F10，不登记也不点击。"""
+        game = self.play('static')
+        real, taps = rt._ready_connection, []
+
+        def busy(client, identity, cmd):
+            taps.append(cmd)
+            self.keys.tap()
+            return real(client, identity, cmd)
+        with patch.object(rt, '_ready_connection', busy):
+            self.refuse('F10')
+        self.assertEqual((taps, game.clicks, self.adapter._ok_title_wake_pid), (['click'], [], None))
+
+    def test_every_wait_overruns(self):
+        """电脑太慢，每次等待都多出很多：不是暂停，仍要点击。"""
+        for late in (.5, 2.):
+            with self.subTest(late=late):
+                game = self.play('prompt')
+                game.after = [['home']]
+                self.on_sleep = lambda: setattr(self, 'now', self.now + late)
+                self.launch()
+                self.assertEqual(game.clicks, [PROMPT_POINT])
+        entry = child_title.TitleEntry(self.adapter, Task(self), child_start.join(None))
+        for extra, count in ((2., 1), (2., 2), (0., 0), (2., 1)):  # 有一次正常就重新计数
+            self.on_sleep = lambda: setattr(self, 'now', self.now + extra)
+            entry.wait()
+            self.assertEqual(entry.overruns, count)
+        entry.f10.release()
+        self.on_sleep = None
+
+    def test_long_waits_beyond_the_timer_are_pauses_but_timer_error_is_not(self):
+        """系统计时每次多出十几毫秒不是暂停，不能打断连续判断（Windows CI 上出现过）。"""
+        for late, clicked in ((.0156, 1), (child_title.PAUSE_GAP + .1, 0)):
+            with self.subTest(late=late), patch.object(child_title, 'POLL', .002):
+                game = self.play('prompt')
+                game.after = [['home']]
+                self.on_sleep = lambda: setattr(self, 'now', self.now + late)
+                count, self.frame_cost = [0], .1
+
+                def limit():
+                    count[0] += 1
+                    if count[0] > child_title.MAX_PAUSES + 1:
+                        raise TaskDisabledException()
+                self.on_ocr = limit
+                try:
+                    self.launch()
+                except TaskDisabledException:
+                    pass
+                self.assertEqual(len(game.clicks), clicked)
+        self.on_sleep = self.on_ocr = None
 
     def test_stop_button(self):
         def stop():

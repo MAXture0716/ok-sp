@@ -80,9 +80,12 @@ def frames(spec, start=0.):
     return out
 
 
-def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False, simple=None, info=None, timed=True, touch_at=None):
+def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False, simple=None, info=None, timed=True,
+        qte=None, holder=None, touch_at=None, click_at=None):
     """返回 (sim, 结束信息或异常)。sequence 为 [(时间, 种类)]。"""
-    sim = Sim()
+    sim, clicks = Sim(), [] if click_at is None else [click_at]
+    if holder is not None:
+        holder.append(sim)
     base = dict(page='combat', label='限时战斗', timed=timed, layout=0, ultimate_ready=False,
                 skill_ready=False, skill_dim=False, ultimate_dim=False, lock_hint=False,
                 parry=False, dodge=False)
@@ -135,13 +138,16 @@ def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False, simple
             patch.object(combat, '_controller', side_effect=controller), \
             patch.object(combat, 'prompt_regions', return_value={}), \
             patch.object(combat.fight_icon, 'simple_mode', side_effect=lambda _: simple), \
+            patch.object(combat.qte, 'find', new=qte or (lambda _: None)), \
             patch.object(combat.Player, 'step', side_effect=lambda *_: current[0]):
         try:
             result = combat.run_combat(task, native, SimpleNamespace(assert_valid=Mock()),
                                        SimpleNamespace(assert_clear=Mock()),
                                        **({} if simple is None else dict(
                                            untimed=True, lost_after=8.,
-                                           player_acting=lambda: touch_at is not None and sim.now >= touch_at)))
+                                           person=SimpleNamespace(
+                                               acting=lambda: touch_at is not None and sim.now >= touch_at,
+                                               take_click=lambda: bool(clicks and sim.now >= clicks[0] and clicks.pop())))))
         except RuntimeError as error:
             result = error
     sim.advance(sim.now + 1)  # 剩余计时器到点也不得再按下
@@ -390,6 +396,20 @@ class DodgeTimingTests(unittest.TestCase):
         self.assertLess(sim.now, 50*DT + combat.CLEARED_LOST + 1.5)  # 不等满 8 秒
         info.assert_any_call('操作模式', '简化模式已开启')
 
+    def test_qte_releases_attack_first_and_only_in_assist(self):
+        for simple, expected in ((True, 1), (None, 0)):
+            spots, down = iter([None]*5+[(600, 720)]), []
+            with patch.object(combat.qte, 'play', side_effect=lambda *a: down.append(set(holder[0].down)) or 'QTE 结束') as play:
+                holder = []
+                run(frames('60A'), simple=simple, qte=lambda _: next(spots, None), holder=holder)
+            self.assertEqual(play.call_count, expected)
+            self.assertEqual(down, [set()]*expected)
+
+    def test_unfinished_qte_hands_the_disc_to_the_player(self):
+        with patch.object(combat.qte, 'play', return_value=combat.qte.GIVE_UP) as play:
+            sim, result = run(frames('60A'), simple=True, qte=lambda _: (600, 720))
+        self.assertEqual((play.call_count, result, sim.down), (1, combat.qte.GIVE_UP, set()))
+
     def test_player_input_during_held_attack_releases_at_once(self):
         touch = 20*DT
         sim, result = run(frames('200A'), simple=True, touch_at=touch)
@@ -399,6 +419,28 @@ class DodgeTimingTests(unittest.TestCase):
         ups = [t for t, kind, button in sim.events if (kind, button) == ('up', 'left')]
         self.assertLess(max(ups)-touch, 2*DT)
         self.assertFalse([t for t, kind, _ in sim.events if kind == 'down' and t > touch])
+
+    def test_player_left_click_makes_attack_press_again(self):
+        def downs(**k):
+            sim, result = run(frames('60A'), simple=True, **k)
+            self.assertNotIsInstance(result, RuntimeError)
+            return sum(kind == 'down' and button == 'left' for _, kind, button in sim.events)
+        self.assertEqual(downs(click_at=20*DT), downs()+1)
+
+    def test_brief_skill_key_waits_and_held_key_still_yields(self):
+        import types
+        def check(pressed_for, grace):
+            now = [0.]
+            guard = lambda: None
+            guard.tap_grace = grace
+            fake = types.SimpleNamespace(GetAsyncKeyState=lambda k: 0x8000 if now[0] < pressed_for else 0)
+            with patch.dict('sys.modules', win32api=fake), patch('time.monotonic', lambda: now[0]), \
+                    patch('time.sleep', lambda s: now.__setitem__(0, now[0]+s)):
+                combat._check_manual_skills(guard)
+        check(.2, .6)
+        for held, grace in ((5, .6), (.2, 0)):  # 一直按着；历练、旅馆和单场任务没有宽限
+            with self.assertRaisesRegex(RuntimeError, '手动技能按键'):
+                check(held, grace)
 
     def test_own_input_does_not_stop_the_fight(self):
         sim, result = run(frames('60A'), simple=True)

@@ -455,7 +455,7 @@ class Training(RunCase):
 
     def enter(self, game, error=None, before=None, **config):
         task = self.task = self.make('TrainingTask', **{
-            tr.ALLOW: True, tr.RATE: tr.SINGLE, tr.TARGET: '日常筹备', '日常筹备': A, **config})
+            tr.ALLOW: True, tr.RATE: tr.SINGLE, tr.TARGET: '日常筹备', '日常筹备': A, '按培养目标选副本': False, **config})
         self.game = game
         native = NS(click_client=game.click, activity_keys=game.keys, send_reward_esc=game.esc,
                     send_reward_point=game.point, training_scroll=game.training_scroll, hwnd_window=self.window)
@@ -1073,9 +1073,10 @@ class KnownTextTests(unittest.TestCase):
         'daily_flow/modules/training_return.py': (), 'daily_flow/modules/training_reward_search.py': (),
         'daily_flow/modules/vine.py': (), 'daily_flow/modules/vine_nav.py': (), 'daily_flow/modules/vine_roles.py': (),
         'daily_flow/modules/vine_reward.py': (), 'daily_flow/modules/vine_shop.py': (), 'daily_flow/modules/vine_sale.py': (),
-        'daily_flow/modules/coffee_reward.py': ()}
+        'daily_flow/modules/coffee_reward.py': (), 'daily_flow/modules/marker_walk.py': (),
+        'daily_flow/modules/bounty.py': ('finish',)}
     # 已逐条看过、不归类的文字。值为样例时表示原文由变量拼成，样例必须能归类；值为说明时按「原因未确定：原句」显示。
-    GUARD, OTHER, DOUBT, RECEIPT = '程序内部防护，正常不会出现', '六个手动任务走不到', '由类型或记录判断', '由历练回执判断'
+    GUARD, OTHER, DOUBT, RECEIPT = '程序内部防护，正常不会出现', '七个手动任务走不到', '由类型或记录判断', '由历练回执判断'
     REVIEWED = {
         '…：「…」后未确认活动画面，已停止…': ['新回合未就绪：「回合开始」后未确认活动画面，已停止',
                                 '当前选牌失败：「选择第1张」后未确认活动画面，已停止（缺少：弃牌按钮字样）'],
@@ -1091,6 +1092,7 @@ class KnownTextTests(unittest.TestCase):
         '…。未发送输入，也未改变分辨率。': ['客户区 800×600 不是 16:9，请调整为无黑边的 16:9 窗口。未发送输入，也未改变分辨率。'],
         '…，已停止单场任务': ['已识别目标完成，已停止单场任务', '单目标已完成，停止战斗，已停止单场任务'],
         '…，已松键，交回旅馆复核': ['看到战斗失败提示，已松键，交回旅馆复核'],
+        '…超过 … 秒，已松键停下': ['看不到目标标记超过 4 秒，已松键停下', '读不到目标距离超过 4 秒，已松键停下'],
         '… …，扣除本场 … 后低于预留 …，…': ['读到余额 60，扣除本场 30 后低于预留 45，未进入',
                                  '预计余额（未核实） 60，扣除本场 30 后低于预留 45，未领奖'],
         '上次领取结果未核实，已阻止重复操作。请先人工核账，见 README。': DOUBT,
@@ -1106,7 +1108,7 @@ class KnownTextTests(unittest.TestCase):
             'stable_frames 至少为 2，单帧不能决定有效画面', '非法待核验续步', '目标超出识别区域或坐标无效', '未知的停靠方式 …，停止输入。',
             '目标超出有效画面', '客户区坐标无效', '客户区坐标不在识别范围内', '识别区域无效或越界', '日常目标超出允许区域', '不支持的日常输入',
             '目标超出客户区', '目标超出实际客户区', '历练视角方向、步长或尺寸不明', '旅馆视角步长或尺寸不明', '旅馆行进微调步长或尺寸不明',
-            '视角调整尺寸不明', '历练滚动位置超出已确认区域', '旅馆滚动范围或目录复核无效', '不支持的操作', '战斗预警需指定已核实的局部区域',
+            '视角调整尺寸不明', '历练滚动位置超出已确认区域', '旅馆滚动范围或目录复核无效', '培养目标滚动范围或列表复核无效', '不支持的操作', '战斗预警需指定已核实的局部区域',
             '同一技能仍在等待回执，未重复提交', '没有可执行的历练动作'), GUARD)}
 
     @classmethod

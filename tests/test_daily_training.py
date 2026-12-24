@@ -121,7 +121,7 @@ class DailyTrainingTests(TestCase):
         self.task.config.update({tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE, tr.ALLOW:True, tr.RATE:tr.DOUBLE})
         modules = self.task.build_modules()
         names = [m.module_id for m in modules]
-        self.assertEqual(names[names.index('mail'):names.index('roam')+1], ['mail','training','roam'])
+        self.assertEqual(names[names.index('mail'):names.index('roam')+1], ['mail','training','gift','roam'])
         trainer = modules[names.index('training')]
         seen = []
         def train(task, native, lease, journal, *, prepare, target, receipt, direct_only, auto_rate=False):

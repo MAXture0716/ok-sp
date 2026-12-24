@@ -21,7 +21,8 @@ ADVANCED = '高级设置'
 AUTO = '自动历练'
 
 try:
-    from src.daily_flow.modules import combat, training_options, training_run as tr
+    from src.daily_flow.modules import bounty, combat, gift_plan, training_options, training_run as tr
+    from src.daily_flow.modules.training_goal import GOAL, ONLY
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
         raise
@@ -46,6 +47,7 @@ def migrate(raw, config):
 def make(name):
     """真实 OK BaseTask 上构造任务；执行器只给日志需要的属性。"""
     from src.tasks.ActivityTask import CoffeeTask, VineTask
+    from src.tasks.BountyTask import BountyTask
     from src.tasks.CombatTask import CombatTask
     from src.tasks.DailyUnifiedTask import DailyUnifiedTask
     from src.tasks.HotelTask import HotelTask
@@ -53,30 +55,31 @@ def make(name):
     from src.tasks.WeeklyReviewTask import WeeklyReviewTask
     cls = {'DailyUnifiedTask': DailyUnifiedTask, 'CombatTask': CombatTask, 'TrainingTask': TrainingTask,
            'WeeklyReviewTask': WeeklyReviewTask, 'CoffeeTask': CoffeeTask, 'VineTask': VineTask,
-           'HotelTask': HotelTask}[name]
+           'HotelTask': HotelTask, 'BountyTask': BountyTask}[name]
     return cls(executor=SimpleNamespace(scene=None), app=None)
 
 
-ORDER = ('DailyUnifiedTask', 'CombatTask', 'WeeklyReviewTask', 'TrainingTask', 'CoffeeTask', 'VineTask', 'HotelTask')
+ORDER = ('DailyUnifiedTask', 'CombatTask', 'WeeklyReviewTask', 'TrainingTask', 'CoffeeTask', 'VineTask', 'HotelTask', 'BountyTask')
 
 
 def first_screen():
     """卡片表格的「首屏常用设置」，展开前可见（子项按当前值另行显示）。"""
     hotel = __import__('src.daily_flow.modules.hotel_difficulty', fromlist=['MODE']).MODE
     return {
-        'DailyUnifiedTask': ['城市地产', '邮件', '自动战斗', '城中漫游/足迹', '侦探行令'],
+        'DailyUnifiedTask': ['城市地产', '邮件', '自动战斗', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED],
         'CombatTask': [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']],
         'WeeklyReviewTask': ['重案回顾副本', '重案回顾阶段', '允许消耗精力领奖'],
-        'TrainingTask': [tr.TARGET, tr.RATE],
+        'TrainingTask': [tr.TARGET, GOAL, tr.RATE, tr.energy_refill.LIMIT],
         'CoffeeTask': ['领取次数', '通关后进入下一关'],
         'VineTask': ['领取次数'],
         'HotelTask': [hotel, '旅馆自动选人', '旅馆选牌策略'],
+        'BountyTask': [bounty.LIMIT, bounty.WAIT, bounty.SKIP],
     }
 
 
 @unittest.skipUnless(HAS_OK, '需要 NumPy 与 ok-script')
 class LayoutTests(unittest.TestCase):
-    def test_seven_tasks_put_common_settings_first_and_fold_the_rest(self):
+    def test_all_tasks_put_common_settings_first_and_fold_the_rest(self):
         expected = first_screen()
         for name in ORDER:
             with self.subTest(task=name):
@@ -97,7 +100,7 @@ class LayoutTests(unittest.TestCase):
     def test_table_items_land_in_advanced(self):
         vine_plan = __import__('src.daily_flow.modules.vine_plan', fromlist=['POLICY_OPTION'])
         must = {
-            'DailyUnifiedTask': ['保存执行报告', '总超时（秒）', '周本耗尽记录'],
+            'DailyUnifiedTask': ['保存执行报告', '总超时（秒）', '周本耗尽记录', tr.energy_refill.LIMIT],
             'CombatTask': [combat.LOCK_ONCE, combat.SINGLE, '大招 Q', '技能 E', '总超时（秒）'],
             'TrainingTask': [combat.ATTACK, tr.RUNS, tr.BUDGET, tr.RESERVE, '启用历练队列', '历练队列', '总超时（秒）'],
             'CoffeeTask': ['当前关为末关', '总超时（秒）'],
@@ -120,7 +123,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(daily.config_type['战斗设置']['sub_configs'],
                          {True: [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']]})
         self.assertEqual(daily.config_type[ADVANCED]['sub_configs'],
-                         {True: ['保存执行报告', '总超时（秒）', '周本耗尽记录']})
+                         {True: ['保存执行报告', '总超时（秒）', tr.energy_refill.LIMIT, '周本耗尽记录']})
         for task in (daily, make('TrainingTask')):
             self.assertEqual(task.config_type[tr.TARGET]['sub_configs'],
                              {group: [group] for group in training_options.GROUPS})
@@ -145,7 +148,7 @@ class LayoutTests(unittest.TestCase):
             self.assertNotIn('最高已解锁）', task.name)
         self.assertEqual([texts[n].name for n in ORDER],
                          ['一键日常', '自动战斗', '自动重案回顾', '自动历练', '咖啡工坊', '红藤秘弈',
-                          '希尔伯特旅馆（实验）'])
+                          '希尔伯特旅馆（实验）', '自动悬赏'])
         coffee, vine = texts['CoffeeTask'], texts['VineTask']
         self.assertEqual(coffee.config_description['领取次数'], '0 不领奖，每次领取消耗 20 点行程。')
         self.assertEqual(vine.config_description['领取次数'], '0 不领奖，每次领取消耗 5 点行程。')
@@ -575,7 +578,9 @@ class OffscreenFormTests(unittest.TestCase):
     def test_standalone_training_shows_two_level_dropdowns_without_scrolling_past_combat(self):
         task, form = self.form('TrainingTask')
         shown = self.visible(form)
-        self.assertEqual(shown[:4], [tr.TARGET, training_options.DEFAULT_GROUP, tr.RATE, ADVANCED])
+        self.assertEqual(shown[:7], [tr.TARGET, training_options.DEFAULT_GROUP, GOAL, ONLY, tr.RATE,
+                                     tr.energy_refill.LIMIT, ADVANCED])
+        self.assertEqual((task.config[GOAL], task.config[ONLY]), (True, False))
         self.assertNotIn(combat.ATTACK, shown)
 
     def test_weekly_task_and_nested_rows_have_distinct_indentation(self):

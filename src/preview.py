@@ -35,6 +35,11 @@ class Preview(QObject):
             install_auto_connect()
         except Exception:
             pass
+        try:
+            from src import log_overlay
+            log_overlay.install()
+        except Exception:
+            pass  # 日志小窗只是显示，装不上不影响启动
         self.pending_watch = PendingWatch(window)  # #68：有待核验记录时提示并给出只读入口
         # #143：主界面左侧常驻入口，关闭提示或重启后仍能找到。旧框架没有 add_page 时只保留其他入口。
         if callable(getattr(window, 'add_page', None)):

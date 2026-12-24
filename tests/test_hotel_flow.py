@@ -12,7 +12,11 @@ def scene(kind, progress=None, tier=None):
 
 
 class HotelFlowTests(unittest.TestCase):
-    def simulate(self, scenes, *, count=5, lose_on_move=False, config=None, enable_step_turn=False, battle_result="返回观察", courtesy_slot=2, screenshot=None):
+    def setUp(self):
+        self.enterContext(patch.object(hotel.fight_icon, 'visible', return_value=False))
+
+    def simulate(self, scenes, *, count=5, lose_on_move=False, config=None, enable_step_turn=False, battle_result="返回观察", courtesy_slot=2, screenshot=None,
+                 evidence=lambda f, *a: f[1:]):
         frames = iter(frame for stage in scenes for frame in [stage] * count)
         now = [0]
         actions = []
@@ -76,7 +80,7 @@ class HotelFlowTests(unittest.TestCase):
                          (('火欧珀','猛火油','日出红') if f[0].endswith('2') else ('千层山','猫眼晶','斜长晶'))
                          if k == '催化剂' else (('弹奏竖琴','开幕鸣铳','鸢盾与骑枪') if f[0].endswith('2')
                                              else ('火海流淌','火中锻剑','盾上家徽'))),
-            patch.object(hotel.hotel_door, 'room_evidence', side_effect=lambda f,*a:f[1:]),
+            patch.object(hotel.hotel_door, 'room_evidence', side_effect=evidence),
             patch.object(hotel.hotel_door, 'room_prompt', side_effect=lambda f,*a,**kw: f[0] in ('door','turn','hook','lost','seen')),
             patch.object(hotel.hotel_door, 'door_action', side_effect=self.direction),
             patch.object(hotel.hotel_door.DoorTrack, 'follow', side_effect=self.direction),
@@ -89,6 +93,7 @@ class HotelFlowTests(unittest.TestCase):
             patch.object(hotel.combat, 'Player', return_value=SimpleNamespace(step=lambda f,*a:
                          {'page':'combat' if f[0]=='battle' else 'unknown'})),
             patch.object(hotel.combat, 'run_combat', battle),
+            patch.object(hotel.fight_icon, 'visible', side_effect=lambda f: f[0] == 'soon'),
         ]
         for item in patches:
             item.start()
@@ -490,6 +495,26 @@ class HotelFlowTests(unittest.TestCase):
                                       scene('paid')])
         self.assertEqual(actions, ['f','combat','1','f'])
         self.assertIn('非免费',msg)
+
+    def test_fight_starts_on_icons_alone_without_reading_any_text(self):
+        """目标行一换成击败敌人就只等倒计时，倒计时一出来就开打，中间不读房号、提示和菜单文字。"""
+        read = []
+        note = lambda name, real: lambda f, *a, **kw: read.append((name, f[0])) or real(f)
+        start, soon, battle = scene('start', (3,10), 'I'), scene('soon', (3,10), 'I'), scene('battle', (3,10), 'I')
+        real = hotel.hotel_door.room_evidence
+        with patch.object(hotel, '_read', side_effect=lambda f, *a, **kw: read.append(('文字', f[0])) or []):
+            msg, actions = self.simulate([start]*6 + [soon]*20 + [battle]*2 + [soon]*3 + [scene('paid')]*2, count=1,
+                                         evidence=note('房号', lambda f: f[1:]))
+        self.assertEqual(actions, ['f', 'combat'])
+        self.assertIn('非免费', msg)
+        self.assertFalse([kind for name, kind in read if kind == 'battle'])
+        self.assertEqual([kind for name, kind in read if kind == 'soon' and name == '房号'], ['soon']*3)  # 只在打完以后
+        self.assertIs(hotel.hotel_door.room_evidence, real)
+
+    def test_icon_without_a_clock_does_not_block_the_flow_forever(self):
+        msg, actions = self.simulate([scene('start',(3,10),'I')]*6 + [scene('soon',(3,10),'I')]*400, count=1)
+        self.assertEqual(actions, ['f'])
+        self.assertIn('停止', msg)
 
     def test_one_easy_read_then_missing_difficulty_does_not_authorize_entry(self):
         _,actions = self.simulate([scene('start',(2,10),'I')]+[scene('start',(2,10))]*5
