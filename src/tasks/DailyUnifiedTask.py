@@ -90,7 +90,7 @@ class DailyUnifiedTask(BaseTask):
         plan_module = None
         plan_mode = config.get(consumption_plan.TRAIN_MODE_KEY, consumption_plan.MODE_NONE)
         if plan_mode != consumption_plan.MODE_NONE:
-            reason = consumption_plan.execution_reason_for_training(config) or '未获得新的消耗授权'
+            reason = consumption_plan.execution_reason_for_training(config)
             if reason:
                 self.info_set('历练', reason)
                 self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
