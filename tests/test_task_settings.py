@@ -69,7 +69,7 @@ def first_screen():
         'DailyUnifiedTask': ['城市地产', '邮件', '自动战斗', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED],
         'CombatTask': [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']],
         'WeeklyReviewTask': ['重案回顾副本', '重案回顾阶段', '允许消耗精力领奖'],
-        'TrainingTask': [tr.TARGET, GOAL, tr.RATE, tr.energy_refill.LIMIT],
+        'TrainingTask': [tr.TARGET, GOAL, tr.ALLOW, tr.RATE, tr.energy_refill.LIMIT],
         'CoffeeTask': ['领取次数', '通关后进入下一关'],
         'VineTask': ['领取次数'],
         'HotelTask': [hotel, '旅馆自动选人', '旅馆选牌策略'],
@@ -115,9 +115,10 @@ class LayoutTests(unittest.TestCase):
                 task = make(name)
                 for key in keys:
                     self.assertIn(key, getattr(task, 'advanced_keys', ()))
-        # 一键日常：自动战斗 →（自动历练 → 目标/类别、自动重案回顾、战斗设置）
+        # 一键日常：自动战斗 →（自动历练 → 目标/类别、消耗模式、领奖授权、自动重案回顾、战斗设置）
         daily = make('DailyUnifiedTask')
-        self.assertEqual(daily.config_type.get(AUTO, {}).get('sub_configs'), {True: [tr.TARGET]})
+        self.assertEqual(daily.config_type.get(AUTO, {}).get('sub_configs'),
+                         {True: [tr.TARGET, tr.SPEND, tr.ALLOW]})
         self.assertEqual(daily.config_type['自动战斗']['sub_configs'],
                          {True: ['自动重案回顾', AUTO, '战斗设置']})
         self.assertEqual(daily.config_type['战斗设置']['sub_configs'],
@@ -154,9 +155,11 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(vine.config_description['领取次数'], '0 不领奖，每次领取消耗 5 点行程。')
         self.assertIn('不可撤销', vine.config_description['E_s 自动出售知情者换卡'])
         self.assertIn('不刷新', vine.config_description['使用秘密线索升级牌型'])
-        self.assertIn('关闭时只检查', texts['DailyUnifiedTask'].config_description[tr.ALLOW])
-        self.assertNotIn(tr.ALLOW, texts['TrainingTask'].default_config)
-        self.assertNotIn(tr.ALLOW, texts['TrainingTask'].config_description)
+        self.assertIn('不消耗精力', texts['DailyUnifiedTask'].config_description[tr.ALLOW])
+        self.assertIn('不领取周本', texts['DailyUnifiedTask'].config_description[tr.ALLOW])
+        self.assertIn('不消耗精力', texts['TrainingTask'].config_description[tr.ALLOW])
+        for name in ('DailyUnifiedTask', 'TrainingTask'):
+            self.assertIn('消耗', getattr(texts[name], 'config_tooltip', {}).get(tr.ALLOW, ''))
 
     def test_card_defaults_for_new_configs(self):
         vine = __import__('src.daily_flow.modules.vine', fromlist=['RETRY_OPTION'])
@@ -166,8 +169,10 @@ class LayoutTests(unittest.TestCase):
         for key in ('城市地产', '邮件', '自动战斗', '战斗设置', '城中漫游/足迹', '侦探行令', '保存执行报告'):
             self.assertIs(daily[key], True)
         self.assertEqual(daily['总超时（秒）'], 600)
-        for key in (tr.RATE, tr.BUDGET, tr.RESERVE):
-            self.assertNotIn(key, daily)
+        self.assertEqual((daily[tr.SPEND], daily[tr.RATE], daily[tr.BUDGET], daily[tr.RESERVE]),
+                         (tr.SPEND_ALL, tr.SINGLE, 180, 0))
+        for key in (tr.RATE, tr.BUDGET, tr.RESERVE, tr.SPEND):
+            self.assertIn(key, daily)
         self.assertNotIn(tr.RUNS, daily)
         for name in ('DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'HotelTask'):
             config = make(name).default_config
@@ -226,23 +231,47 @@ class DailyMigrationTableTests(unittest.TestCase):
                 config = {k: v for k, v in raw.items() if k != tr.RUNS}
                 config.setdefault(tr.BUDGET, 180)  # 与 OK 加载结果一致
                 self.assertTrue(migrate(raw, config))
-                self.assertEqual((config[tr.BUDGET], config[AUTO], config[tr.ALLOW]),
-                                 (new_budget, allow, False))
-        # 已迁移（带「自动历练」键）的文件不再改动，即使还残留场数键。
+                self.assertEqual((config[tr.BUDGET], config[AUTO], config[tr.ALLOW], config[tr.SPEND]),
+                                 (new_budget, runs is not None, allow, tr.SPEND_PART))
+        # 已迁移（带「自动历练」键）但没有消耗模式的已保存配置：只显式落为消耗部分，数值与授权原样保留。
         for raw in ({**base, AUTO: True, tr.BUDGET: 300},
-                    {**base, AUTO: False, tr.RUNS: 1, tr.BUDGET: 300}):
+                    {**base, AUTO: False, tr.BUDGET: 300}):
             config = {**base, tr.BUDGET: 300}
-            self.assertEqual(migrate(raw, config), [])
-            self.assertEqual(config, {**base, tr.BUDGET: 300})
+            self.assertTrue(migrate(raw, config))
+            self.assertEqual(config, {**base, tr.BUDGET: 300, tr.SPEND: tr.SPEND_PART})
+        # 已有自动历练键但还存着旧场数：保留授权与预留，预算仍按旧场数收窄，不因切到部分预算而放宽。
+        raw = {**base, AUTO: True, tr.RATE: tr.SINGLE, tr.RUNS: 3, tr.BUDGET: 180, tr.RESERVE: 30}
+        config = {**base, tr.BUDGET: 180, tr.RESERVE: 30}
+        self.assertTrue(migrate(raw, config))
+        self.assertEqual((config[tr.BUDGET], config[tr.RESERVE], config[tr.ALLOW], config[tr.SPEND]),
+                         (90, 30, True, tr.SPEND_PART))
+        raw = {**base, AUTO: False, tr.RUNS: 1, tr.BUDGET: 300}
+        config = {**base, tr.BUDGET: 300}
+        self.assertTrue(migrate(raw, config))
+        self.assertEqual(config, {**base, tr.BUDGET: 30, tr.SPEND: tr.SPEND_PART})
+
+    @unittest.skipIf(tr is None, '需要 NumPy')
+    def test_invalid_spend_mode_falls_back_to_partial(self):
+        for value in ('全部', '', None, True, 30):
+            with self.subTest(value=value):
+                self.assertEqual(tr.spend_mode({tr.SPEND: value}), tr.SPEND_PART)
+        self.assertEqual(tr.spend_mode({tr.SPEND: tr.SPEND_ALL}), tr.SPEND_ALL)
+        raw = {tr.ALLOW: True, AUTO: True, tr.SPEND: '全部', tr.RATE: tr.SINGLE, tr.BUDGET: 180}
+        config = {tr.ALLOW: True, AUTO: True, tr.SPEND: tr.SPEND_ALL, tr.RATE: tr.SINGLE, tr.BUDGET: 180}
+        self.assertTrue(tr.migrate_daily(raw, config))
+        self.assertEqual((config[tr.SPEND], config[tr.BUDGET], config[tr.ALLOW]),
+                         (tr.SPEND_PART, 180, True))
 
     @unittest.skipIf(tr is None, '需要 NumPy')
     def test_daily_auto_spends_down_to_single_cost_without_budget(self):
         """新规则：一键日常按余额双倍优先，30–59 自动单倍，低于 30 停止。"""
         self.assertEqual(tr.cost(SimpleNamespace(config={})), 30)
-        policy = tr.RunPolicy.read(SimpleNamespace(config={}), daily=True)
+        all_in = {AUTO: True, tr.ALLOW: True, tr.SPEND: tr.SPEND_ALL,
+                  tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE}
+        policy = tr.RunPolicy.read(SimpleNamespace(config=all_in), daily=True)
         self.assertEqual((policy.cost, policy.reserve, policy.runs, policy.verify_each),
                          (30, 0, tr.AUTO_DAILY_RUNS, True))
-        plan = tr.estimate({tr.ALLOW: True, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE}, daily=True)
+        plan = tr.estimate(all_in, daily=True)
         self.assertEqual((plan.rate, plan.cost, plan.max_runs), (tr.DOUBLE, 60, tr.AUTO_DAILY_RUNS))
         self.assertIn('双倍优先', plan.text())
         self.assertIn('余额 30–59 自动用单倍 30', plan.text())
@@ -284,9 +313,13 @@ class SavedConfigTests(unittest.TestCase):
                 self.assertRaises(KeyboardInterrupt):
             task.load_config()
         config = self.load('DailyUnifiedTask').config
-        self.assertEqual((config.get(AUTO), config[tr.ALLOW]), (True, False))
-        for key in (tr.RATE, tr.BUDGET, tr.RESERVE, tr.RUNS):
-            self.assertNotIn(key, config)
+        # 旧版 1 场 × 单倍 30：迁移重算为 30 并保留授权，不会把旧预算 180 当作新上限。
+        self.assertEqual((config.get(AUTO), config[tr.ALLOW], config[tr.BUDGET], config[tr.RESERVE]),
+                         (True, True, 30, 0))
+        self.assertEqual((config[tr.RATE], config[tr.SPEND]), (tr.SINGLE, tr.SPEND_PART))
+        self.assertNotIn(tr.RUNS, config)
+        plan = tr.estimate(config, daily=True)
+        self.assertEqual((plan.cost, plan.max_runs, plan.max_energy), (30, 1, 30))
 
     def test_migration_error_turns_spending_off(self):
         import src.tasks.DailyUnifiedTask as module
@@ -406,16 +439,18 @@ class SavedConfigTests(unittest.TestCase):
         task = self.load('DailyUnifiedTask')
         config = task.config
         self.assertIs(config.get(AUTO), True)
-        self.assertIs(config[tr.ALLOW], False)  # 旧历练授权不再沿用，周本领奖需重新确认
-        for key in (tr.RATE, tr.BUDGET, tr.RESERVE, tr.RUNS):
-            self.assertNotIn(key, config)
+        self.assertIs(config[tr.ALLOW], True)  # 旧版有效设置且已授权：沿用原授权，不静默扩大或缩水
+        self.assertEqual((config[tr.RATE], config[tr.BUDGET], config[tr.RESERVE], config[tr.SPEND]),
+                         (tr.SINGLE, 90, 30, tr.SPEND_PART))
+        self.assertNotIn(tr.RUNS, config)
         for key in (combat.OPTIONAL['parry'], '侦探行令', '邮件'):
             self.assertIs(config[key], False, key)  # 用户已关的开关保持关闭
         self.assertIs(config[combat.OPTIONAL['dodge']], True)  # 缺失字段补新默认
         self.assertTrue(getattr(task, 'migration_notes', None))
         on_disk = json.loads(self.path('DailyUnifiedTask').read_text(encoding='utf-8'))
-        for key in (tr.RATE, tr.BUDGET, tr.RESERVE, tr.RUNS):
-            self.assertNotIn(key, on_disk)
+        self.assertEqual((on_disk[tr.RATE], on_disk[tr.BUDGET], on_disk[tr.RESERVE], on_disk[tr.SPEND]),
+                         (tr.SINGLE, 90, 30, tr.SPEND_PART))
+        self.assertNotIn(tr.RUNS, on_disk)
         # 重启：已迁移的文件不再变化。
         before = self.path('DailyUnifiedTask').read_bytes()
         again = self.load('DailyUnifiedTask')
@@ -423,7 +458,7 @@ class SavedConfigTests(unittest.TestCase):
         self.assertFalse(getattr(again, 'migration_notes', None))
         self.assertEqual(self.path('DailyUnifiedTask').read_bytes(), before)
         plan = tr.estimate(dict(again.config), daily=True)
-        self.assertEqual((plan.rate, plan.max_runs), (tr.DOUBLE, tr.AUTO_DAILY_RUNS))
+        self.assertEqual((plan.rate, plan.max_runs, plan.max_energy), (tr.SINGLE, 3, 90))
         # 保存：改普通字段后重启仍是新值。
         again.config['总超时（秒）'] = 123
         self.assertEqual(self.load('DailyUnifiedTask').config['总超时（秒）'], 123)
@@ -578,7 +613,7 @@ class OffscreenFormTests(unittest.TestCase):
     def test_standalone_training_shows_two_level_dropdowns_without_scrolling_past_combat(self):
         task, form = self.form('TrainingTask')
         shown = self.visible(form)
-        self.assertEqual(shown[:7], [tr.TARGET, training_options.DEFAULT_GROUP, GOAL, ONLY, tr.RATE,
+        self.assertEqual(shown[:8], [tr.TARGET, training_options.DEFAULT_GROUP, GOAL, ONLY, tr.ALLOW, tr.RATE,
                                      tr.energy_refill.LIMIT, ADVANCED])
         self.assertEqual((task.config[GOAL], task.config[ONLY]), (True, False))
         self.assertNotIn(combat.ATTACK, shown)

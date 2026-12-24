@@ -547,11 +547,11 @@ class TrainingSingleTests(Training):
         line = self.enter(self.play(missing_templates={A}))
         self.assertIn('｜未提交：本地历练或战斗模板不完整', line)
 
-    def test_retired_permission_toggle_does_not_block_standalone_training(self):
-        line = self.enter(self.play(), **{tr.ALLOW: False})
-        # 独立入口点击运行即视为授权；旧「允许消耗精力领奖」只留给周本，不再拦截历练。
-        self.assertIn('自动历练 · 本轮结束｜已核验：', line)
-        self.assertTrue(self.game.moves)
+    def test_permission_off_from_the_open_world_is_a_setting_not_a_bug(self):
+        line = self.enter(self.play(), RuntimeError, **{tr.ALLOW: False})
+        self.assertIn('自动历练 · 启动阶段｜未提交：未开启「允许消耗精力领奖」', line)
+        self.assertIn('｜建议：打开任务设置', line)
+        self.assertEqual(self.game.moves, [])
 
     def test_another_tasks_record_does_not_change_this_result(self):
         real = tr.run_training
@@ -678,9 +678,8 @@ class TrainingQueueTests(Training):
         self.assertIn('1. 日常筹备·实战锻炼：未执行', self.shown[0].detail)
 
     def test_changed_settings_and_refusals_are_not_submitted(self):
-        # 旧周本授权键不再影响历练；无消费授权的独立入口以本次点击运行作为授权。
         line = self.queue([(A, 1)], **{tr.ALLOW: False})
-        self.assertIn('｜已核验：', line)
+        self.assertIn('｜未提交：', line)
         line = self.queue([])
         self.assertIn('｜未提交：', line)
         self.assertIn('队列为空', line)

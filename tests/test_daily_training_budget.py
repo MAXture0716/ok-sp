@@ -1,11 +1,11 @@
-"""一键日常历练：不再有场数/预算/预留/倍率配置，按领奖页实际余额逐场付费。
+"""一键日常历练：消耗全部模式不设场数，按领奖页实际余额逐场付费；消耗部分保留预算/预留。
 
 新语义：每场领奖前读实际余额，>=60 自动双倍（60），30–59 自动单倍（30），<30 停止；
 不设固定场数：结算页的「消耗：30 再来一次」会先实付 30 并直接进入下一场战斗（restarted=True，
 retry_cost=30）。因此只有结算后余额同时够续战费 30 和下一场领奖门槛 30（next_floor=60）才点它；
 否则退出结算页，由循环层按预计余额决定是否重新入场。下一场领奖页先核对预计值，再按实读余额
 选倍率、付领奖费；回执 energy_before 记的就是该场领奖页实读余额（扣领奖费之前）。
-旧 RUNS/BUDGET/RESERVE/RATE/ALLOW 键对一键日常不再生效；独立入口仍按旧策略。
+消耗全部模式 RUNS/BUDGET/RESERVE/RATE 键不再生效，授权 ALLOW 仍生效；独立入口与消耗部分模式按各自策略。
 用替身 execute 模拟每场实际余额与回执，只验证续战决策；不连接游戏、不发输入。
 """
 from types import SimpleNamespace
@@ -111,7 +111,7 @@ class Game:
 @skipIf(tr is None, '需要 NumPy')
 class DailyBudgetRunTests(TestCase):
     def run_daily(self, balance, *, rate=None, budget=180, reserve=0, outcomes=None, on_round=None, runs=None, config=None):
-        base = {AUTO: True, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE,
+        base = {AUTO: True, tr.SPEND: tr.SPEND_ALL, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE,
                 tr.ALLOW: True, tr.RATE: rate or tr.SINGLE, tr.BUDGET: budget, tr.RESERVE: reserve}
         if runs is not None:
             base[tr.RUNS] = runs  # 旧版残留的场数键对一键日常不起作用
@@ -130,9 +130,9 @@ class DailyBudgetRunTests(TestCase):
         verified = sum(r.verified for r in receipt.rounds)
         return game, receipt, verified, message
 
-    def test_daily_charges_from_actual_balance_and_ignores_legacy_budget_keys(self):
+    def test_all_mode_charges_from_actual_balance_and_ignores_legacy_budget_keys(self):
         cases = (
-            # 实际余额, 旧配置, 每场领奖页实读余额（回执 energy_before）, 每场领奖实扣, 每场结算后是否真的点了续战
+            # 实际余额, 消耗全部模式下的其它配置, 每场领奖页实读余额（回执 energy_before）, 每场领奖实扣, 每场结算后是否真的点了续战
             (240, dict(rate=tr.SINGLE, budget=180, runs=3),
              [240, 180, 120, 60], [60, 60, 60, 60], [True, True, True, False]),  # 旧预算不再限制
             (240, dict(rate=tr.DOUBLE, budget=30, reserve=180, runs=1),
@@ -211,9 +211,9 @@ class DailyBudgetRunTests(TestCase):
         self.assertEqual([fee for _, fee in game.calls], [60, 60, 60, 60])
         self.assertEqual(verified, 4)
 
-    def test_legacy_rate_or_allow_change_does_not_stop_but_real_revocation_does(self):
-        # 旧 RATE/ALLOW 改动不再影响已经获准的一键日常：继续按实际余额付费直到不足 30。
-        for change in ({tr.RATE: tr.DOUBLE}, {tr.ALLOW: False}):
+    def test_all_mode_ignores_rate_but_honours_authorization_revocation(self):
+        # 消耗全部按实际余额自动选倍率，改 RATE 不影响；撤销授权或关闭自动历练则下一场停止。
+        for change in ({tr.RATE: tr.DOUBLE},):
             with self.subTest(ignored=change):
                 game, receipt, verified, message = self.run_daily(
                     240, on_round={0: lambda game, c=change: game.task.config.update(c)})
@@ -223,8 +223,9 @@ class DailyBudgetRunTests(TestCase):
                 self.assertEqual([r.restarted for r in receipt.rounds], [True, True, True, False])
                 self.assertIs(receipt.limit_reached, True)
                 self.assertIn('不足以领取下一场', message)
-        # 真正撤销授权（关闭自动历练/改目标/清掉已选副本）时下一场不再调用 execute。
-        for change in ({AUTO: False}, {tr.TARGET: tr.OFF}, {'日常筹备': tr.training_options.CHOOSE}):
+        # 真正撤销授权（关闭「允许消耗精力领奖」、关闭自动历练、改目标或清副本）时下一场不再调用 execute。
+        for change in ({tr.ALLOW: False}, {AUTO: False}, {tr.TARGET: tr.OFF},
+                       {'日常筹备': tr.training_options.CHOOSE}):
             with self.subTest(revoked=change):
                 game, receipt, verified, message = self.run_daily(
                     240, on_round={0: lambda game, c=change: game.task.config.update(c)})
@@ -276,7 +277,9 @@ class DailyBudgetRunTests(TestCase):
                         game.calls.append(None)
                         raise error
                     return original(*args, **kwargs)
-                task = SimpleNamespace(config={tr.ALLOW: True, tr.RATE: tr.SINGLE, tr.BUDGET: 180}, info_set=Mock())
+                task = SimpleNamespace(config={tr.ALLOW: True, tr.RATE: tr.SINGLE, tr.BUDGET: 180,
+                                               tr.training_options.AUTO: True, tr.TARGET: '日常筹备',
+                                               '日常筹备': tr.EXERCISE}, info_set=Mock())
                 receipt = tr.TrainingReceipt()
                 with patch.object(tr, 'execute', side_effect=execute):
                     message = tr.run_rounds(tr.RunPolicy.read(task, daily=True), task, Mock(), Mock(),
@@ -309,7 +312,7 @@ class DailyBudgetRunTests(TestCase):
         self.assertTrue(all(r.exited for r in receipt.rounds))
 
     def test_standalone_still_observes_reserve(self):
-        task = SimpleNamespace(config={tr.RATE: tr.SINGLE, tr.RUNS: 8, tr.BUDGET: 270, tr.RESERVE: 90},
+        task = SimpleNamespace(config={tr.ALLOW: True, tr.RATE: tr.SINGLE, tr.RUNS: 8, tr.BUDGET: 270, tr.RESERVE: 90},
                                info_set=Mock())
         game = Game(task, 240)
         receipt = tr.TrainingReceipt()
@@ -372,14 +375,11 @@ class DailyModuleStatusTests(TestCase):
         self.assertEqual(game.retry_flags, [True, True])
         self.assertEqual(result.status, ModuleStatus.UNCERTAIN)
 
-    def test_legacy_allow_flag_no_longer_blocks_daily(self):
+    def test_allow_flag_is_required_for_daily(self):
         self.task.config[tr.ALLOW] = False
         game, result = self.play(90)
-        self.assertEqual([fee for _, fee in game.calls], [60, 30])
-        # 90：首场双倍 60 后剩 30→点免费「再来一次」，次场领奖页实读 30→单倍 30。
-        self.assertEqual(game.restarts, [False, True])
-        self.assertEqual(game.retry_flags, [True, True])
-        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 2))
+        self.assertEqual(game.calls, [])
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.NOT_AUTHORIZED, 0))
 
     def test_unauthorised_never_starts(self):
         self.task.config[AUTO] = False

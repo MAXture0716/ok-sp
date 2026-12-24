@@ -20,6 +20,9 @@ from src.daily_flow.template_match import Feature, unique_hit
 
 
 ALLOW = '允许消耗精力领奖'
+SPEND = '历练消耗模式'
+SPEND_ALL = '消耗全部'
+SPEND_PART = '消耗部分'
 RATE = '领取倍率'
 RUNS = '连续挑战上限（场）'
 BUDGET = '本轮精力预算（0仅单场）'  # 已保存配置的键名，不改
@@ -132,7 +135,7 @@ class TrainingReceipt:
 
 ESTIMATE = '历练预计消耗'
 EFFECTIVE = '历练有效场数'
-TAKEOVER_HINT = '若只想接手当前战斗，请直接运行「自动战斗」'
+TAKEOVER_HINT = f'若只想接手当前战斗，请关闭「{ALLOW}」'
 VERIFIED = '本轮核对场数'
 STOP = '历练停止原因'
 
@@ -140,14 +143,16 @@ STOP = '历练停止原因'
 def configure(task, *, daily=False):
     # 只改新配置的默认值。OK 读取已保存的 json 时保留类型和校验均通过的旧值；一键日常的旧场数由任务入口迁移。
     training_options.configure(task, daily=daily)
-    task.default_config[RATE] = SINGLE
+    task.default_config.update({ALLOW: False, RATE: SINGLE})
     task.config_type[RATE] = {'type': 'drop_down', 'options': [SINGLE, DOUBLE]}
     if daily:
-        # 一键日常不设场数，也不再有“本轮精力预算”配置：每场按领奖页实际
-        # 余额决定双倍/单倍或停止。保留旧 JSON 键只为兼容读取，不再生成或展示。
-        for legacy in (RUNS, BUDGET, RESERVE):
-            task.default_config.pop(legacy, None)
-            task.config_type.pop(legacy, None)
+        # 一键日常两种模式：消耗全部按实际余额自动选倍率、续战到不足单场；
+        # 消耗部分沿用原有单倍/双倍、预算和预留语义，迁移旧配置时保持原消耗上限。
+        task.default_config.update({SPEND: SPEND_ALL, ALLOW: False, BUDGET: 180, RESERVE: 0})
+        task.config_type[BUDGET] = {'min': 0, 'max': 480}
+        task.config_type[RESERVE] = {'min': 0, 'max': RESERVE_MAX}
+        task.config_type[SPEND] = {'type': 'drop_down', 'options': [SPEND_ALL, SPEND_PART],
+                                   'sub_configs': {SPEND_PART: [RATE, BUDGET, RESERVE]}}
     else:
         # 独立入口此前没有这两个键，旧配置由 OK 补入默认值，仍为单场。
         task.default_config.update({RUNS: 1, BUDGET: 0})
@@ -160,7 +165,7 @@ def configure(task, *, daily=False):
     task.config_type[energy_refill.LIMIT] = {'min': 0, 'max': energy_refill.LIMIT_MAX}
     if daily:
         task.default_config[training_options.AUTO] = False
-        task.config_type[training_options.AUTO] = {'sub_configs': {True: [TARGET]}}
+        task.config_type[training_options.AUTO] = {'sub_configs': {True: [TARGET, SPEND, ALLOW]}}
     descriptions = {
         RATE: '单倍 30 精力/场，双倍 60 精力/场。',
         RESERVE: '领奖后至少保留的精力，0 不预留。',
@@ -173,17 +178,26 @@ def configure(task, *, daily=False):
     }
     if daily:
         descriptions.update({
-            training_options.AUTO: '开启后选择副本；开启即视为授权消耗精力。',
+            training_options.AUTO: '开启后选择副本；消耗精力需另行授权。',
+            SPEND: '消耗全部按余额自动续战；消耗部分按所选倍率、预算和预留。',
+            ALLOW: '关闭时不消耗精力，不领取周本、重案奖励。',
+            BUDGET: '消耗部分模式的本轮最多消耗精力，含首场；0 只打一场。',
+            RATE: '消耗部分模式的领取倍率：单倍 30 精力/场，双倍 60 精力/场。',
+            RESERVE: '消耗部分模式领奖后至少保留的精力，0 不预留。',
         })
-        for legacy in (RUNS, BUDGET, RESERVE):
-            descriptions.pop(legacy, None)
-            tips.pop(legacy, None)
+        tips.update({
+            SPEND: '新配置默认消耗全部。旧配置升级后保留为消耗部分，原倍率、预算、预留和授权不变。',
+            ALLOW: '开启后才消耗精力；上一场结算核验后才继续。',
+            BUDGET: '不设固定场数，按实际余额、领取倍率、剩余预算和预留精力续战。',
+        })
     else:
         descriptions.update({
+            ALLOW: '关闭时不消耗精力，只接手战斗。',
             RUNS: '默认 1 场，多场需填写预算。',
             BUDGET: '含首场；单场可填 0，多场必填。',
         })
         tips.update({
+            ALLOW: '授权后才消耗精力，按场数、倍率和预算上限执行，默认单场。战斗中接手不领奖，也不续战。',
             RUNS: '上一场结算核验后才继续，达到场数或预算上限即停。',
             BUDGET: '达到场数或预算上限即停。',
         })
@@ -192,33 +206,57 @@ def configure(task, *, daily=False):
     task.config_tooltip = {**getattr(task, 'config_tooltip', {}), **tips}
 
 
-def migrate_daily(raw, config):
-    """#142 前的一键日常按「连续挑战上限」和预算取较小值；新版只留预算。迁移只会收紧，不会打开历练或消费。
+def spend_mode(config):
+    """一键日常的消耗模式；旧格式未写模式时按消耗部分读取，避免迁移放大消耗。"""
+    return SPEND_ALL if config.get(SPEND) == SPEND_ALL else SPEND_PART
 
-    - 有「自动历练」键：新格式，不迁移。
-    - 没有「自动历练」也没有场数键：不当旧版折算（可能是手工删了开关的新文件，或更早的版本），
-      自动历练关闭，等用户重新选择。
-    - 有场数键（#142 前的文件）：「不刷」→ 开关关闭；
-      选了分类 → 开关打开，原授权保留。按旧版 RunPolicy 复算上限（类型不符时按 OK 补入的旧默认 3 场、预算 180）：
-      - 旧设置有效：新预算 = min(预算, 场数 × 当时倍率的单场费用)；旧预算 0 仍是只打一场，不解释为不限量。
-      - 旧预算低于单场：保留原值，仍不入场。
-      - 旧设置无效（场数或预算越界、多场却预算 0）：旧版不入场；关闭授权，等用户重新确认。
-      - 倍率无效：旧版不扣费；按单倍折算预算，倍率保持无效，仍不扣费。
-    迁移结果由任务入口在 OK 加载前整份写回，写入「自动历练」键后不再重做。
+
+def migrate_daily(raw, config):
+    """旧版一键日常折算预算并保留授权；已有配置升级为「消耗部分」，不扩大原消耗上限。
+
+    新格式带消耗模式，不重做迁移。已有「自动历练」的旧格式没有模式：保留倍率、预算、预留和授权，
+    明确写为消耗部分。更早的格式按旧版场数、预算、倍率收窄预算，原授权仅在设置有效且仍开启时保留。
     """
     AUTO = training_options.AUTO
-    if AUTO in raw:
-        return []
     notes = []
-    # 旧版此键是历练总授权，现在只由周本沿用；不能让旧授权顺带打开周本领奖。
-    if ALLOW in raw and config.get(ALLOW) is not False:
-        dict.__setitem__(config, ALLOW, False)
-        notes.append(f'旧版的「{ALLOW}」不再作为历练授权，周本授权已关闭，请按需重新开启')
 
     def disallow(reason):
-        if config.get(AUTO) is not False:
-            dict.__setitem__(config, AUTO, False)
-        notes.append(f'{reason}，已关闭「{AUTO}」，请重新确认')
+        if config.get(ALLOW) is not False:
+            dict.__setitem__(config, ALLOW, False)
+        notes.append(f'{reason}，已关闭「{ALLOW}」，请重新确认')
+
+    if SPEND in raw and AUTO in raw:
+        if raw[SPEND] in (SPEND_ALL, SPEND_PART):
+            return []
+        dict.__setitem__(config, SPEND, SPEND_PART)
+        return [f'原消耗模式无效，{SPEND}已设为{SPEND_PART}，不扩大原消耗上限']
+    dict.__setitem__(config, SPEND, SPEND_PART)
+    if AUTO in raw:
+        notes.append(f'已保留原有{RATE}、{BUDGET}、{RESERVE}和授权，{SPEND}设为{SPEND_PART}，不扩大原消耗上限')
+        if RUNS not in raw:
+            return notes
+        # 已有自动历练键的旧文件仍可能带着旧版场数上限；不能因迁移到部分预算而放宽。
+        runs = raw[RUNS]
+        budget = raw.get(BUDGET, 180)
+        rate = raw.get(RATE)
+        fee = 30 if rate == SINGLE else 60 if rate == DOUBLE else None
+        if type(runs) is not int or not 1 <= runs <= 8 or type(budget) is not int or not 0 <= budget <= 480:
+            disallow(f'旧版历练场数 {runs!r}、预算 {budget!r} 设置无效，旧版不会入场')
+            return notes
+        if not budget:
+            if runs != 1:
+                disallow(f'旧版历练场数 {runs!r}、预算 0 为多场却未填预算，旧版不会入场')
+            else:
+                notes.append('旧版单场、预算 0，升级后仍只打一场')
+            return notes
+        rounds = min(runs, budget // (fee or 30))
+        if not rounds:
+            notes.append(f'旧版预算 {budget} 低于单场费用，保持不入场')
+            return notes
+        new = rounds * (fee or 30)
+        dict.__setitem__(config, BUDGET, new)
+        notes.append(f'旧版最多 {runs} 场、预算 {budget}，按{"单倍" if (fee or 30) == 30 else "双倍"}折算为新预算 {new}')
+        return notes
 
     if RUNS not in raw:
         dict.__setitem__(config, AUTO, False)
@@ -246,7 +284,7 @@ def migrate_daily(raw, config):
             revoke('为多场却未填预算，旧版不会入场')
         else:
             dict.__setitem__(config, BUDGET, 0)
-            notes.append('旧版单场、预算 0，新版仍只打一场')
+            notes.append('旧版单场、预算 0，升级后仍只打一场')
         return notes
     rounds = min(runs, budget // (fee or 30))
     if not rounds:
@@ -275,10 +313,21 @@ class RunPolicy:
         fee = cost(task)
         if not daily and not authorized(task):
             return cls(fee, 1, fee)  # 未授权不消费；场数设置不影响原有的战斗接手。
-        if daily:
-            # 一键日常不显示倍率：余额够 60 先双倍，只够 30 再单倍，低于 30 停止。
-            # 这里用单倍 30 作为入场门槛/预算基准；每场实际选中的费用记在 receipt.charged。
+        if daily and spend_mode(task.config) == SPEND_ALL:
+            # 消耗全部：余额够 60 先双倍，只够 30 再单倍，低于 30 停止。
+            # 这里用单倍 30 作为入场门槛；每场实际选中的费用记在 receipt.charged。
             return cls(30, AUTO_DAILY_RUNS, 30 * AUTO_DAILY_RUNS, 0, True)
+        if daily:
+            # 消耗部分：沿用主线的固定倍率、预算和预留语义，迁移后不扩大消耗。
+            if fee is None:
+                return cls(None, 1, None)
+            budget = task.config.get(BUDGET, 180)
+            if type(budget) is not int or not 0 <= budget <= 480:
+                raise TrainingSkip('本轮精力预算设置无效')
+            reserve = cls._reserve(task)
+            if not budget:
+                return cls(fee, 1, fee, reserve, True)
+            return cls(fee, max(1, budget // fee), budget, reserve, True)
         runs = task.config.get(RUNS, 1)
         budget = task.config.get(BUDGET, 0)
         if type(runs) is not int or not 1 <= runs <= 8 or type(budget) is not int or not 0 <= budget <= 480:
@@ -320,9 +369,8 @@ class RunPolicy:
 
 
 def cost(task):
-    # 单场的最低入场门槛/旧配置兼容费率；一键日常实际倍率由 execute 按余额自动决定。
-    # 一键日常已移除倍率配置；遗留的旧 RATE（哪怕无效）不能再把它锁死。
-    if training_options.AUTO in task.config:
+    # 消耗全部的自动倍率以单倍 30 作为入场门槛；消耗部分与独立历练按所选倍率。
+    if training_options.AUTO in task.config and spend_mode(task.config) == SPEND_ALL:
         return 30
     rate = task.config.get(RATE, SINGLE)
     return 30 if rate == SINGLE else 60 if rate == DOUBLE else None
@@ -339,13 +387,14 @@ class CostEstimate:
     max_energy: int = 0
     reason: str | None = None
     reserve: int = 0
-    daily: bool = False  # 一键日常不设场数，只按预算显示
+    daily: bool = False  # 一键日常
+    all_in: bool = False  # 消耗全部：按实际余额自动选倍率
 
     def text(self):
         if self.reason:
             return f'不消耗精力：{self.reason}'
         rate = '单倍' if self.rate == SINGLE else '双倍'
-        if self.daily:
+        if self.daily and self.all_in:
             return ('双倍优先：余额 ≥60 精力用双倍 60，余额 30–59 自动用单倍 30，低于 30 停止'
                     '；每场结算后回入口重读余额并核验，上一场失败或待核验即停')
         if self.runs == 1 and self.budget == self.cost:
@@ -368,8 +417,11 @@ def estimate(config, *, daily=False):
         return CostEstimate(reason='历练未启用')
     if target not in TARGETS:
         return CostEstimate(reason='重案回顾目前不自动进入编队' if target == '永恒与瞬息' else '未选择可执行的分类和副本')
+    if config.get(ALLOW) is not True:
+        return CostEstimate(reason='未授权消耗精力（「允许消耗精力领奖」未开启）')
     holder = SimpleNamespace(config=config)
-    rate = DOUBLE if daily else config.get(RATE)
+    all_in = bool(daily and spend_mode(config) == SPEND_ALL)
+    rate = DOUBLE if all_in else config.get(RATE)
     if cost(holder) is None:
         return CostEstimate(reason='领取倍率无效，请重新选择')
     try:
@@ -382,25 +434,17 @@ def estimate(config, *, daily=False):
     if not rounds:
         return CostEstimate(rate, policy.cost, policy.runs, policy.budget,
                             reason=('当前精力不足以支付单场，不入场' if daily else '本轮精力预算低于单场费用，不入场；'+TAKEOVER_HINT))
-    if daily:
-        # 最多 999 场只按最低单倍门槛估算，展示的是可能的最高场数；
-        # 实际通常先按双倍消耗，场数会少于这个上限。
+    if all_in:
+        # 最多 999 场按最低单倍门槛估算，展示可能达到的最高场数；实际按余额优先双倍。
         return CostEstimate(DOUBLE, 60, policy.runs, policy.budget, rounds, rounds * 60,
-                            reserve=policy.reserve, daily=True)
+                            reserve=policy.reserve, daily=True, all_in=True)
     return CostEstimate(rate, policy.cost, policy.runs, policy.budget, rounds, rounds*policy.cost,
                         reserve=policy.reserve, daily=daily)
 
 
 def authorized(task):
-    """历练是否获准运行；旧的「允许消耗精力领奖」只归属周本，不再用于历练。
-
-    一键日常：开启「自动历练」并选定目标即视为同意消耗精力；独立入口：点击运行即视为同意。
-    """
-    if cost(task) is None:
-        return False
-    if training_options.AUTO in task.config:
-        return training_options.selected(task.config, daily=True) not in (training_options.OFF, None)
-    return True
+    """历练是否获准消耗精力：保留「允许消耗精力领奖」授权，倍率无效时也不扣费。"""
+    return task.config.get(ALLOW) is True and cost(task) is not None
 
 
 def locked_detail(frame, hit):
@@ -1801,6 +1845,8 @@ def run_training(task, native, lease, journal, prepare=None, *, target=EXERCISE,
     potions：本次运行已用的体力药，换副本再调用时传同一份。"""
     if target not in TARGETS:
         raise RuntimeError('当前历练目标未适配，未执行')
+    # 只有「消耗全部」按实际余额自动选倍率；消耗部分沿用固定倍率、预算、预留。
+    auto_rate = bool(auto_rate and spend_mode(task.config) == SPEND_ALL)
     task.info_set(TARGET, target)
 
     def settings():
@@ -1855,6 +1901,10 @@ def run_rounds(policy, task, native, lease, journal, sample, guard, *,
             journal.assert_clear()
             if index and not (authorized(task) and (direct_only or cost(task) == policy.cost)):
                 results.append('精力授权或倍率已变化，未开始下一场')
+                break
+            if (index and direct_only and training_options.AUTO in task.config
+                    and training_options.selected(task.config, daily=True) != target):
+                results.append('自动历练开关、目标或副本已变化，未开始下一场')
                 break
             if index and (not policy.allows(index) or expected < policy.cost):
                 results.append('剩余精力不足以领取下一场，已停止' if auto_rate

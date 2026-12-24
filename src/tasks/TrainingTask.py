@@ -17,8 +17,8 @@ class TrainingTask(CombatTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = '自动历练'
-        self.description = '从大世界、主菜单或历练页开始，打最高已解锁难度；点击运行即授权消耗精力。按住 F10 停止。'
-        self.instructions = ('从大世界、主菜单或历练页开始。自动打最高已解锁难度，默认一场。点击运行即视为授权消耗精力，默认单倍 30 精力，可选双倍 60 精力。'
+        self.description = '从大世界、主菜单或历练页开始，打最高已解锁难度。授权后才消耗精力。按住 F10 停止。'
+        self.instructions = ('从大世界、主菜单或历练页开始。自动打最高已解锁难度，默认一场。授权后默认单倍 30 精力，可选双倍 60 精力。'
                              '可设连续挑战场数、本轮总预算（含首场）和预留精力。运行开始时显示本轮预计最多消耗。战斗中接手不领奖，也不续战。'
                              '也可编排多个副本的队列，各项共用本轮预算。窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
         self.default_config.pop(combat.SINGLE, None)
@@ -33,7 +33,7 @@ class TrainingTask(CombatTask):
         descriptions = getattr(self, 'config_description', {})
         tips = {key: descriptions[key] for key in (ENABLE, QUEUE) if key in descriptions}
         task_settings.arrange(
-            self, [training_run.TARGET, training_goal.GOAL, training_run.RATE, energy_refill.LIMIT],
+            self, [training_run.TARGET, training_goal.GOAL, training_run.ALLOW, training_run.RATE, energy_refill.LIMIT],
             [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.LOCK_ONCE,
              '大招 Q', '技能 E', training_run.RUNS, training_run.BUDGET, training_run.RESERVE,
              ENABLE, QUEUE, TIMEOUT],

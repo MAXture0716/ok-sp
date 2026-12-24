@@ -233,20 +233,21 @@ class DailyTaskDisplayTests(unittest.TestCase):
     def rows(self):
         return [(k, v) for k, v in self.task.info.items() if k == RESULT_COUNTS or k.startswith(RESULT_PREFIX)]
 
-    def test_authorized_training_is_handed_to_orchestrator_between_mail_and_roam(self):
-        # 新语义：一键日常开启「自动历练」并选好目标即视为授权，不再要求旧 ALLOW。
+    def test_unauthorised_training_is_shown_between_mail_and_roam(self):
+        # 保留主线的授权门槛：未允许消耗精力时，历练不进入调度但显示跳过原因。
         self.task.config['保存执行报告'] = False
         self.task.run()
-        self.assertEqual(self.seen[0], ['estate', 'mail', 'training', 'roam', 'detective'])
+        self.assertNotIn('training', self.seen[0])
         self.assertEqual(self.rows(), [
-            (RESULT_COUNTS, '已完成 2 · 已跳过 0 · 未开始 1 · 待核验 0 · 未完成 0'),
+            (RESULT_COUNTS, '已完成 2 · 已跳过 1 · 未开始 1 · 待核验 0 · 未完成 0'),
             (RESULT_PREFIX + '城市地产', '已完成'),
             (RESULT_PREFIX + '邮件', '已完成'),
+            (RESULT_PREFIX + '历练 · 实战锻炼', '已跳过（未授权）：请选择分类和副本，并允许消耗精力领奖'),
             (RESULT_PREFIX + '城中漫游/足迹', '未开始：超过总超时，未执行。'),
         ])
         observation = self.emit.call_args.args[1]
         self.assertEqual([i.name for i in observation.items],
-                         ['城市地产', '邮件', '城中漫游/足迹'])
+                         ['城市地产', '邮件', '历练 · 实战锻炼', '城中漫游/足迹'])
 
     def test_next_round_has_no_stale_rows(self):
         self.task.info[RESULT_PREFIX + '侦探行令'] = '失败：上一轮'
@@ -267,7 +268,7 @@ class DailyTaskDisplayTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         self.task.run()
-            self.assertEqual(len(self.rows()), 4)
+            self.assertEqual(len(self.rows()), 5)
             self.assertIn('任务结果', self.task.info)
             self.emit.assert_called_once()
 

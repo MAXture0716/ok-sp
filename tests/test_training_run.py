@@ -22,7 +22,8 @@ class TrainingRunTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         self.journal = ActionJournal(root/'pending.json',root/'legacy.txt')
-        self.task = SimpleNamespace(config={tr.ALLOW: True, tr.RATE: tr.DOUBLE}, info_set=Mock(), sleep=Mock())
+        self.task = SimpleNamespace(config={tr.ALLOW: True, tr.RATE: tr.DOUBLE, tr.SPEND: tr.SPEND_ALL},
+                                    info_set=Mock(), sleep=Mock())
         self.moves = []
         self.clicks = []
         self.first = tr.Scene('enter', (1675,987),240,4)
@@ -280,6 +281,11 @@ class TrainingRunTest(unittest.TestCase):
             state[0] = tr.Scene('list',(872,458),energy)
         with patch.object(tr.combat,'run_combat',side_effect=combat):
             if policy is not None:
+                if direct_only:
+                    # 真实一键日常配置始终带自动历练开关与已选副本；测试按需补齐调度门槛。
+                    self.task.config.setdefault(tr.training_options.AUTO, True)
+                    self.task.config.setdefault(tr.TARGET, '日常筹备')
+                    self.task.config.setdefault('日常筹备', tr.EXERCISE)
                 return tr.run_rounds(policy,self.task,driver,Mock(),self.journal,sample,guard,
                                      target=tr.EXERCISE,direct_only=direct_only,auto_rate=direct_only,receipt=receipt,
                                      prepare=prepare if exit_to_world else None)
@@ -740,43 +746,44 @@ class TrainingRunTest(unittest.TestCase):
         native.click_client.assert_not_called()
 
     def test_default_single_and_no_legacy_authorization(self):
-        for daily in (False, True):
-            task = SimpleNamespace(default_config={}, config_type={}, config_description={})
-            tr.configure(task, daily=daily)
-            self.assertNotIn(tr.ALLOW, task.default_config)
-            self.assertNotIn(tr.ALLOW, task.config_type)
-            self.assertEqual(task.default_config[tr.RATE], tr.SINGLE)
-            self.assertEqual(task.config_type[tr.RATE]['options'], [tr.SINGLE, tr.DOUBLE])
-            self.assertNotIn('本轮精力上限', task.default_config)
-            if daily:
-                for legacy in (tr.RUNS, tr.BUDGET, tr.RESERVE):
-                    self.assertNotIn(legacy, task.default_config)
-                    self.assertNotIn(legacy, task.config_type)
-                    self.assertNotIn(legacy, task.config_tooltip)
-                self.assertIs(task.default_config[tr.training_options.AUTO], False)
-                self.assertEqual(task.config_type[tr.training_options.AUTO]['sub_configs'], {True: [tr.TARGET]})
-            else:
-                self.assertEqual((task.default_config[tr.RUNS], task.default_config[tr.BUDGET],
-                                  task.default_config[tr.RESERVE]), (1, 0, 0))
-                self.assertEqual(task.config_type[tr.RUNS], {'min': 1, 'max': 8})
-                self.assertEqual(task.config_type[tr.BUDGET], {'min': 0, 'max': 480})
-        # 旧周本授权键和旧预算文案键不再影响任何入口的授权，只由有效倍率和（日常）自动历练目标决定。
-        for daily in (False, True):
-            task = SimpleNamespace(default_config={}, config_type={}, config_description={})
-            tr.configure(task, daily=daily)
-            task.config = {tr.ALLOW: False, tr.RATE: tr.DOUBLE, '允许双倍领奖（消耗60精力）': True, '本轮精力上限': 60}
-            self.assertTrue(tr.authorized(task))
-            for rate in (0, 59, 61, 'true'):
-                task.config[tr.RATE] = rate
-                self.assertFalse(tr.authorized(task))
-        daily_task = SimpleNamespace(config={tr.RATE: tr.DOUBLE, tr.training_options.AUTO: False,
+        standalone = SimpleNamespace(default_config={}, config_type={}, config_description={})
+        tr.configure(standalone)
+        self.assertIs(standalone.default_config[tr.ALLOW], False)
+        self.assertEqual(standalone.default_config[tr.RATE], tr.SINGLE)
+        self.assertEqual((standalone.default_config[tr.RUNS], standalone.default_config[tr.BUDGET],
+                          standalone.default_config[tr.RESERVE]), (1, 0, 0))
+        self.assertEqual(standalone.config_type[tr.RUNS], {'min': 1, 'max': 8})
+        self.assertEqual(standalone.config_type[tr.BUDGET], {'min': 0, 'max': 480})
+        daily = SimpleNamespace(default_config={}, config_type={}, config_description={})
+        tr.configure(daily, daily=True)
+        self.assertIs(daily.default_config[tr.ALLOW], False)
+        self.assertEqual((daily.default_config[tr.SPEND], daily.default_config[tr.RATE],
+                          daily.default_config[tr.BUDGET], daily.default_config[tr.RESERVE]),
+                         (tr.SPEND_ALL, tr.SINGLE, 180, 0))
+        self.assertNotIn(tr.RUNS, daily.default_config)
+        self.assertEqual(daily.config_type[tr.RATE]['options'], [tr.SINGLE, tr.DOUBLE])
+        self.assertEqual(daily.config_type[tr.SPEND]['options'], [tr.SPEND_ALL, tr.SPEND_PART])
+        self.assertEqual(daily.config_type[tr.SPEND]['sub_configs'],
+                         {tr.SPEND_PART: [tr.RATE, tr.BUDGET, tr.RESERVE]})
+        self.assertIs(daily.default_config[tr.training_options.AUTO], False)
+        self.assertEqual(daily.config_type[tr.training_options.AUTO]['sub_configs'],
+                         {True: [tr.TARGET, tr.SPEND, tr.ALLOW]})
+        self.assertNotIn('本轮精力上限', daily.default_config)
+        # 独立入口与一键日常都保留「允许消耗精力领奖」授权门槛，旧文案键不能代替它。
+        task = SimpleNamespace(default_config={}, config_type={}, config_description={})
+        tr.configure(task)
+        task.config = {tr.ALLOW: False, tr.RATE: tr.DOUBLE, '允许双倍领奖（消耗60精力）': True, '本轮精力上限': 60}
+        self.assertFalse(tr.authorized(task))
+        task.config[tr.ALLOW] = True
+        self.assertTrue(tr.authorized(task))
+        daily_task = SimpleNamespace(config={tr.SPEND: tr.SPEND_ALL, tr.RATE: tr.DOUBLE,
+                                             tr.training_options.AUTO: True, tr.ALLOW: True,
                                              tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE})
-        self.assertFalse(tr.authorized(daily_task))
-        daily_task.config[tr.training_options.AUTO] = True
         self.assertTrue(tr.authorized(daily_task))
-        for target in (tr.OFF, tr.training_options.CHOOSE, '不存在的分类'):
-            daily_task.config[tr.TARGET] = target
-            self.assertFalse(tr.authorized(daily_task))
+        daily_task.config[tr.ALLOW] = False
+        self.assertFalse(tr.authorized(daily_task))
+        daily_task.config.update({tr.ALLOW: True, tr.SPEND: tr.SPEND_PART, tr.RATE: 'bad'})
+        self.assertFalse(tr.authorized(daily_task))
 
     def test_exact_single_cost_and_both_initial_selections(self):
         self.task.config[tr.RATE] = tr.SINGLE
@@ -866,10 +873,11 @@ class TrainingRunTest(unittest.TestCase):
         self.assertEqual(self.moves.count('training_confirm'),1)
 
     def test_cost_estimate_never_exceeds_budget_and_matches_run_policy(self):
-        target = {tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.training_options.AUTO: True}
+        target = {tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.training_options.AUTO: True,
+                  tr.ALLOW: True, tr.SPEND: tr.SPEND_ALL}
         # 一键日常不再由倍率/场数/预算/预留配置推导预计：统一按 999 场上限、双倍 60/场展示。
         for legacy in ({}, {tr.RATE: tr.SINGLE, tr.RUNS: 1, tr.BUDGET: 30, tr.RESERVE: 120},
-                       {tr.RATE: tr.DOUBLE, tr.RUNS: 8, tr.BUDGET: 480, tr.ALLOW: False}):
+                       {tr.RATE: tr.DOUBLE, tr.RUNS: 8, tr.BUDGET: 480}):
             config = {**target, **legacy}
             with self.subTest(legacy=legacy):
                 plan = tr.estimate(config, daily=True)
@@ -896,6 +904,9 @@ class TrainingRunTest(unittest.TestCase):
                     tr.run_rounds(policy, self.task, Mock(), Mock(), self.journal, Mock(), lambda: None,
                                   target=tr.EXERCISE, direct_only=True, auto_rate=True)
                 self.assertEqual(len(calls), 999)
+        denied = tr.estimate({**target, tr.ALLOW: False}, daily=True)
+        self.assertIn('未授权', denied.reason)
+        self.assertEqual((denied.max_runs, denied.max_energy), (0, 0))
         for rate, energy in ((tr.SINGLE, 30), (tr.DOUBLE, 60)):
             # 独立入口旧配置没有场数和预算键：按单场估计。
             plan = tr.estimate({tr.ALLOW: True, tr.RATE: rate})
@@ -903,9 +914,11 @@ class TrainingRunTest(unittest.TestCase):
             self.assertIn(f'最多 1 场、{energy} 精力', plan.text())
 
     def test_daily_mixes_charged_rates_by_actual_balance_and_stops_when_next_round_short(self):
-        # 旧 RATE/RUNS/BUDGET/RESERVE/ALLOW 全部不参与：实选倍率只由领奖页余额决定，
-        # 下一场预计 = 上场实际提交费用扣减后的余额；预计不足单倍时不再入场。
-        self.task.config.update({tr.ALLOW: False, tr.RATE: tr.SINGLE, tr.RUNS: 1, tr.BUDGET: 30, tr.RESERVE: 120})
+        # 消耗全部模式：实选倍率只由领奖页余额决定；RATE/RUNS/BUDGET/RESERVE 不参与。
+        self.task.config.update({tr.ALLOW: True, tr.SPEND: tr.SPEND_ALL, tr.RATE: tr.SINGLE,
+                                 tr.RUNS: 1, tr.BUDGET: 30, tr.RESERVE: 120,
+                                 tr.training_options.AUTO: True, tr.TARGET: '日常筹备',
+                                 '日常筹备': tr.EXERCISE})
         policy = tr.RunPolicy.read(self.task, daily=True)
         self.assertEqual(policy, tr.RunPolicy(30, 999, 30*999, 0, True))
         for removed in ('fallback_single','next_cost'):
@@ -954,20 +967,25 @@ class TrainingRunTest(unittest.TestCase):
             self.task.config.update({tr.RUNS: runs, tr.BUDGET: budget})
             with self.subTest(runs=runs, budget=budget), self.assertRaisesRegex(tr.TrainingSkip, reason):
                 tr.RunPolicy.read(self.task)
-        # 旧周本授权开关不再约束独立历练；场数和预算仍按旧口径生效。
+        # 未授权：不读取场数和预算，只保留接手当前战斗的单场策略。
         self.task.config.update({tr.ALLOW: False, tr.RUNS: 3, tr.BUDGET: 60})
-        self.assertEqual(tr.RunPolicy.read(self.task), tr.RunPolicy(30, 3, 60))
+        self.assertEqual(tr.RunPolicy.read(self.task), tr.RunPolicy(30, 1, 30))
 
     def test_daily_default_uses_full_stamina_capacity(self):
         task = SimpleNamespace(default_config={}, config_type={}, config_description={})
         tr.configure(task, daily=True)
-        for legacy in (tr.RUNS, tr.BUDGET, tr.RESERVE):
-            self.assertNotIn(legacy, task.default_config)
-            self.assertNotIn(legacy, task.config_type)
-            self.assertNotIn(legacy, task.config_tooltip)
-        self.assertEqual(task.default_config[tr.RATE], tr.SINGLE)
+        self.assertEqual((task.default_config[tr.SPEND], task.default_config[tr.RATE],
+                          task.default_config[tr.BUDGET], task.default_config[tr.RESERVE]),
+                         (tr.SPEND_ALL, tr.SINGLE, 180, 0))
+        self.assertIs(task.default_config[tr.ALLOW], False)
+        self.assertNotIn(tr.RUNS, task.default_config)
+        self.assertEqual(task.config_type[tr.BUDGET], {'min': 0, 'max': 480})
+        self.assertIn(tr.RESERVE, task.config_type)
+        self.assertIn(tr.BUDGET, task.config_tooltip)
+        self.assertEqual(task.config_type[tr.RATE]['options'], [tr.SINGLE, tr.DOUBLE])
         self.assertIs(task.default_config[tr.training_options.AUTO], False)
-        self.assertEqual(task.config_type[tr.training_options.AUTO]['sub_configs'], {True: [tr.TARGET]})
+        self.assertEqual(task.config_type[tr.training_options.AUTO]['sub_configs'],
+                         {True: [tr.TARGET, tr.SPEND, tr.ALLOW]})
         self.assertIn(tr.training_options.AUTO, task.config_description)
 
     def test_standalone_estimate_follows_runs_and_budget(self):
@@ -1072,7 +1090,8 @@ class TrainingRunTest(unittest.TestCase):
         self.assertFalse(self.journal.has_pending())
 
     def test_cost_estimate_gives_reason_instead_of_promise(self):
-        base = {tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.training_options.AUTO: True, tr.RATE: tr.DOUBLE}
+        base = {tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.training_options.AUTO: True,
+                tr.ALLOW: True, tr.SPEND: tr.SPEND_ALL, tr.RATE: tr.DOUBLE}
         cases = (
             ({tr.TARGET: tr.OFF}, '未启用'), ({tr.training_options.AUTO: False}, '未启用'),
             ({tr.training_options.AUTO: 'true'}, '未启用'),
@@ -1085,19 +1104,23 @@ class TrainingRunTest(unittest.TestCase):
                 self.assertEqual((plan.max_runs, plan.max_energy), (0, 0))
                 self.assertIn('不消耗精力', plan.text())
                 self.assertNotIn('最多', plan.text())
-        # 旧预算/场数/预留/授权键不再参与一键日常的预计，也不再拦住它。
+        # 消耗全部模式不读取旧预算/场数/预留/倍率；授权关闭则明确不消耗。
         for legacy in ({tr.RUNS: 9}, {tr.RUNS: '3'}, {tr.BUDGET: -1}, {tr.BUDGET: 0}, {tr.BUDGET: 29},
-                       {tr.RESERVE: 9999}, {tr.ALLOW: False}, {tr.ALLOW: 'true'},
+                       {tr.RESERVE: 9999},
                        {tr.RATE: '60'}, {tr.RATE: 0}):
             with self.subTest(legacy=legacy):
                 plan = tr.estimate({**base, **legacy}, daily=True)
                 self.assertIsNone(plan.reason)
                 self.assertEqual((plan.max_runs, plan.max_energy), (999, 999*60))
                 self.assertIn('双倍优先', plan.text())
-        # 独立入口保持旧口径：旧授权开关不再拦截，但场数/预算问题仍给出原因，不承诺消费。
+        for denied in (False, 'true'):
+            plan = tr.estimate({**base, tr.ALLOW: denied}, daily=True)
+            self.assertIn('未授权', plan.reason)
+            self.assertEqual((plan.max_runs, plan.max_energy), (0, 0))
+        # 独立入口同样必须明确授权；未授权时即使倍率/预算看似可用也不承诺消费。
         plan = tr.estimate({tr.ALLOW: False, tr.RATE: tr.DOUBLE})
-        self.assertIsNone(plan.reason)
-        self.assertIn('最多 1 场、60 精力', plan.text())
+        self.assertIn('未授权', plan.reason)
+        self.assertNotIn('最多', plan.text())
         for config, reason in (({tr.ALLOW: True, tr.RATE: tr.SINGLE, tr.RUNS: 3, tr.BUDGET: 0}, '总精力预算'),
                                ({tr.ALLOW: True, tr.RATE: tr.DOUBLE, tr.RUNS: 1, tr.BUDGET: 30}, '低于单场')):
             plan = tr.estimate(config)

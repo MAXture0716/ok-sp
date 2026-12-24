@@ -93,11 +93,10 @@ class QueueSettingsTests(unittest.TestCase):
         self.assertEqual(tq.estimate(self.config(two, **{tr.BUDGET: 60})).counts, (2, 0))
         self.assertEqual(tq.estimate(self.config(two, **{tr.RATE: tr.DOUBLE})).counts, (2, 0))
         self.assertIn('预留 45', tq.estimate(self.config(two, **{tr.RESERVE: 45})).text())
-        # 场数设置不影响队列；预算和预留沿用原规则。自定义版改为点击即授权，旧的允许开关不再拦截。
+        # 场数设置不影响队列；预算、授权和预留沿用原规则。
         self.assertEqual(tq.estimate(self.config(two, **{tr.RUNS: 99})).counts, (2, 2))
-        self.assertEqual(tq.estimate(self.config(two, **{tr.ALLOW: False})).counts, (2, 2))
         for change, reason in (({tr.BUDGET: 20}, '低于单场费用'), ({tr.BUDGET: 0}, '须填写本轮总精力预算'),
-                               ({tr.RATE: '旧倍率'}, '允许消耗精力领奖'),
+                               ({tr.ALLOW: False}, '允许消耗精力领奖'), ({tr.RATE: '旧倍率'}, '允许消耗精力领奖'),
                                ({tr.RESERVE: 999}, '预留精力设置无效'), ({tr.BUDGET: 999}, '设置无效')):
             with self.subTest(change=change):
                 plan = tq.estimate(self.config(two, **change))
@@ -852,12 +851,12 @@ class StandaloneQueueTaskTests(display.StandaloneTrainingDisplayTests):
         self.assertEqual(self.info()[tr.VERIFIED], '未开始')
         self.assertIn('第 1 项无法识别', self.info()[tr.STOP])
         self.assertIn('不消耗精力', self.info()[tr.ESTIMATE])
-        # 自定义版点击即授权：没有旧的 ALLOW 开关也进入队列，不再要求先填允许消耗精力领奖。
+        # 未授权：队列不做战斗接手，直接拒绝。
         self.task.config = {**self.task.default_config, tq.ENABLE: True, tq.QUEUE: [item(A, 1)]}
         with patch.object(tq, 'run_queue') as queue:
             self.task.run()
-        queue.assert_called_once()
-        self.assertNotIn('允许消耗精力领奖', self.info().get(tr.STOP, ''))
+        queue.assert_not_called()
+        self.assertIn('允许消耗精力领奖', self.info()[tr.STOP])
 
     def test_plan_is_shown_before_start_and_report_after(self):
         seen = {}

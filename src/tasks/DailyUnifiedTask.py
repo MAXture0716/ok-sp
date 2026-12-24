@@ -30,20 +30,12 @@ COMBAT_OPTIONS = '战斗设置'
 
 
 def migrate_config(raw, config):
-    """迁移旧版历练设置并清理已移出界面的倍率、预算、预留键。"""
+    """迁移旧版历练设置：旧配置保留为消耗部分，原倍率、预算、预留和授权不被清除。"""
     notes = list(training_run.migrate_daily(raw, config) or [])
     if '重案回顾（每周）' in raw:
         if WEEKLY_TOGGLE not in config:
             config[WEEKLY_TOGGLE] = raw.get('重案回顾（每周）') is True
         raw.pop('重案回顾（每周）', None)
-    removed = []
-    for key in (training_run.RATE, training_run.BUDGET, training_run.RESERVE):
-        if key in raw:
-            raw.pop(key, None)
-            removed.append(key)
-        config.pop(key, None)
-    if removed:
-        notes.append('已移除旧版' + '、'.join(f'「{key}」' for key in removed) + '，历练改为按实际余额自动选择倍率')
     return notes
 
 
@@ -54,21 +46,18 @@ class DailyUnifiedTask(BaseTask):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')
         self.name = '一键日常'
-        self.description = '从大世界或主菜单开始。开启自动历练后按配置消耗精力。按住 F10 停止。'
+        self.description = '从大世界或主菜单开始。开启自动历练并授权后按所选消耗模式消耗精力。按住 F10 停止。'
         self.instructions = ('从大世界或主菜单开始，依次处理城市地产、邮件、历练、每日送礼、城中漫游/足迹和侦探行令。'
                              '每日送礼默认关闭；开启后给同伴送他喜欢的礼物，不够时用古董币买，可以关掉购买或限制花费。'
-                             '历练默认关闭；开启自动历练即视为授权消耗精力，按分类选择直达副本。默认最高已解锁难度，'
-                             '每场在领奖页按实际余额自动选倍率：余额至少 60 用双倍 60，余额 30–59 用单倍 30，低于 30 停止。'
-                             '不设固定场数，按实际余额自动续战；每场结算核验后才继续。'
+                             '历练默认关闭；开启并允许消耗精力后才运行，按分类选择直达副本，默认最高已解锁难度。'
+                             '消耗模式可选：消耗全部（默认）每场在领奖页按实际余额自动选倍率：余额至少 60 用双倍 60，余额 30–59 用单倍 30，低于 30 停止，不设固定场数；'
+                             '消耗部分按所选单倍/双倍、本轮精力预算和预留精力续战。每场结算核验后才继续。'
                              '窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
         self.default_config.update({
             '城市地产': True,
             '邮件': True,
         })
         training_run.configure(self, daily=True)
-        for key in (training_run.RATE, training_run.BUDGET, training_run.RESERVE):
-            self.default_config.pop(key, None)
-            self.config_type.pop(key, None)
         self.default_config.update({
             COMBAT_SECTION: True,
             WEEKLY_TOGGLE: False,
@@ -110,9 +99,9 @@ class DailyUnifiedTask(BaseTask):
             descriptions={
                 **gift_plan.DESCRIPTIONS,
                 COMBAT_SECTION: '统一控制历练、重案回顾和战斗选项；关闭时跳过这些项目。',
-                training_run.training_options.AUTO: '开启后选择副本；开启即视为授权消耗精力。',
+                training_run.training_options.AUTO: '开启后选择副本和消耗模式；消耗精力需另行授权。',
                 WEEKLY_TOGGLE: '开启后自动处理重案回顾每周奖励。',
-                training_run.ALLOW: '自动重案回顾领奖开关：关闭时只检查，不进入也不领奖。',
+                training_run.ALLOW: '自动历练、重案回顾与周本领奖授权；关闭时不消耗精力，不领取周本。',
                 COMBAT_OPTIONS: '展开后可调整战斗中的按键行为。',
                 weekly_review_runner.DUNGEON_KEY: '选择每周要刷的重案回顾副本；使用当前大世界编队。',
                 weekly_review_runner.STAGE_KEY: '选择要挑战的阶段；最高已解锁需要进入副本后确认。',
@@ -142,8 +131,11 @@ class DailyUnifiedTask(BaseTask):
         weekly_enabled = combat_enabled and config.get(WEEKLY_TOGGLE) is True
         self._build_skips = []
         if target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
-            reason = ('跳过重案回顾，尚未适配编队' if target == '永恒与瞬息'
-                      else '已跳过，请选择分类和副本')
+            if target in training_run.TARGETS:
+                reason = '已跳过，请选择分类和副本，并允许消耗精力领奖'
+            else:
+                reason = ('跳过重案回顾，尚未适配编队' if target == '永恒与瞬息'
+                          else '已跳过，请选择分类和副本')
             self.info_set('历练', reason)
             title = f'历练 · {target}' if target in training_run.TARGETS else '历练'
             self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,

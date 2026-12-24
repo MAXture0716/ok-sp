@@ -277,17 +277,17 @@ class WeeklyBuildModulesTests(TestCase):
         task.config['自动重案回顾'] = True
         modules = task.build_modules()
         ids = [m.module_id for m in modules]
-        self.assertEqual(ids, ['estate', 'mail', 'weekly_review', 'roam', 'detective'])
+        self.assertEqual(ids, ['estate', 'mail', 'weekly_review', 'gift', 'roam', 'detective'])
         weekly = modules[ids.index('weekly_review')]
         self.assertLess(weekly.order, 35)
         self.assertEqual(weekly.config_key, '重案回顾（每周）')
         self.assertIs(weekly.evidence_level, EvidenceLevel.PC_TEST)
 
-        task.config.update({tr.training_options.AUTO: True, tr.TARGET: '日常筹备',
+        task.config.update({tr.training_options.AUTO: True, tr.ALLOW: True, tr.TARGET: '日常筹备',
                             '日常筹备': tr.EXERCISE})
         modules = task.build_modules()
         ids = [m.module_id for m in modules]
-        self.assertEqual(ids, ['estate', 'mail', 'weekly_review', 'training', 'roam', 'detective'])
+        self.assertEqual(ids, ['estate', 'mail', 'weekly_review', 'training', 'gift', 'roam', 'detective'])
         self.assertLess(modules[ids.index('weekly_review')].order,
                         modules[ids.index('training')].order)
         self.assertEqual(modules[ids.index('training')].order, 35)

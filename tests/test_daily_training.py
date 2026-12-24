@@ -42,14 +42,20 @@ class DailyTrainingTests(TestCase):
         self.assertEqual(getattr(tr.training_options, 'AUTO', None), AUTO)
         default = self.task.default_config
         self.assertIs(default[AUTO], False)
-        # 开启后只要求选目标；是否消耗精力按领奖页实际余额逐场决定，不再另设授权/倍率/场数/预算/预留。
-        self.assertEqual(self.task.config_type[AUTO]['sub_configs'], {True: [tr.TARGET]})
+        # 新配置默认消耗全部；仍须选择目标并授权，部分消耗的倍率/预算/预留可配置。
+        self.assertEqual(self.task.config_type[AUTO]['sub_configs'],
+                         {True: [tr.TARGET, tr.SPEND, tr.ALLOW]})
+        self.assertEqual((default[tr.SPEND], default[tr.RATE], default[tr.BUDGET], default[tr.RESERVE],
+                          default[tr.ALLOW]), (tr.SPEND_ALL, tr.SINGLE, 180, 0, False))
         self.assertEqual(default[tr.TARGET], tr.training_options.DEFAULT_GROUP)
         self.assertEqual(default['日常筹备'], tr.training_options.CHOOSE)
         self.assertEqual(self.task.config_type[tr.TARGET]['options'], [*tr.training_options.GROUPS])
-        for key in (tr.RATE, tr.RUNS, tr.BUDGET, tr.RESERVE):
-            self.assertNotIn(key, default)
-            self.assertNotIn(key, self.task.config_type)
+        for key in (tr.SPEND, tr.RATE, tr.BUDGET, tr.RESERVE):
+            self.assertIn(key, default)
+            self.assertIn(key, self.task.config_type)
+        self.assertIn(tr.ALLOW, default)
+        self.assertNotIn(tr.RUNS, default)
+        self.assertNotIn(tr.RUNS, self.task.config_type)
         for key in ('城市地产', '邮件', '城中漫游/足迹', '侦探行令', '保存执行报告', tr.combat.ATTACK,
                     tr.combat.OPTIONAL['parry'], tr.combat.OPTIONAL['dodge']):
             self.assertIs(default[key], True, key)
@@ -57,9 +63,11 @@ class DailyTrainingTests(TestCase):
                                             })
         self.assertNotIn('training', [m.module_id for m in self.task.build_modules()])  # 开关关闭
         self.task.config[AUTO] = True
+        self.assertNotIn('training', [m.module_id for m in self.task.build_modules()])  # 尚未授权
+        self.task.config[tr.ALLOW] = True
         self.assertIn('training', [m.module_id for m in self.task.build_modules()])
-        # 旧周本授权、旧倍率/场数/预算/预留残值都不再影响已经开启并选好目标的一键日常。
-        for legacy, value in ((tr.ALLOW, False), (tr.ALLOW, True), (tr.RATE, tr.SINGLE), (tr.RATE, tr.DOUBLE),
+        # 消耗全部模式不读取部分消耗的倍率/场数/预算/预留残值。
+        for legacy, value in ((tr.RATE, tr.SINGLE), (tr.RATE, tr.DOUBLE), (tr.RATE, 0),
                               (tr.RUNS, 0), (tr.RUNS, '3'), (tr.RUNS, 9),
                               (tr.BUDGET, -1), (tr.BUDGET, 0), (tr.BUDGET, 29), (tr.RESERVE, -1), (tr.RESERVE, 99999)):
             with self.subTest(legacy=legacy, value=value):
@@ -67,6 +75,8 @@ class DailyTrainingTests(TestCase):
                 modules = [m.module_id for m in self.task.build_modules()]
                 self.assertIn('training', modules)
                 self.assertIn('roam', modules)
+        self.task.config[tr.ALLOW] = False
+        self.assertNotIn('training', [m.module_id for m in self.task.build_modules()])
         # 旧字典没有开关时，「不刷」仍表示关闭。
         legacy = {k: v for k, v in self.task.config.items() if k != AUTO}
         self.task.config = dict(legacy, **{tr.TARGET: tr.OFF})
@@ -79,21 +89,23 @@ class DailyTrainingTests(TestCase):
         instructions = getattr(self.task, 'instructions', None) or ''
         self.assertIn('不设固定场数', instructions)
         self.assertNotIn('三场', self.task.description + instructions)
-        # 一键日常不再展示/生成场数、预算、预留、倍率配置。
-        for key in (tr.RATE, tr.RUNS, tr.BUDGET, tr.RESERVE):
-            self.assertNotIn(key, self.task.default_config)
-            self.assertNotIn(key, self.task.config_type)
-        self.assertNotIn(tr.BUDGET, self.task.config_tooltip)
+        # 一键日常默认消耗全部，同时公开部分消耗的倍率、预算、预留和授权配置。
+        for key in (tr.SPEND, tr.RATE, tr.BUDGET, tr.RESERVE):
+            self.assertIn(key, self.task.default_config)
+            self.assertIn(key, self.task.config_type)
+        self.assertIn(tr.ALLOW, self.task.default_config)
+        self.assertIn(tr.BUDGET, self.task.config_tooltip)
+        self.assertNotIn(tr.RUNS, self.task.default_config)
         shown = lambda: dict(c.args for c in self.task.info_set.call_args_list)[tr.ESTIMATE]
         self.task.config = dict(self.task.default_config)
         self.task.build_modules()
         self.assertIn('未启用', shown())
-        selected = {AUTO: True, tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE}
+        selected = {AUTO: True, tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE, tr.ALLOW: True}
         expected = ('双倍优先：余额 ≥60 精力用双倍 60，余额 30–59 自动用单倍 30，低于 30 停止'
                     '；每场结算后回入口重读余额并核验，上一场失败或待核验即停')
-        # 旧预算/场数/预留/倍率/周本授权键都不再参与一键日常的预计，也不再拦住它。
-        for change in ({}, {tr.ALLOW:True}, {tr.ALLOW:False},
-                       {tr.RATE:tr.SINGLE}, {tr.RATE:tr.DOUBLE},
+        # 消耗全部模式忽略部分消耗的预算/场数/预留/倍率。
+        for change in ({},
+                       {tr.RATE:tr.SINGLE}, {tr.RATE:tr.DOUBLE}, {tr.RATE:0},
                        {tr.RUNS:1}, {tr.RUNS:9}, {tr.RUNS:'3'},
                        {tr.BUDGET:-1}, {tr.BUDGET:0}, {tr.BUDGET:29}, {tr.BUDGET:480},
                        {tr.RESERVE:-1}, {tr.RESERVE:9999},
@@ -105,6 +117,10 @@ class DailyTrainingTests(TestCase):
                 self.assertNotIn('最多', shown())
                 self.assertNotIn('计划', shown())
                 self.assertNotIn('不是实际扣除', shown())
+        # 关闭授权：不运行历练，预计明确不消耗。
+        self.task.config = {**self.task.default_config, '自动执行授权': True, **selected, tr.ALLOW: False}
+        self.assertNotIn('training', [m.module_id for m in self.task.build_modules()])
+        self.assertIn('不消耗精力', shown())
         # 未启用、旧「不刷」或未选到可执行副本时只说明不消耗，不承诺场数或数字。
         for change, reason in (({AUTO:False}, '未启用'), ({tr.TARGET:tr.OFF}, '未启用'),
                                ({tr.TARGET:tr.training_options.CHOOSE}, '未选择可执行'),
