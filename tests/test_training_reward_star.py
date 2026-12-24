@@ -48,5 +48,5 @@ def test_real_photograph_true_star_and_cloud_negative_stay_separated():
     assert truth is not None and abs(truth[0] - 1082) < 12 and abs(truth[1] - 361) < 12
     trace = root / 'daily-star-trace'
     for path in sorted(trace.glob('star-*-False.png')):
-        # 这些是实机白天天空/云（取名 False 表示未发现白星），不许再把云亮斑当成奖励方向。
+        # 这些是实机白天天空/云（取名 False 表示未发现领奖点），不许再把云亮斑当成奖励方向。
         assert daily_star_point(imread('daily-star-trace/' + path.name)) is None

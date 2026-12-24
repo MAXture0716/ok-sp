@@ -1258,16 +1258,16 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     reward_routes = {'reward_walk','reward_adjacent','reward_prompt',*TURNS}
 
     def star_reward(initial):
-        """一键日常战后：认白星、只用既有 training_turn 对中、一次长按冲刺。
+        """一键日常战后：认领奖点、只用既有 training_turn 对中、一次长按冲刺。
 
-        白星优先；白星在高亮背景里识别不清时，允许用已确认的画内宝箱图标
+        领奖点优先；领奖点在高亮背景里识别不清时，允许用已确认的画内宝箱图标
         位置作辅助瞄准。屏边图标只给单向引路。图标不直接触发领取或按 F。
         不发送右键拖动。所有实际领奖仍由外层原有精力
         读数、ActionPlan、回执与结果核验完成。
         """
         from time import monotonic as clock
         center_tol = 105       # 画内可见即可出发；偏离过大先转向，不从边缘斜跑
-        turn_cap = 20          # 每次转向后都重新观察白星；不对同一帧重复发键
+        turn_cap = 20          # 每次转向后都重新观察领奖点；不对同一帧重复发键
         walk_seconds = 6.0     # 驱动单次物理长按上限；中途弹窗压暗只提前松开，不拆段
         f_period = .10         # 长按期间固定节拍 F，不把 OCR 或截图判断放在点击间隙
         dark_mean = 55.0       # 领奖面板压暗整屏；释放后仍由 sample 做正式分型
@@ -1283,9 +1283,9 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             if current.page in ('reward_prompt', 'single', 'double', 'result'):
                 return current
             point = current.reward_star
-            source = '白星'
+            source = '领奖点'
             if point is None and current.reward_marker is not None:
-                # 经用户明确授权：距离近/强光下白星难辨时，画内已确认的宝箱图标
+                # 经用户明确授权：距离近/强光下领奖点难辨时，画内已确认的宝箱图标
                 # 可辅助定位（二者同处奖励区域）。它只提供屏幕坐标，不代表可领取。
                 point = current.reward_marker
                 source = '宝箱图标辅助'
@@ -1305,14 +1305,14 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 if guide_turns >= 72:
                     raise RuntimeError('已单向寻找一圈（72 次实际转向），仍未观察到蓝白星芒；未前进、未按 F')
                 if guide_attempts >= 84:
-                    raise RuntimeError(f'白星引路尝试 {guide_attempts} 次仅转 {guide_turns} 次，未观察到蓝白星芒，停止输入')
+                    raise RuntimeError(f'领奖点引路尝试 {guide_attempts} 次仅转 {guide_turns} 次，未观察到蓝白星芒，停止输入')
                 outcome = native.training_turn(guide, check_budget)
                 guide_attempts += 1
                 if outcome == 'turned':
                     guide_turns += 1
                 elif outcome not in ('recentered', 'edge_retry'):
-                    raise RuntimeError(f'白星引路转向未执行（{outcome}），停止输入')
-                task.info_set('历练星芒 引路', f'屏内未见白星；锁定单向 {guide}（当前宝箱方向页 {page} 仅参考）无右键 尝试{guide_attempts} → {outcome}；已转{guide_turns}/72')
+                    raise RuntimeError(f'领奖点引路转向未执行（{outcome}），停止输入')
+                task.info_set('历练星芒 引路', f'屏内未见领奖点；锁定单向 {guide}（当前宝箱方向页 {page} 仅参考）无右键 尝试{guide_attempts} → {outcome}；已转{guide_turns}/72')
                 task.sleep(.08)
                 current = sample(True)
                 continue
@@ -1320,16 +1320,16 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             if abs(dx) <= center_tol:
                 break
             if attempts >= turn_cap + 3:
-                raise RuntimeError(f'白星对中尝试 {attempts} 次后仍无法前进（已转 {turns} 次），停止输入')
+                raise RuntimeError(f'领奖点对中尝试 {attempts} 次后仍无法前进（已转 {turns} 次），停止输入')
             if turns >= turn_cap:
-                raise RuntimeError(f'白星对中 {turns} 次后仍在 x={point[0]:.0f}（dx={dx:+.0f}），停止转向')
+                raise RuntimeError(f'领奖点对中 {turns} 次后仍在 x={point[0]:.0f}（dx={dx:+.0f}），停止转向')
             direction = 'right_small' if dx > 0 else 'left_small'
             outcome = native.training_turn(direction, check_budget)
             attempts += 1
             if outcome == 'turned':
                 turns += 1
             elif outcome not in ('recentered', 'edge_retry'):
-                raise RuntimeError(f'白星对中转向未执行（{outcome}），停止输入')
+                raise RuntimeError(f'领奖点对中转向未执行（{outcome}），停止输入')
             # recentered 只把光标挪到可行起点，并没有转视角；下一帧重新认星再转。
             # edge_retry 同理未发送位移。二者都不能算转向，更不能据此说完成或继续前进。
             task.info_set('历练星芒', f'{source} x={point[0]:.0f}, dx={dx:+.0f}；无右键 {direction} 尝试{attempts} → {outcome}；已转{turns}/{turn_cap}')
@@ -1387,13 +1387,21 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 # 仍在可移动的战后世界且前推未产生面板：不在同一场里自动拆成第二段盲冲。
                 raise RuntimeError(f'一次 {walked:.1f} 秒长按后仍在战后移动页，F 连点 {taps[0]} 次；未确认领奖页，未重复按 F 或领取')
             task.sleep(.10)
-        raise RuntimeError(f'白星对中并冲刺 {walked:.1f} 秒后未确认领奖页；连点 F {taps[0]} 次，最后页面 {last}，未提交领取')
+        raise RuntimeError(f'领奖点对中并冲刺 {walked:.1f} 秒后未确认领奖页；连点 F {taps[0]} 次，最后页面 {last}，未提交领取')
 
     view = wait(reward_routes | search_pages, 14,
-    view = wait(reward_routes | search_pages, 14,
                 reason='未确认战后大世界或奖励指引，未转动或领奖')
-    view = star_reward(view)
-    if view.page == 'reward_prompt':
+    if view.reward_star is not None:
+        # 只有画面中确实观察到领奖点时才接管；完全无目标仍沿用原有扫描和停手逻辑。
+        view = star_reward(view)
+        if view.page == 'reward_prompt':
+            send(view, True)
+            view = wait({'single','double'})
+    else:
+        if view.page in search_pages:
+            search.open_round('战后未见奖励标记')
+            view = search_reward(view, reward_routes, 'right', initial=True)
+        view = approach(view, 'reward_walk', 'reward_prompt')
         send(view, True)
         view = wait({'single','double'})
     if view.energy != baseline and regenerated(baseline, view.energy):
