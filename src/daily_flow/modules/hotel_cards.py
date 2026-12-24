@@ -2,13 +2,25 @@
 from src.daily_flow.modules import hotel_policy
 from src.daily_flow.modules.hotel_catalog import exact_item
 from src.daily_flow.ocr import read_region_words as _read
-from src.daily_flow.modules.hotel_special import CHOICE_CONFIRM, choice_button
+from src.daily_flow.modules.hotel_special import CHOICE_CONFIRM, ROOM_TITLE, choice_button
 from src.daily_flow.modules.hotel_strategy import CFG_SMART_CARDS, choose_card_index, remember_selection
 
 CARD_CENTERS = ((506, 512), (960, 512), (1416, 512))
 NAME_X = CENTERS = (506, 962, 1416)
 CLICK_X = tuple(p[0] for p in CARD_CENTERS)
 BUFF_KINDS = frozenset(('催化剂', '礼宾卡'))
+
+
+def picking(frame, task):
+    """三选一页是哪一类牌，不是就返回 None。1、2、3 键帽都在才去读标题，别的画面几乎不花时间。"""
+    if getattr(frame, 'shape', ())[:2] != (1080, 1920) or not hasattr(frame, '__array_interface__'):
+        return None
+    for x in CENTERS:
+        key = frame[774:804, x-24:x+24, :3].min(axis=2)
+        if not 55 <= (key > 120).sum() <= 340 or (key < 75).mean() < .20:
+            return None
+    title = ''.join(_read(frame, task, *ROOM_TITLE))
+    return title[:-2] if title in ('催化剂选择', '礼宾卡选择', '纪念品选择') else None
 
 
 def card_names(frame, task, kind='礼宾卡') -> tuple[str, str, str] | None:
@@ -103,29 +115,36 @@ def cards_action(frame, task, *, selected_x=None, pending_kind=None, team=None, 
                 strategy = choice
 
     # 金色礼宾卡悬停时有大片金边，选中才有贯穿两侧的近白色光条。
-    # 金边闪烁时单列高光可超过半数行。冲突检查要求横向相邻的白光，
-    # 确认仍须同一目标两边都发亮，兼容缩放后的细白线。
-    edges = [light(x, 270, r, 403) for x, r in (
-        (322, 366), (651, 690), (784, 812), (1111, 1139), (1237, 1268), (1571, 1606))]
+    # 蓝/银色礼宾卡选中光边偏蓝白（min 通道较低但 b/g 通道高亮），兼容两种配色。
+    raw_edges = [frame[270:403, x:r, :3] for x, r in (
+        (322, 366), (651, 690), (784, 812), (1111, 1139), (1237, 1268), (1560, 1606))]
+    edges = [raw.min(axis=2) for raw in raw_edges]
     if kind == '礼宾卡':
         white = [edge > 220 for edge in edges]
         bright = [mask.any(axis=1).sum() for mask in white]
         conflict = [(mask[:,:-1] & mask[:,1:]).any(axis=1).sum() for mask in white]
         dark_limit, lit_limit = 50, 65
+        if selected_x is not None and button == '确认' and min(bright[target_idx*2], bright[target_idx*2+1]) <= lit_limit:
+            # 若目标卡是蓝/银色卡且其它卡无明确白光冲突，用蓝白通道复核选中态，避免因配色卡死。
+            other_white = [conflict[i] for i in range(6) if i // 2 != target_idx]
+            if max(other_white) <= dark_limit:
+                b_lit = [((raw[:, :, 0] > 180) & (raw[:, :, 1] > 180)).any(axis=1).sum()
+                         for raw in raw_edges[target_idx*2:target_idx*2+2]]
+                if min(b_lit) >= 10 and max(b_lit) >= 35:
+                    bright[target_idx*2], bright[target_idx*2+1] = lit_limit + 1, lit_limit + 1
     else:
         bright = [(edge > 179).sum() for edge in edges]
         conflict = bright
         dark_limit, lit_limit = 60, 180
-    other_edges = [v for i, v in enumerate(conflict) if i // 2 != target_idx]
-    if max(other_edges) > dark_limit:
-        return None
-    left, right = bright[target_idx * 2], bright[target_idx * 2 + 1]
-    if button == '选择' and max(conflict) <= dark_limit and selected_x is None:
+    if button == '选择' and selected_x is None:  # 按钮还是灰的就是一张都没选，亮边只是稀有度或鼠标停在上面
         remember_selection(task, kind, CLICK_X[target_idx], names, target_idx)
         info_set = getattr(task, 'info_set', None)
         if strategy is not None and callable(info_set):
             info_set('旅馆选卡策略', strategy.reason)
         return '选择' + kind, CARD_CENTERS[target_idx]
+    if max(v for i, v in enumerate(conflict) if i // 2 != target_idx) > dark_limit:
+        return None
+    left, right = bright[target_idx * 2], bright[target_idx * 2 + 1]
     if button == '确认' and min(left, right) > lit_limit:
         return '确认' + kind, CHOICE_CONFIRM
     return None

@@ -90,8 +90,10 @@ class HotelCardsTests(unittest.TestCase):
                 frame[295:335, x:x+5] = 235
             self.assertEqual(self.action(frame, '礼宾卡', 'F确认' if selected else '确认'),
                              ('确认礼宾卡', (1610, 1008)) if selected else ('选择礼宾卡', (960, 512)))
+            # 别的牌也亮成白边：选过以后看不清是哪张；按钮还是灰的就是没选过，照样选。
             frame[270:403, 350:355] = 235
-            self.assertIsNone(self.action(frame, '礼宾卡', 'F确认' if selected else '确认'))
+            self.assertEqual(self.action(frame, '礼宾卡', 'F确认' if selected else '确认'),
+                             None if selected else ('选择礼宾卡', (960, 512)))
 
     def test_covered_label_wrong_page_or_cost_blocks_both_kinds(self):
         for kind in ('礼宾卡', '催化剂'):
@@ -107,6 +109,14 @@ class HotelCardsTests(unittest.TestCase):
                     self.assertIsNone(self.action(self.screen(kind), kind))
             frame[915:930, 1660:1675] = 222
             self.assertIsNone(self.action(frame, kind, 'F确认'))
+
+    def test_card_picture_read_as_a_letter_is_not_a_dialog(self):
+        """弹窗标题的位置正好是第一张牌的图案，「火欧珀」会被认成 A。"""
+        for text in ('A', '△', '企'):
+            for kind in ('礼宾卡', '催化剂'):
+                with self.subTest(text=text, kind=kind), patch.dict(self.labels, {hotel_special.MODAL_TITLE: (text,)}):
+                    self.assertTrue(self.action(self.screen(kind), kind))
+                    self.assertTrue(self.action(self.screen(kind, True), kind, 'F确认'))
 
     def test_missing_cards_and_single_card_animation_are_not_actionable(self):
         frame = self.screen('礼宾卡', True)
@@ -234,7 +244,7 @@ class HotelCardsTests(unittest.TestCase):
         policy = hotel_cards.hotel_policy
         self.task.config = {hotel_cards.CFG_SMART_CARDS: True, policy.MODE: '输出优先'}
         self.task._hotel_team = SimpleNamespace(
-            active='cinderella', members=('cinderella', 'tinsley', 'cynthia-ii', 'firtho'))
+            active='cinderella', members=('cinderella', 'tinsley', 'cynthia-ii', 'firtho'), complete=True)
         names = ('云母铀', '南红石', '发烟硫')
         self.assertEqual(policy.candidates('催化剂', names, '输出优先'), (0, 2))
         # 南红石全局评分更高，但不在输出策略候选内。组内应该选右侧发烟硫。

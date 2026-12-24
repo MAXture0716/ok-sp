@@ -6,12 +6,15 @@ from dataclasses import dataclass
 import re
 
 from src.daily_flow.contracts import ActionPlan
+from src.daily_flow.modules.vine_reward import NOT_SUBMITTED, Claim
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.reward_budget import claim_allowed
 from src.daily_flow.window_retry import WindowRetry, read_guarded
 
 COST = 20
 AMOUNT = 20000
+# 点击前有一项一时没读到时，最多取这么多次新画面重读，间隔 .15 秒，连读图约两秒。
+REREADS = 6
 
 
 @dataclass(frozen=True)
@@ -67,36 +70,45 @@ def result_view(frame, task, hit):
                 'exit': exit_point, 'layout': kind}
 
 
-def read_reward(frame, task, hit):
-    """只支持能确认的 20 行程、1/1 和 20000 奖励。不得按营业模式推定单价。"""
+def read_reward(frame, task, hit, *, why=None):
+    """只支持能确认的 20 行程、1/1 和 20000 奖励。不得按营业模式推定单价。
+
+    why 为列表时，返回 None 前追加没有确认的那一项，只供提示。"""
+    def miss(item):
+        if why is not None:
+            why.append(item)
+
     layout = _layout(frame, task, hit)
     if not layout:
-        return None
+        return miss('结算页标题或按钮')
     kind, claim, _, _ = layout
     words = _read(frame, task, 1735, 29, 1843, 91)
     found = len(words) == 1 and re.fullmatch(r'([0-9]{1,3})/300', words[0])
     if not found or int(found[1]) > 300:
-        return None
+        return miss('空闲行程余额')
     energy = int(found[1])
     if claim:
-        if energy < COST or not 968 <= claim[1] <= 1010:
-            return None
+        if energy < COST:
+            return miss(f'空闲行程不足 {COST}')
+        if not 968 <= claim[1] <= 1010:
+            return miss('领取按钮位置')
         dx = 0 if kind == 'three' else claim[0]-1298
         cost = frame[925:952, 1332+dx:1362+dx, :3]
         if ((cost[:, :, 2] > 150) & (cost[:, :, 1] < 100)).sum() > 30:
-            return None
+            return miss('价格显示为红色')
         # 分行取字，避开右侧指针与 1/1 上方的宝箱花纹。
-        if (_read(frame, task, 1190+dx, 900, 1384+dx, 953) != ('消耗:', '20')
-                or _read(frame, task, 1228+dx, 958, 1346+dx, 1012) != ('领取奖励',)):
-            return None
+        if _read(frame, task, 1190+dx, 900, 1384+dx, 953) != ('消耗:', '20'):
+            return miss('领取价格')
+        if _read(frame, task, 1228+dx, 958, 1346+dx, 1012) != ('领取奖励',):
+            return miss('领取按钮文字')
         if _read(frame, task, 895, 574, 1026, 657) != ('1/1', '耗费空闲行程'):
-            return None
+            return miss('领取份数')
         if _read(frame, task, 895, 705, 1034, 768) != (str(AMOUNT),):
-            return None
+            return miss('奖励数量')
         return Reward('ready', energy, COST, claim, 0, kind == 'two')
     if (_read(frame, task, 864, 372, 1054, 450) != ('获得道具',)
             or _read(frame, task, 899, 534, 1026, 648) != (str(AMOUNT),)):
-        return None
+        return miss('到账画面')
     return Reward('paid', energy, 0, None, AMOUNT)
 
 
@@ -109,8 +121,17 @@ def verified(before, after):
                 and before.energy - after.energy == before.cost)
 
 
+def _claimable(value):
+    if (not value or value.state != 'ready' or value.cost != COST
+            or not COST <= value.energy <= 300 or value.amount != 0 or not value.point):
+        return False
+    x, y = value.point
+    return (1180 <= x <= 1240 if value.two_buttons else 1270 <= x <= 1320) and 968 <= y <= 1010
+
+
 def claim_once(task, native, lease, journal, read, guard, budget) -> int:
-    """read 每次使用新的游戏帧。只返回已核验的消耗，结果不明时停机并保留记录。"""
+    """read 每次使用新的游戏帧，须接受关键字 why（见 read_reward）。
+    只返回已核验的消耗，结果不明时停机并保留记录。未提交时返回 0，text 为没有确认的那一项。"""
     if not claim_allowed(task.config, budget, COST):
         return 0
     scope = journal.coffee_reward() if hasattr(journal, 'coffee_reward') else journal
@@ -120,21 +141,24 @@ def claim_once(task, native, lease, journal, read, guard, budget) -> int:
         lease.assert_valid()
         guard()
 
-    def observe():
-        return read_guarded(retry, check, read)
+    def observe(why=None):
+        return read_guarded(retry, check, read if why is None else lambda: read(why=why))
 
     scope.assert_clear()
-    before = observe()
-    if (not before or before.state != 'ready' or before.cost != COST
-            or not COST <= before.energy <= 300 or before.amount != 0 or not before.point):
-        return 0
-    x, y = before.point
-    in_button = 1180 <= x <= 1240 if before.two_buttons else 1270 <= x <= 1320
-    if not in_button or not 968 <= y <= 1010:
-        return 0
-    task.sleep(.12)
-    if observe() != before or observe() != before:
-        return 0
+    # 此时什么都没有提交，可以重读。仍须连续三帧读到同样的内容才点击，点击后不走这里。
+    for attempt in range(1, REREADS+1):
+        why = []
+        before = observe(why)
+        if _claimable(before):
+            task.sleep(.12)
+            if observe(why) == before and observe(why) == before:
+                break
+            why = why or ['前后读数不一致']
+        missing = why[-1] if why else ''
+        task.info_set('领奖前复核', f'未确认{missing or "可领取的画面"}，重新读取 {attempt}/{REREADS}')
+        task.sleep(.15)
+    else:
+        return Claim(0, NOT_SUBMITTED, None, missing)
     if not claim_allowed(task.config, budget, COST):
         return 0
     plan = ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim',

@@ -163,6 +163,34 @@ class GameDeviceStartTest(unittest.TestCase):
         self.ctrl.resize_to_requested_size.assert_not_called()
         self.listener.return_value.stop.assert_called_once_with()
 
+    def test_larger_desktop_or_new_screen_is_read_again_while_waiting(self):
+        # 真的用 OK 的位置判断。打开助手时桌面还是 1920×1080，左边的屏幕后来才接上。
+        from ok.device.capture_methods.hwnd_window import check_pos
+        window = self.manager.hwnd_window
+        helper = 'ok.device.capture_methods.hwnd_window.get_monitors_bounds'
+        now = [(0, 0, 3840, 2160), (-2560, 0, 0, 1440)]
+        for x, width, height in ((0, 3840, 2160), (-2560, 2560, 1440)):
+            with self.subTest(x=x), patch(helper, return_value=now):
+                window.monitors_bounds = [(0, 0, 1920, 1080)]
+
+                def refresh(current=False):
+                    window.pos_valid = check_pos(x, 0, width, height, window.monitors_bounds)
+                refresh()
+                self.assertFalse(window.pos_valid)
+                self.manager.do_refresh = Mock(side_effect=refresh)
+                self.now = 0.
+                self.assertTrue(windows._start_game_device(self.ctrl))
+                self.manager.do_refresh.assert_called_once_with(True)
+
+    def test_monitor_refresh_needs_a_window_and_survives_a_switching_screen(self):
+        windows._refresh_monitors(None)
+        windows._refresh_monitors(SimpleNamespace())
+        window = SimpleNamespace(monitors_bounds=['旧'])
+        with patch('ok.device.capture_methods.hwnd_window.get_monitors_bounds',
+                   side_effect=windows.pywintypes.error(1461, 'GetMonitorInfo', '')):
+            windows._refresh_monitors(window)
+        self.assertEqual(window.monitors_bounds, ['旧'])
+
     def test_open_game_is_reused_and_wgc_checked(self):
         self.assertTrue(windows._start_game_device(self.ctrl, initial_refresh_done=True))
         self.request.assert_not_called()

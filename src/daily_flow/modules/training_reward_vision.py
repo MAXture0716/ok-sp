@@ -1,4 +1,7 @@
 """历练战后奖励标记判断：仅消费帧和匹配回调，不发输入。"""
+from functools import lru_cache
+from pathlib import Path
+
 from src.daily_flow.modules.training_vision import Scene
 
 
@@ -86,6 +89,22 @@ def prompt_key(frame, template):
     """画面中间的交互 F 键：退出历练后白色沙漏底座正好在键帽后面，整块模板只有 0.74。
     录像 46 帧有提示的都在 0.94 以上，没有提示的最高 0.54；缩到 2K、1K 相同。"""
     return key_inside(frame, template, (896, 504, 986, 628), slice(3, 29), slice(4, 30))
+
+
+@lru_cache(maxsize=1)
+def _f_key():
+    import cv2
+    import numpy as np
+    path = Path(__file__).resolve().parents[3]/'assets/templates/sp_auto_training_reward_f_1920x1080_928_548.png'
+    image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError('缺少按键模板 training_reward_f')
+    return image
+
+
+def f_prompt(frame):
+    """交互提示的按键是不是 F，给靠文字认提示的地方用：孤立的一个 F，文字识别常常漏掉（旅馆红毯上只有 0.68 分）。"""
+    return getattr(frame, 'shape', ())[:2] == (1080, 1920) and prompt_key(frame, _f_key())
 
 
 def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint=None, glow=None, bright_key=None):

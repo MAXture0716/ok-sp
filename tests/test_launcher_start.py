@@ -158,6 +158,13 @@ class World:
 
 TAPTAP_EXE = 'TapTap/PC Games/754910/taptap/Launcher.exe'
 NATIVE_EXE = 'SilverPalaceLauncherCN/Launcher.exe'
+GLOBAL_EXE = 'SilverPalaceLauncherGlobal/Launcher.exe'
+
+
+def versioned_launcher(entry):
+    """模拟独立版启动器将窗口交给版本子目录中的进程。"""
+    root = Path(entry).parent
+    return f'{root.name}/1.2.8.0/{root.name}.exe'
 
 
 class LauncherCase(StartHarness):
@@ -266,6 +273,69 @@ class LauncherCase(StartHarness):
 class HandoverTest(LauncherCase):
     """卡面第一条：从各种起点走到游戏窗口，不重复拉起。"""
 
+    def test_global_custom_button_needs_unique_enabled_uia_status(self):
+        for button in (Element(PLAY, 50020, 'QLabel'),
+                       Element('', 50025, 'GameStatusButton', Element(PLAY), enabled=False),
+                       Element('', 50025, 'GameStatusButton', Element(PLAY), Element(PLAY))):
+            with self.subTest(button=button):
+                self.show(button, GLOBAL_EXE, title='白银之城Global')
+                play = game_start.LauncherPlay()
+                with patch('src.child_session_agent._click_launcher_button') as click:
+                    play.poll(lambda: False)
+                    click.assert_not_called()
+                self.assertIn(play.state, ('disabled', 'no_button'))
+
+    def test_global_cli_uses_uia_rectangle_and_rechecks_after_move(self):
+        from src import launcher, child_session_agent as agent
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                label = Element(PLAY, 50020, 'qctrl_components::QctrlLabel')
+                self.show(Element('', 50025, 'GameStatusButton', label), GLOBAL_EXE, title='白银之城Global')
+                sys.modules['win32gui'].GetCursorPos = lambda: (200, 125)
+                mouse = Mock(GetAsyncKeyState=Mock(return_value=0))
+                if changed:
+                    mouse.SetCursorPos.side_effect = lambda point: setattr(label, 'name', '更新中')
+                user32 = Mock()
+                modules = {
+                    'win32api': mouse, 'win32con': Mock(GA_ROOT=2),
+                    'src.windows': SimpleNamespace(_f10_pressed=lambda: False, focus_game=Mock()),
+                    'src.offline': None, 'ok.device.capture_methods.windows_graphics': None,
+                }
+                with (patch.dict(sys.modules, modules),
+                      patch.object(agent, 'ctypes', Mock(windll=Mock(user32=user32))),
+                      patch.object(launcher, 'game_running', side_effect=[False, True]),
+                      patch.object(launcher, 'launcher_path') as locate,
+                      patch.object(launcher.time, 'sleep')):
+                    launcher.start_game()
+                locate.assert_not_called()
+                mouse.SetCursorPos.assert_called_once_with((200, 125))
+                self.assertEqual([c.args[0] for c in user32.mouse_event.call_args_list], [] if changed else [2, 4])
+
+    def test_cli_refuses_simultaneous_cn_and_global_launchers(self):
+        from src import launcher
+
+        self.show(own_label(), GLOBAL_EXE, title='白银之城Global')
+        self.world.add(501, NATIVE_EXE)
+        with patch.object(launcher, '_cn_launcher_control') as cn:
+            with self.assertRaisesRegex(RuntimeError, '唯一'):
+                launcher._launcher_control()
+            cn.assert_not_called()
+
+    def test_saved_taptap_client_rejects_global_launcher(self):
+        self.manager.config['pc_full_path'] = self.game_path
+        self.show(own_label(), GLOBAL_EXE, title='白银之城Global')
+        self.assert_no_click('安装目录不符')
+        self.assertEqual(self.opened, [])
+
+    def test_other_client_during_global_cold_start_does_not_bind(self):
+        self.world.exe(GLOBAL_EXE)
+        self.manager.config['pc_full_path'] = str(self.world.exe(
+            'SilverPalaceLauncherGlobal/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE))
+        self.on_open = lambda: setattr(self.world, 'game_window', True)
+        self.assertFalse(self.start())
+        self.assertIn('安装目录不符', self.error())
+        self.assertEqual(self.approved, [])
+
     def test_no_saved_path_taptap_opens_the_launcher_late(self):
         for make in (own_label, child_label):
             with self.subTest(make.__name__):
@@ -283,8 +353,7 @@ class HandoverTest(LauncherCase):
         self.assertEqual(self.opened, [game_start.TAPTAP_URL])
 
     def test_open_launcher_is_used_without_launching_anything(self):
-        for exe in (TAPTAP_EXE, NATIVE_EXE, 'Elsewhere/Launcher.exe',
-                    'SilverPalaceLauncherCN/1.2.8.0/SilverPalaceLauncherCN.exe'):
+        for exe in (TAPTAP_EXE, NATIVE_EXE, 'Elsewhere/Launcher.exe', versioned_launcher(NATIVE_EXE)):
             with self.subTest(exe):
                 self.start_world(shortcut=False)
                 self.show(child_label(), exe)
@@ -292,14 +361,18 @@ class HandoverTest(LauncherCase):
                 self.assertEqual(self.opened, [])
 
     def test_standalone_path_opens_its_signed_launcher_once(self):
-        for make in (own_label, child_label):
-            with self.subTest(make.__name__):
+        for entry, exe, title, make in (
+                (NATIVE_EXE, NATIVE_EXE, TITLE, own_label),
+                (NATIVE_EXE, NATIVE_EXE, TITLE, child_label),
+                (GLOBAL_EXE, GLOBAL_EXE, '白银之城Global', child_label),
+                (GLOBAL_EXE, versioned_launcher(GLOBAL_EXE), '白银之城Global', child_label)):
+            with self.subTest(exe=exe, label=make.__name__):
                 self.start_world()
-                launcher = self.world.exe(NATIVE_EXE)
-                saved = self.world.exe(
-                    'SilverPalaceLauncherCN/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE)
-                self.manager.config['pc_full_path'] = str(saved)
-                self.on_open = lambda: self.at(self.desktop.now + 4, lambda: self.show(make(), NATIVE_EXE))
+                launcher = self.world.exe(entry)
+                self.game_path = str(self.world.exe(
+                    f'{Path(entry).parent.name}/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE))
+                self.manager.config['pc_full_path'] = self.desktop.path = self.game_path
+                self.on_open = lambda: self.at(self.desktop.now + 4, lambda: self.show(make(), exe, title=title))
                 self.assert_started()
                 self.assertEqual(self.opened, [str(launcher)])
 

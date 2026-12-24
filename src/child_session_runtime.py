@@ -17,7 +17,7 @@ import time
 
 from src.config import GAME_CLASS, GAME_EXE, child_selected
 from src.daily_flow.actions import default_lease_manager, refused
-from src.daily_flow.camera_turn import hotel_turn_delta
+from src.daily_flow.camera_turn import check_run, check_view_turn
 from src.daily_flow.journal import LEGACY_ESTATE_PENDING_PATH as LOCK
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT, hard_stop
 from src.estate_run import BONUS, ESC, INCOME, TARGETS, button
@@ -746,9 +746,6 @@ class ChildInputBase:
             raise RuntimeError("历练视角方向、步长或尺寸不明")
         return self._turn_relative(round(step / divisor), guard)
 
-    def hotel_turn(self, direction, guard):
-        return self._turn_relative(hotel_turn_delta(direction), guard)
-
     def _scroll_once(self, point, guard, *, training=False, ticks=1, still_list=None):
         point = client_point(point, self.size)
         with self._guarded():
@@ -843,13 +840,32 @@ class ChildInputBase:
             self._require_front(probe, check_blocked=True)
             return set(probe.get("down") or [])
 
-    def hotel_reverse_step(self, guard):
-        self._guarded_activity_keys(('s',), .12, guard, None)
+    def view_turn(self, units, guard):
+        """发一次横移转视角，约定见 LiveInput.view_turn。"""
+        check_view_turn(units, self.size)
+        x, y = self.size[0] // 2, self.size[1] // 2
+        self.point = None
+        with self._guarded():
+            guard()
+            probe = self._probe(x, y)
+            self._require_front(probe)
+            if not probe.get("point_clear"):
+                raise RuntimeError("子会话游戏画面中央被遮挡，未转动视角")
+            self._call("move_relative", dx=units, dy=0)
+            self._call("move", x=x, y=y)
+
+    def run(self, keys, seconds, guard, release_when):
+        """按住方向键跑，约定见 LiveInput.run。"""
+        check_run(keys, seconds, release_when)
+        self.point = None
+        guard()
+        self.clickable()
+        self._hold_keys(keys, seconds, guard, release_when)
 
     def activity_keys(self, keys, seconds, guard, release_when=None):
         if keys == ("space",):
             allowed = seconds in (.07, .95) or (seconds == 1.1 and release_when is not None)
-        elif keys == ("f",):
+        elif keys in (("f",), ("esc",)):
             allowed = seconds == .06 and release_when is None
         elif keys in (("a",), ("d",)):
             allowed = seconds == .12 and release_when is None

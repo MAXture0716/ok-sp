@@ -32,6 +32,7 @@ class BuildProfile:
     has_healer: bool
     has_support: bool
     active_style: str
+    complete: bool                 # 队伍里的人都认出来了
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,7 @@ def build_profile(
         has_healer=has_healer,
         has_support=has_support,
         active_style=active_style,
+        complete=bool(members) and team.complete,
     )
 
 
@@ -109,7 +111,7 @@ def score_catalyst(info: CatalystInfo, profile: BuildProfile) -> float:
         pts += 34.0
     elif info.element in profile.team_elements:
         pts += 14.0
-    elif profile.team_elements:
+    elif profile.complete:
         pts -= 12.0
 
     for tag in info.tags:
@@ -132,10 +134,10 @@ def score_privilege_card(info: PrivilegeCardInfo, profile: BuildProfile) -> floa
             pts += 90.0
         elif info.exclusive_char in profile.members:
             pts += 52.0
-        elif profile.members:
+        elif profile.complete:
             pts -= 40.0
         else:
-            # 未知队伍时不盲赌未知角色专属卡
+            # 队伍没认全时不盲赌未知角色专属卡
             pts -= 5.0
 
     if info.element:
@@ -143,7 +145,7 @@ def score_privilege_card(info: PrivilegeCardInfo, profile: BuildProfile) -> floa
             pts += 22.0
         elif info.element in profile.team_elements:
             pts += 8.0
-        elif profile.team_elements:
+        elif profile.complete:
             pts -= 10.0
 
     for tag in info.tags:

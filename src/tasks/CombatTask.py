@@ -27,7 +27,7 @@ class CombatTask(stop_outcome.StopReport, BaseTask):
                              '窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
         # 普攻、格挡、闪避默认开启；开场锁敌、无计时战斗和 Q/E 默认关闭。已保存的选择保持不变。
         self.default_config.update({ATTACK: True, OPTIONAL['parry']: True, OPTIONAL['dodge']: True,
-                                    LOCK_ONCE: False, SINGLE: False, '大招 Q': False, '技能 E': False,
+                                    combat.FINISH: False, LOCK_ONCE: False, SINGLE: False, '大招 Q': False, '技能 E': False,
                                     TIMEOUT: 300})
         self.config_type[TIMEOUT] = {'min': 10, 'max': 900}
         if type(self) is CombatTask:  # 子类改完自身设置后再排
@@ -36,7 +36,7 @@ class CombatTask(stop_outcome.StopReport, BaseTask):
     def arrange_settings(self):
         task_settings.arrange(
             self, [ATTACK, OPTIONAL['parry'], OPTIONAL['dodge']],
-            [LOCK_ONCE, SINGLE, '大招 Q', '技能 E', TIMEOUT],
+            [combat.FINISH, LOCK_ONCE, SINGLE, '大招 Q', '技能 E', TIMEOUT],
             descriptions=combat.DESCRIPTIONS, tips=combat.TIPS)
 
     def load_config(self):

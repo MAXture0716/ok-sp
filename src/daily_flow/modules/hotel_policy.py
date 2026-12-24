@@ -45,6 +45,13 @@ def priorities(task, kind):
                               if (item := exact_item(kind, name)) is not None))
 
 
+def groups(mode, track='通用'):
+    """这种策略先后看哪几组牌名。固定中间时没有偏好。"""
+    matched = TRACKS.get(track, ())
+    preferred = [name for name in _DAMAGE if name in matched] + list(matched)
+    return {OPTIONS[0]: (_SURVIVAL, preferred, _DAMAGE), OPTIONS[1]: (preferred, _DAMAGE, _SURVIVAL)}.get(mode, ())
+
+
 def candidates(kind, names, mode, *, priority=(), track='通用'):
     """返回同一优先级内可供配队策略比较的槽位，首项即未启用配队评分时的选择。"""
     if mode not in OPTIONS[:2] or kind not in KNOWN or not names or len(names) != 3:
@@ -56,10 +63,7 @@ def candidates(kind, names, mode, *, priority=(), track='通用'):
         item = exact_item(kind, name)
         if item is not None and item.name in names:
             return (names.index(item.name),)
-    matched = TRACKS.get(track, ()) if kind == '催化剂' else ()
-    preferred = [name for name in _DAMAGE if name in matched] + list(matched)
-    groups = (_SURVIVAL, preferred, _DAMAGE) if mode == OPTIONS[0] else (preferred, _DAMAGE, _SURVIVAL)
-    for group in groups:
+    for group in groups(mode, track if kind == '催化剂' else ''):
         slots = tuple(dict.fromkeys(names.index(name) for name in group if name in names))
         if slots:
             return slots

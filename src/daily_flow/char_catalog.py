@@ -50,7 +50,7 @@ CHARACTERS: tuple[CharacterInfo, ...] = (
     ),
     CharacterInfo(
         slug='cinderella', zh_name='灰姑娘', en_name='Cinderella',
-        aliases=('灰姑娘', 'cinderella'),
+        aliases=('灰姑娘', '厄什栗', 'cinderella'),
         rarity=5, element='ignis', element_zh='燃烧', char_class='outlaw', class_zh='凶手',
         role='striker', combat_style='战技输出',
         hotel_tags=('高频', '直伤', '真伤'),

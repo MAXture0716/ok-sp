@@ -4,6 +4,11 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+try:
+    import cv2
+except ModuleNotFoundError:
+    cv2 = None
+
 from src.daily_flow.modules import activity_nav as nav
 
 
@@ -81,6 +86,64 @@ class NavigationTests(unittest.TestCase):
         native,status = self.run_steps('riding',[('course',(1490,990))]*2)
         self.assertIn('位置异常',status)
         native.click_client.assert_not_called()
+
+
+@unittest.skipIf(cv2 is None, '需要 opencv')
+class BrightSkyTests(unittest.TestCase):
+    """天空太亮时左上角整块 H 模板没过线。画面用仓库内模板合成，不含游戏截图。"""
+
+    def start_from_world(self, border):
+        """用真的 run_activity 走到第一次操作。整块模板一律当作没过线，只看补充核对。"""
+        from pathlib import Path
+        from types import SimpleNamespace as NS
+        from src.daily_flow.activities import run_activity
+        path = next((Path(__file__).resolve().parents[1]/'assets'/'templates').glob('sp_auto_hud_h_1920x1080_*.png'))
+        key = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+        frame = np.full((1080, 1920, 3), 60, np.uint8)
+        if border is not None:
+            h, w = key.shape[:2]
+            frame[41:41+h, 322:322+w] = border
+            frame[44:38+h, 325:319+w] = key[3:-3, 3:-3]
+        seen, answers = {'sp_auto_hud_tab': (1842, 1038), 'sp_auto_hud_alt': (1838, 104)}, []
+
+        class Player:
+            def step(self, frame, task, hit):
+                answers.append((hit('hud_h', 310, 25, 365, 88, threshold=.84), hit('menu_anchor', 250, 255, 475, 355)))
+                return {'page': 'unknown'}
+
+        window, task = NS(hwnd=1), Mock()
+        features = NS(check_size=lambda frame: True, feature_exists=lambda name: True,
+                      feature_dict={'sp_auto_hud_h': NS(mat=key)})
+        task.executor = NS(method=NS(hwnd_window=window), feature_set=features, _last_frame_time=0)
+        task.config = {'总超时（秒）': 60, '末关额外次数': 0, '当前关为末关': False, '通关后进入下一关': False, '领取次数': 0}
+        task.ocr.return_value = []
+
+        def next_frame():
+            task.executor._last_frame_time += 1
+            if task.executor._last_frame_time > 6:
+                raise StopIteration
+            return frame.copy()
+
+        task.next_frame = next_frame
+        native = Mock(hwnd_window=window, target=1, size=(1920, 1080))
+        match = lambda frame, features, spec, *a, **k: seen.get(spec.name)
+        with patch('src.daily_flow.activities.unique_hit', match), patch('src.daily_flow.modules.pc_ui.unique_hit', match):
+            with self.assertRaises(StopIteration):
+                run_activity(task, native, NS(assert_valid=Mock()), NS(assert_clear=Mock()), 'coffee', Player, ())
+        return native, answers
+
+    def test_world_opens_the_menu_once_when_only_the_key_is_readable(self):
+        native, answers = self.start_from_world(border=255)
+        native.send_reward_esc.assert_called_once()
+        point, other = answers[0]
+        self.assertTrue(310 <= point[0] < 365 and 25 <= point[1] < 88 and all(type(v) is int for v in point))
+        self.assertIsNone(other)    # 只补 H，其他模板没过线照旧算没有
+
+    def test_page_without_the_key_never_gets_input(self):
+        native, answers = self.start_from_world(border=None)
+        native.send_reward_esc.assert_not_called()
+        native.click_client.assert_not_called()
+        self.assertEqual(set(answers), {(None, None)})
 
 
 class CoffeeAlignScenarioTests(unittest.TestCase):

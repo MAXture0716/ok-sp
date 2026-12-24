@@ -174,10 +174,10 @@ class HotelRosterTests(unittest.TestCase):
             patch.object(hotel_roster, '_read', side_effect=lambda _f, _t, *box: self.ocr_map.get(box, ()))
         )
 
-    def test_roster_is_opt_in_and_missing_avatars_are_reported(self):
+    def test_roster_can_be_off_and_a_typed_lineup_needs_avatars(self):
         frame = _make_roster_frame(self.recog, self.roster_slugs, focused=0)
         self.assertIsNone(hotel_roster.roster_action(frame, self.task, recognizer=self.recog))
-        self.task.config[hotel_roster.CFG_AUTO_ROSTER] = True
+        self.task.config.update({hotel_roster.CFG_AUTO_ROSTER: True, hotel_roster.CFG_LINEUP: '灰姑娘,汀思黎'})
         decision = hotel_roster.roster_action(frame, self.task, recognizer=SimpleNamespace(avatars={}))
         self.assertEqual(decision.status, 'unavailable')
         self.assertIsNone(decision.action)
@@ -301,7 +301,6 @@ class HotelSmartSouvenirAndFlowIntegrationTests(unittest.TestCase):
             hotel_scroll=lambda guard, n, v: 0,
             click_client=lambda label, pt, guard: (guard(), actions.append(label)),
             activity_keys=lambda keys, sec, guard, release_when=None: actions.append(keys[0]),
-            hotel_turn=lambda d, guard: 'turned',
         )
         lease = SimpleNamespace(assert_valid=lambda: None)
         journal = SimpleNamespace(assert_clear=lambda: None)

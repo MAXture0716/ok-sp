@@ -433,19 +433,89 @@ class HotelTests(RunCase):
             ('已尝试进入希尔伯特旅馆（重试 3/3），未核实加载完成或旅馆大厅，已停止按键。', '等待超时'),
             ('当前显示难度 II，与目标难度 III 不符，已停止。', '识别冲突'), ('房号或总数与已确认进度不符，未继续输入。', '识别冲突'),
             ('未确认辉煌岁月难度 III。请从旅馆大厅或显示房间进度和难度的页面启动。', '页面未识别'),
-            ('未找到旅馆的新提示。', '原因未确定'), (RuntimeError('旅馆任务达到总超时'), '等待超时')]
+            ('难度 III 还没有配队，「旅馆自动选人」又是关着的。', '未提交'),
+            ('未找到旅馆的新提示。', '原因未确定'), (RuntimeError('旅馆任务达到总超时'), '等待超时'),
+            ('已点击退房结算页退出，住宿激励已领取 2 次，未重新挑战。', '已结束'),
+            ('已点击退房结算页退出，住宿激励已领取 1 次，未重新挑战。精力 11 不够单倍领取的 60，未领取住宿激励。', '已结束'),
+            ('住宿激励的倍率、费用或精力没有核对上，未领取，请手动处理', '未提交'),
+            ('点领取前弹窗、费用或精力一直在变，没有点击，未领取，请手动处理', '未提交'),
+            ('精力 19 不够单倍领取的 60，未领取住宿激励', '未提交'),
+            ('没有走到开启战斗的沙漏旁，已停在本局。', '运行停止'),
+            ('没有走到住宿激励宝箱旁，未领奖，已停在本局。', '运行停止'), ('没有走到退房离店旁，已停在末房。', '运行停止'),
+            ('换了几个地方环视，都没看到门标，已停下', '页面未识别'), ('走向门超过 60 秒，已停下', '等待超时'),
+            ('几次走过门口仍在原来的房间，已停下。', '运行停止'), ('在门口试了几次都没走进去，已停下', '运行停止'),
+            ('绕了 15 次仍被挡住，离门还有 6 米，已停下', '运行停止'),
+            ('已点击退出结算，未确认回到旅馆或大世界，本局不计入完成。', '等待超时')]
         for value, kind in cases:
             with self.subTest(str(value)[:24]):
                 self.assertIn(f'｜{kind}：', self.outcome(value))
         self.assertIn('（重试 3/3 次）', self.outcome(cases[7][0]))
 
+    def test_next_round_starts_only_after_a_complete_one(self):
+        full, broken = '四层速刷完成：已按设置处理奖励并退出结算页。', '没有走到住宿激励宝箱旁，未领奖，已停在本局。'
+        room = (5, 12)
+        rounds = {'胜利并领奖': dict(won={room}, claimed={room: 60}, left=True), '关闭领奖': dict(won={room}, skipped={room}, left=True),
+                  '没打赢': dict(left=True), '没领到': dict(won={room}, left=True), '没确认退出': dict(won={room}, claimed={room: 60})}
+        module = importlib.import_module('src.tasks.HotelTask')
+        for name, state in rounds.items():
+            with self.subTest(name):
+                task = self.task = self.make('HotelTask', **{module.CFG_RUN_COUNT: 3})
+                self.bind(task, NS(hwnd_window=self.window), NS())
+                task.sleep, played = lambda n: None, []
+                done = name in ('胜利并领奖', '关闭领奖')
+
+                def run(task, native, lease, journal, receipt):
+                    played.append(receipt)
+                    vars(receipt).update(state)
+                    return full if done else broken
+                with patch.object(module, 'run_hotel', run):
+                    line = self.finish(task)
+                self.assertEqual(len(played), 3 if done else 1)
+                self.assertIn('已完成 3/3 轮旅馆' if done else '没有走到住宿激励宝箱旁', line)
+
+    def test_unclear_reward_names_the_record_and_never_starts_another_round(self):
+        from src.daily_flow.modules import hotel_reward
+        module = importlib.import_module('src.tasks.HotelTask')
+        task = self.task = self.make('HotelTask', **{module.CFG_RUN_COUNT: 3, '自动领取宝箱奖励': True})
+        clicks = []
+        self.bind(task, NS(hwnd_window=self.window, click_client=lambda *a: clicks.append(a)), NS())
+        task.sleep = lambda n: None
+
+        def run(task, native, lease, journal, receipt):
+            return hotel_reward.claim_once(task, native, journal, lambda: None, lambda: None)
+        with patch.object(module, 'run_hotel', run), \
+             patch.object(hotel_reward, 'read_offer', return_value=hotel_reward.Offer(79, 60, (1007, 760))), \
+             patch.object(hotel_reward, 'energy', return_value=79):
+            line = self.finish(task, RuntimeError)
+        self.assertEqual(len(clicks), 1)
+        self.assertIn('住宿激励', line)
+        self.assertIn('领奖已点击，未核验结果', line)
+        self.assertEqual(self.shown[-1].record, 'daily-pending.json')
+
+    def test_claim_that_was_not_clicked_is_not_reported_later(self):
+        """按下前弹窗变了，记录已撤回；接着因别的原因停下，不能说还有一笔领奖没核对。"""
+        from src.daily_flow.modules import hotel_reward
+        module = importlib.import_module('src.tasks.HotelTask')
+        task = self.task = self.make('HotelTask', **{module.CFG_RUN_COUNT: 3, '自动领取宝箱奖励': True})
+        point = (1007, 760)
+        self.bind(task, NS(hwnd_window=self.window, point=point, click_client=lambda label, at, guard: guard()), NS())
+        task.sleep = lambda n: None
+        offer = hotel_reward.Offer(79, 60, point)
+        with patch.object(module, 'run_hotel', lambda task, native, lease, journal, receipt: hotel_reward.claim_once(
+                task, native, journal, lambda: None, lambda: None)), \
+             patch.object(hotel_reward, 'read_offer', side_effect=[offer]*3 + [None, RuntimeError('旅馆任务达到总超时')]):
+            line = self.finish(task, RuntimeError)
+        self.assertIn('等待超时', line)
+        self.assertNotIn('住宿激励', line)
+        self.assertFalse(self.shown[-1].record)
+
     def test_evidence_row_is_redacted_before_the_details(self):
-        evidence = '门标坐标未更新；确认房号=(1, 10)，锁定门=战斗@(960,500)；'
+        evidence = '没读到选门提示，直接找门；确认房号=(1, 10)，本帧=(1, 10)；'
         for secret in SECRETS:
             with self.subTest(secret):
                 self.shown.clear()
-                self.outcome('未确认换房进度，已停止移动。', {'旅馆停止前证据': evidence + secret, '旅馆重试': '登记 2/3'})
-                self.assertIn('停止前证据：门标坐标未更新', self.shown[0].detail)
+                self.outcome('换了几个地方环视，都没看到门标，已停下', {'旅馆停止前证据': evidence + secret, '旅馆重试': '登记 2/3'})
+                self.assertIn('停止前证据：没读到选门提示', self.shown[0].detail)
                 self.assertIn('旅馆重试：登记 2/3', self.shown[0].detail)
                 self.assert_safe(self.task)
 
@@ -1066,7 +1136,7 @@ class KnownTextTests(unittest.TestCase):
         'daily_flow/modules/activity_nav.py': ('navigate',), 'daily_flow/modules/coffee_nav.py': ('check',),
         'daily_flow/modules/combat.py': ('run_combat',), 'daily_flow/modules/hotel.py': ('stop_reason',),
         'daily_flow/modules/hotel_special.py': ('stop_reason',), 'daily_flow/modules/hotel_entry.py': (),
-        'daily_flow/modules/hotel_difficulty.py': (), 'daily_flow/modules/hotel_door.py': (),
+        'daily_flow/modules/hotel_difficulty.py': (), 'daily_flow/modules/hotel_door.py': (), 'daily_flow/modules/hotel_walk.py': (),
         'daily_flow/modules/training_run.py': ('execute', 'run_rounds', 'run_training'),
         'daily_flow/modules/training_queue.py': (), 'daily_flow/modules/training_nav.py': (),
         'daily_flow/modules/training_return.py': (), 'daily_flow/modules/training_reward_search.py': (),
@@ -1077,6 +1147,9 @@ class KnownTextTests(unittest.TestCase):
     # 已逐条看过、不归类的文字。值为样例时表示原文由变量拼成，样例必须能归类；值为说明时按「原因未确定：原句」显示。
     GUARD, OTHER, DOUBT, RECEIPT = '程序内部防护，正常不会出现', '七个手动任务走不到', '由类型或记录判断', '由历练回执判断'
     REVIEWED = {
+        '换了几个地方环视，都没看到要找的标记，已停下': '旅馆流程换成「没有走到…旁」再显示',
+        '画面换了，没有走到要去的东西旁边，已停下': '同上',
+        '走了 … 秒还没有出现 F 提示，已停下': '同上',
         '…：「…」后未确认活动画面，已停止…': ['新回合未就绪：「回合开始」后未确认活动画面，已停止',
                                 '当前选牌失败：「选择第1张」后未确认活动画面，已停止（缺少：弃牌按钮字样）'],
         '…，未点击，停止操作': ['新手牌已确认，但抬起的牌不是本程序所选，未点击，停止操作',

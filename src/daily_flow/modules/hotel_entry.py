@@ -3,13 +3,18 @@ from math import isfinite
 import re
 from unicodedata import normalize
 
+from src.daily_flow import battle_mode
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.modules import hotel_difficulty as difficulty
+from src.daily_flow.modules.training_reward_vision import f_prompt, hud_key
 
 HOTEL = '希尔伯特旅馆'
 LAYER = '辉煌岁月层级'
 TODO_TITLE = '待办事项'
+NO_TEAM = '配置阵容·难度'  # 目标档位还没配队
+LEAVE_PAGE = '关掉当前页面', 'esc'
 _TODO_SIBLINGS = ('城中漫游', '历练', '假想实验', '作战范式')
+TAB_TEXT_WIDTH = 138  # 页签上「希尔伯特旅馆」六个字的宽度
 
 
 def _text(frame, task, box):
@@ -68,10 +73,9 @@ def _todo_header(frame, task):
     return True, sub
 
 
-def _is_sibling_tab(name):
-    if name in _TODO_SIBLINGS:
-        return True
-    return any(name.endswith(sib) and len(name) <= len(sib) + 2 for sib in _TODO_SIBLINGS)
+def _is_tab(name, *tabs):
+    """页签文字；左边的小图标有时会被读成一两个字，粘在前面。"""
+    return any(name.endswith(tab) and len(name) <= len(tab) + 2 for tab in tabs)
 
 
 def _find_todo_hotel_tab(frame, task):
@@ -82,9 +86,10 @@ def _find_todo_hotel_tab(frame, task):
     for name, (cx, cy), bbox in words:
         if not (280 <= cx <= 1640 and 200 <= cy <= 268):
             continue
-        if name == HOTEL:
-            hotel_tabs.append(((cx, cy), bbox))
-        elif _is_sibling_tab(name):
+        if _is_tab(name, HOTEL):
+            # 图标读没读进来，文字框的左边会差四十像素，右边不变。
+            hotel_tabs.append(((bbox[2] - TAB_TEXT_WIDTH // 2, cy), bbox))
+        elif _is_tab(name, *_TODO_SIBLINGS):
             siblings.add(name)
     if len(hotel_tabs) == 1 and siblings:
         return hotel_tabs[0]
@@ -198,7 +203,9 @@ def _registration(frame, task):
     wanted = difficulty.target(getattr(task, 'config', {}), highest)
     if not wanted or _text(frame,task,(1430,97,1650,138)) != LAYER:
         return None
-    if _text(frame,task,(1539,953,1742,1026)) != '登记入住':
+    button = _text(frame,task,(1539,953,1742,1026))
+    # 退出一局后默认选中最高档，那一档还没配队时按钮是「配置阵容」。
+    if button not in ('登记入住', '配置阵容'):
         return None
     if wanted != selected:
         # 点击徽章内侧，避开难度文字与选中光带。
@@ -219,11 +226,30 @@ def _registration(frame, task):
         wing = frame[970:1006,x:x+65,:3]
         if (wing.min(axis=2) > 116).mean() < .70 or wing[:,:,1].mean() < 160:
             return None
-    return '登记入住难度' + wanted, (1518, 988)
+    return ('登记入住难度' if button == '登记入住' else NO_TEAM) + wanted, (1518, 988)
+
+
+def _features(task):
+    return getattr(getattr(task, 'executor', None), 'feature_set', None)
+
+
+def page_open(frame, task):
+    """停在别的页面上：地图、背包、邮件这些全屏页和公告弹窗都有同一个金色的「✕」，按 Esc 退一层。
+
+    只比金色（红减蓝），底色深浅都一样：实测 20 个页面在 4K、2K、1K 下都在 0.86 以上，没有「✕」的画面最高 0.56。"""
+    features, name = _features(task), 'sp_auto_settings_close'
+    if getattr(frame, 'shape', ())[:2] != (1080, 1920) or not features or not features.feature_exists(name):
+        return False  # 模板用到才加载，feature_exists 会先去加载
+    import cv2
+    page, mark = (cv2.subtract(image[:, :, 2], image[:, :, 0])
+                  for image in (frame[15:420, 1000:1910], features.feature_dict[name].mat))
+    return float(cv2.matchTemplate(page, mark, cv2.TM_CCOEFF_NORMED).max()) >= .80
 
 
 def _prompt_key_f(frame, task, expected_label):
-    """核对交互提示按键为 F；孤立 F 偶发漏读时仅用完整交互条精确补证，冲突键绝不放行。"""
+    """核对交互提示按键为 F：先认键帽图案，没认出再读字；漏读时仅用完整交互条精确补证，冲突键绝不放行。"""
+    if f_prompt(frame):
+        return True
     key = _text(frame, task, (913, 533, 983, 599))
     if key:
         return key == 'F'
@@ -237,7 +263,10 @@ def entry_action(frame, task, hit):
     header = _text(frame,task,(100,29,297,98))
     if HOTEL in header and TODO_TITLE not in header:
         if LAYER in header:
-            return _registration(frame, task)
+            reg = _registration(frame, task)
+            if reg is not None:
+                return reg
+            return renew_action(frame, task)
         if (_text(frame,task,(1115,947,1350,1011)) == LAYER
                 and '每周报酬' in _text(frame,task,(72,285,235,356))):
             return '选择辉煌岁月层级', (1235,981)
@@ -263,11 +292,22 @@ def entry_action(frame, task, hit):
     if todo_pos is not None:
         return '打开待办事项', todo_pos
 
-    if (hit('hud_h',310,25,365,88,threshold=.84)
-            and (hit('hud_tab',1780,1008,1895,1069,threshold=.84)
-                 or hit('hud_j',38,134,108,220,threshold=.81))):
+    # 左上、右下（或左侧）、右上三处都认到才算大世界，和日常检查战斗设置同一套核对。
+    if (battle_mode.classify(hit, lambda: hud_key(frame, _features(task))) or ('',))[0] == 'world':
         return '打开主菜单', 'esc'
     return None
+
+
+def outside_run(frame, task, hit):
+    """已不在这一局里：旅馆大厅、登记页或大世界、主菜单。能「续订客房」的登记页只是保留了进度，不算。"""
+    if getattr(frame, 'shape', ())[:2] != (1080, 1920):
+        return False
+    header = _text(frame, task, (100,29,297,98))
+    if HOTEL in header and LAYER in header and TODO_TITLE not in header:
+        return (_text(frame, task, (1430,97,1650,138)) == LAYER
+                and _text(frame, task, (1539,953,1742,1026)) in ('登记入住', '配置阵容'))
+    action = entry_action(frame, task, hit)
+    return bool(action and action[0] in ('选择辉煌岁月层级', '打开主菜单', '打开待办事项'))
 
 
 def room_start(frame, task):
@@ -277,3 +317,51 @@ def room_start(frame, task):
         return False
     # 红毯上孤立的 F 常被 OCR 丢弃。仅在漏读时用完整交互条补证，冲突键不放行。
     return _prompt_key_f(frame, task, '开启战斗')
+
+
+def start_waiting(frame, task):
+    """这间要走到沙漏旁按 F 才开打，现在还没有 F 提示。"""
+    return (getattr(frame, 'shape', ())[:2] == (1080, 1920)
+            and _text(frame, task, (72,287,365,328)) == '与目标交互后开启战斗'
+            and not _text(frame, task, (913,533,983,599)) and not _text(frame, task, (1050,537,1300,590)))
+
+
+def renew_action(frame, task, expected=None) -> tuple[str, tuple[int, int]] | None:
+    """保留进度后的旅馆登记页，严格核对「续订客房」亮金按钮后再点击重进。"""
+    shape = getattr(frame, 'shape', ())
+    if (len(shape) != 3 or shape[:2] != (1080, 1920) or shape[2] < 3
+            or not callable(getattr(task, 'ocr', None))):
+        return None
+    header = _text(frame, task, (100, 29, 297, 98))
+    if HOTEL not in header or LAYER not in header:
+        return None
+    if _text(frame, task, (1430, 97, 1650, 138)) != LAYER:
+        return None
+    if expected:
+        title = _text(frame, task, (1430, 132, 1565, 174))
+        if title in ('', '难度'):
+            title = _text(frame, task, (1428, 134, 1530, 176))
+        if not difficulty.title_matches(frame, title, expected):
+            return None
+    if _text(frame, task, (1635, 953, 1850, 1026)) != '续订客房':
+        return None
+    # 左侧「终止并结算」是深底；只允许点击右侧两翼均亮金的「续订客房」。
+    if frame[972:1004, 1520:1580, :3].min(axis=2).mean() > 110:
+        return None
+    for x0, x1 in ((1648, 1688), (1792, 1832)):
+        wing = frame[972:1004, x0:x1, :3]
+        if wing.min(axis=2).mean() < 115 or wing[:, :, 1].mean() < 155:
+            return None
+    return '续订客房', (1742, 988)
+
+
+def renew_tier(frame, task) -> str | None:
+    """读取续订客房界面当前锁定的难度档位，要求高亮槽与右侧标题一致。"""
+    slots = difficulty.read_slots(frame)
+    if not slots:
+        return None
+    selected, _ = slots
+    title = _text(frame, task, (1430, 132, 1565, 174))
+    if title in ('', '难度'):
+        title = _text(frame, task, (1428, 134, 1530, 176))
+    return selected if difficulty.title_matches(frame, title, selected) else None

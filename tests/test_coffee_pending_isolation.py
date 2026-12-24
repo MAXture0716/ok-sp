@@ -279,7 +279,7 @@ class CoffeePendingIsolationTests(unittest.TestCase):
 
         stream = iter([ready, ready, ready, paid, paid])
         spent = coffee_reward.claim_once(task, native, NS(assert_valid=Mock()),
-                                         journal, lambda: next(stream, None), guard, 20)
+                                         journal, lambda why=None: next(stream, None), guard, 20)
         self.assertEqual(spent, 20)
         native.click_client.assert_called_once()
         self.assertEqual(sleeps.count(2.0), 2)

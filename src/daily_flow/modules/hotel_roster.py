@@ -3,28 +3,34 @@
 职责边界：
 - 仅分析 1920×1080 归一化画面并给出下一步单步操作 `(label, (x, y))` 或核验完成的 `TeamState`，
   不直接发送键鼠输入，也不做任何战斗切人操作。
-- 把指定或策略选出的 1~4 号位角色准确放进底部 4 个槽位（1 号为主控，2~4 号为协战），
+- 开启自动选人后由 `pick_step` 配队：主控灰姑娘，再配击破、生存、辅助各一名。只读文字认人，规则在 hotel_lineup。
+- 填了「旅馆目标阵容」时由 `plan_roster_step` 按头像把指定的 1~4 号位放进底部 4 个槽位（1 号为主控），
   若发现槽位错位、顺序不符或存在未知占位，优先点击清空按钮后按 1→4 顺序逐槽填入并逐帧核验。
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
+from time import monotonic
 from typing import Iterable
 
 import numpy as np
 
 from src.daily_flow.char_catalog import BY_SLUG, ELEMENT_ZH, resolve_character
 from src.daily_flow.char_recog import (
+    _LEVEL_RE,
     HOTEL_CLEAR_BUTTON,
     HOTEL_REGISTER_BUTTON,
     HOTEL_SLOT_CENTERS,
+    ROSTER_COLS,
+    ROSTER_ROWS,
     CharacterRecognizer,
     RosterCard,
     SlotState,
     TeamState,
     select_lineup,
 )
+from src.daily_flow.modules import hotel_lineup
 from src.daily_flow.ocr import read_region_words as _read
 from src.resolution import normalize_frame
 
@@ -73,7 +79,7 @@ def configure(task) -> None:
     task.config_type[CFG_ELEMENT] = {'type': 'drop_down', 'options': list(_ELEMENT_CHOICES)}
     task.config_type[CFG_STYLE] = {'type': 'drop_down', 'options': list(_STYLE_CHOICES)}
     if hasattr(task, 'config_description'):
-        task.config_description[CFG_AUTO_ROSTER] = '实验功能，默认关闭。若缺少角色头像模板，请手动选人。'
+        task.config_description[CFG_AUTO_ROSTER] = '默认关闭。没配过队时自动选：主控灰姑娘，队友看练度和优先级。'
         task.config_description[CFG_LINEUP] = (
             '按 1~4 号位顺序填写角色名（逗号分隔，如：灰姑娘,汀思黎,馨西亚二世,法索）；留空则自动选人。'
         )
@@ -344,6 +350,198 @@ def plan_roster_step(
     )
 
 
+# ---- 自动配队 ----
+# 卡片上没有名字，只有「Lv.50」；点一下卡片就上阵，名字和标签写在右边。所以先读全部等级，再只点用得上的卡，
+# 点完看名字认人，点错的再点一次取下。登记页右下的头像和这里的头像都不用来认人。
+CARD_BADGE = 106, 0, 132, 24       # 相对卡片左上角：上阵后右上有白色「−」
+CARD_LEVEL = 18, 118, 114, 154     # 相对卡片左上角：下面的「Lv.50」
+ROLE_BOX = 690, 118, 830, 158      # 「主控角色」「协战角色」，点过卡片才有
+LEAD_NAME = 1120, 540, 1460, 610
+PARTNER_NAME = 848, 604, 1090, 650
+PARTNER_TAGS = 1180, 352, 1500, 394
+ADVISED = 1780, 182, 1880, 214     # 登记页「推荐队伍等级」那一行的「等级40」
+STUCK_SECONDS = 20  # 没反应的点击，旅馆流程隔 2 秒补点，最多 3 次；补完还留了一倍的时间
+
+
+class Picks:
+    """这一次配队看到的东西。卡位是 (行, 列)，打开选人页后顺序不变。"""
+    def __init__(self, advised=None):
+        self.advised = advised
+        self.levels = {}  # 卡位 → 等级，按页面顺序
+        self.order = []   # 找灰姑娘时先点谁
+        self.known = {}   # 点开看过的：卡位 → (名字, 标签)；只在主控位看过的没有协战标签，是 None
+        self.slots = {}   # 已上阵的：卡位 → 编队槽 0..3
+        self._last = None, None, None
+        self.seen, self.moved = set(), 0.  # 到过的样子，和上次出现新样子的时间
+
+    def stuck(self, slots):
+        """认出的人和编队变成没见过的样子才算进展：点了没反应、一直看不清、来回点同几步，都不算。"""
+        now, state = monotonic(), (bool(self.levels), frozenset(self.known), frozenset(self.slots.items()), slots)
+        if state not in self.seen:
+            self.seen.add(state)
+            self.moved = now
+        return now - self.moved > STUCK_SECONDS
+
+    def twice(self, frame, what, value):
+        """在两张不同的画面上连着读到一样的才算数。"""
+        seen, old, before = self._last
+        self._last = frame, what, value
+        return seen is not frame and (old, before) == (what, value)
+
+    def person(self, cell):
+        name, tags = self.known.get(cell, ('', None))
+        if tags is None and not hotel_lineup.listed(name):
+            return hotel_lineup.Person(self.levels[cell], '?')
+        return hotel_lineup.person(name, self.levels[cell], tags or ())
+
+    def slug(self, cell):
+        info = resolve_character(self.known.get(cell, ('',))[0])
+        return info.slug if info else None
+
+    def seat(self, worn, filled):
+        """对上谁在几号槽。取下一个人后，不管后面的人往不往前补，先后次序都不变。"""
+        taken = [i for i, full in enumerate(filled) if full]
+        old = sorted((c for c in worn if c in self.slots), key=self.slots.get)
+        new = [c for c in worn if c not in self.slots]
+        if new:
+            free = [i for i in taken if i not in self.slots.values()]
+            if len(new) > 1 or len(free) != 1:
+                return False
+            self.slots = {c: self.slots[c] for c in old} | {new[0]: free[0]}
+        else:
+            self.slots = dict(zip(old, taken))
+        return True
+
+
+def start_picking(frame, task) -> None:
+    """在登记页点「配置阵容」时调用：记下推荐队伍等级，重新开始配队。"""
+    found = re.search(r'\d{1,3}', _text(frame, task, ADVISED)) if frame is not None else None
+    task._hotel_picks = Picks(int(found.group()) if found else None)
+
+
+def _corner(cell):
+    return ROSTER_COLS[cell[1]], ROSTER_ROWS[cell[0]]
+
+
+def _at(cell, box):
+    x, y = _corner(cell)
+    return x + box[0], y + box[1], x + box[2], y + box[3]
+
+
+def _worn(img, cell) -> bool:
+    x, y, r, b = _at(cell, CARD_BADGE)
+    return float((img[y:b, x:r].min(axis=2) > 200).mean()) > .4  # 实测有「−」.77 以上，没有 0
+
+
+def _stand_in(picks, cfg):
+    """列表里没有灰姑娘：主控按原来的打分选，看定位、等级、偏好属性和流派。"""
+    cards = []
+    for cell in picks.levels:
+        info = BY_SLUG.get(picks.slug(cell) or '')
+        if info:
+            x, y = _corner(cell)
+            cards.append(RosterCard(*cell, info.slug, info.zh_name, info.element, (x + 66, y + 63),
+                                    (x, y, x + 132, y + 126), 1., 0., 1., picks.levels[cell]))
+    best = select_lineup(cards, preferred_element=parse_element_pref(cfg.get(CFG_ELEMENT)),
+                         preferred_tags=parse_style_pref(cfg.get(CFG_STYLE)), size=1)
+    return (best[0].row, best[0].col) if best else max(picks.levels, key=picks.levels.get)
+
+
+def pick_step(frame, task, recognizer: CharacterRecognizer, *, auto_register: bool = True) -> RosterDecision:
+    """没配过队时一步一步配好：主控灰姑娘，再配击破、生存、辅助各一名，见 hotel_lineup。"""
+    img = _norm_frame(frame)
+    if img is None or not is_roster_page(img, task):
+        return RosterDecision(False, 'not_roster_page', None, reason='非选人页面')
+
+    def wait(reason):
+        return RosterDecision(True, 'blocked', None, reason=reason)
+
+    def click(status, label, point, reason):
+        return RosterDecision(True, status, (label, point), reason=reason)
+
+    def card(cell, label, reason):
+        x, y = _corner(cell)
+        return click('select_card', f'{label}（第{cell[0] + 1}排第{cell[1] + 1}个）', (x + 66, y + 63), reason)
+
+    def submit(team, reason):
+        if auto_register and register_button_ready(img, task):
+            return RosterDecision(True, 'register', ('选人登记入住', HOTEL_REGISTER_BUTTON), team=team, reason=reason)
+        return RosterDecision(True, 'ready', None, team=team,
+                              reason=reason + ('，等「登记入住」亮起' if auto_register else '（未启用自动登记）'))
+
+    picks = task._hotel_picks
+    clear = click('clear_slots', '清空编队', HOTEL_CLEAR_BUTTON, '编队里有不完整或认不准的人，清空后重新选')
+    filled = [not CharacterRecognizer._is_empty_plus_slot(img[y - 46:y + 46, x - 46:x + 46])
+              for x, y in HOTEL_SLOT_CENTERS]
+    if not picks.levels:  # 还没动过手，槽里的人是玩家自己放的
+        levels = {}
+        for cell in ((r, c) for r in range(len(ROSTER_ROWS)) for c in range(len(ROSTER_COLS))):
+            found = _LEVEL_RE.search(_text(img, task, _at(cell, CARD_LEVEL)))
+            if found:
+                levels[cell] = int(found.group(1))
+        # 刚打开时编队槽从右边滑进来，停稳前空槽会看成有人；等级和槽都连着两眼一样，才说得准。
+        if len(levels) < 2 or not picks.twice(frame, 'levels', (filled, levels)):
+            return wait(f'正在读角色等级，读到 {len(levels)} 个')
+        if all(filled):
+            return submit(recognizer.recognize_heads(img, HOTEL_SLOT_CENTERS, 'hotel_slots'), '已经配好四个人，不改动')
+        if any(filled):
+            return clear
+        picks.levels = levels
+        cells = list(levels)
+        picks.order = [cells[i] for i in recognizer.rank_cards(img, hotel_lineup.LEAD, [_corner(c) for c in cells])]
+
+    worn = [cell for cell in picks.levels if _worn(img, cell)]
+    if len(worn) != sum(filled):
+        return wait('编队和角色列表还对不上，等画面稳定')
+    if worn and not filled[0] or not picks.seat(worn, filled):
+        return clear
+
+    for cell in worn:  # 刚点上去的人，看右边写的是谁
+        leads = picks.slots[cell] == 0
+        if cell in picks.known if leads else picks.person(cell).kind != '?':
+            continue
+        name = _text(img, task, LEAD_NAME if leads else PARTNER_NAME)
+        tags = None if leads else _read(img, task, *PARTNER_TAGS)
+        others = {known[0] for c, known in picks.known.items() if c != cell}
+        if (_text(img, task, ROLE_BOX) != ('主控角色' if leads else '协战角色') or not name or name in others
+                or tags == () and not hotel_lineup.listed(name) or not picks.twice(frame, cell, (name, tags))):
+            return wait('正在看刚上阵的是谁')
+        picks.known[cell] = name, tags
+
+    def called(cell):
+        return f'{picks.known.get(cell, ("还不知道是谁",))[0]} Lv.{picks.levels[cell]}'
+
+    focus = detect_focused_slot(img)
+    lead = next((cell for cell, slot in picks.slots.items() if slot == 0), None)
+    her = next((cell for cell in picks.known if picks.slug(cell) == hotel_lineup.LEAD), None)
+    unseen = [cell for cell in picks.order if cell not in picks.known]
+    wanted = her or (unseen[0] if unseen else _stand_in(picks, getattr(task, 'config', None) or {}))
+    if lead is None:
+        if focus != 0:
+            return click('focus_slot', '选中1号槽位', HOTEL_SLOT_CENTERS[0], '先选主控')
+        return card(wanted, '上阵1号位', '找灰姑娘' if unseen and her is None else
+                    f'主控 {called(wanted)}' + ('' if her else '：角色列表里没有灰姑娘，按定位和等级代替'))
+    if lead != wanted:
+        return card(lead, '撤下1号位', f'{called(lead)} 不是要用的主控，取下')
+
+    people = {cell: picks.person(cell) for cell in picks.levels if cell != lead}
+    team = hotel_lineup.choose(people, hotel_lineup.trained_level(picks.advised, picks.levels[lead]))
+    extra = [cell for cell in worn if cell != lead and cell not in team]
+    rest = [cell for cell in team if cell not in worn]
+    if rest and not all(filled):
+        slot = focus if focus is not None and not filled[focus] else None
+        if slot is None:
+            slot = filled.index(False)
+            return click('focus_slot', f'选中{slot + 1}号槽位', HOTEL_SLOT_CENTERS[slot], '选中空的编队槽')
+        return card(rest[0], f'上阵{slot + 1}号位', called(rest[0]))
+    if extra:
+        return card(extra[0], f'撤下{picks.slots[extra[0]] + 1}号位', f'{called(extra[0])} 换成更合适的人')
+    seated = sorted(picks.slots, key=picks.slots.get)
+    members = tuple(picks.slug(cell) for cell in seated) + (None,) * (4 - len(seated))
+    return submit(TeamState(members[0], members, 'names', 1., complete=all(members)),
+                  '队伍配好：' + '、'.join(map(called, seated)))
+
+
 def roster_action(
     frame,
     task,
@@ -354,15 +552,25 @@ def roster_action(
     cfg = getattr(task, 'config', None) or {}
     if not cfg.get(CFG_AUTO_ROSTER, False):
         return None
-    decision = plan_roster_step(
-        frame,
-        task,
-        recognizer=recognizer,
-        desired=cfg.get(CFG_LINEUP, ''),
-        preferred_element=cfg.get(CFG_ELEMENT, '自动'),
-        preferred_tags=cfg.get(CFG_STYLE, '自动'),
-        auto_register=bool(cfg.get(CFG_AUTO_REGISTER, True)),
-    )
+    auto_register = bool(cfg.get(CFG_AUTO_REGISTER, True))
+    if getattr(task, '_hotel_picks', None) is None:
+        task._hotel_picks = Picks()
+    if parse_lineup_spec(cfg.get(CFG_LINEUP, '')):
+        decision = plan_roster_step(
+            frame,
+            task,
+            recognizer=recognizer,
+            desired=cfg.get(CFG_LINEUP, ''),
+            preferred_element=cfg.get(CFG_ELEMENT, '自动'),
+            preferred_tags=cfg.get(CFG_STYLE, '自动'),
+            auto_register=auto_register,
+        )
+    else:
+        decision = pick_step(frame, task, recognizer or CharacterRecognizer(), auto_register=auto_register)
     if not decision.page_matched:
         return None
+    if task._hotel_picks.stuck(tuple((slot.occupied, slot.slug) for slot in decision.slots)):
+        step = decision.action[0] if decision.action else decision.reason
+        return replace(decision, status='unavailable', action=None,
+                       reason=f'选人页 {STUCK_SECONDS} 秒没有进展，停在「{step}」。')
     return decision

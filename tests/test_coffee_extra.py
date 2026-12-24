@@ -69,13 +69,18 @@ class CoffeeExtraTest(unittest.TestCase):
             def ocr(frame, **options):
                 self.assertEqual(options,dict(threshold=.75, log=False, screenshot=False))
                 return [SimpleNamespace(name=v) for v in next(answers)]
-            return self.reward.read_reward(self.frame,SimpleNamespace(ocr=ocr),self.hit)
+            self.why=[]
+            return self.reward.read_reward(self.frame,SimpleNamespace(ocr=ocr),self.hit,why=self.why)
         self.keys={'complete','stars','claim','skip','again'}
-        self.assertIsNone(read(('19/300',)))
-        self.assertIsNone(read(('260/300',),('消耗：','40')))
-        self.assertIsNone(read(('260/300',),('消耗：','20'),('重新挑战',)))
-        before=read(('260/300',),('消耗：','20'),('领取奖励',),('1/1','耗费空闲行程'),('20000',))
-        self.assertEqual(before.state,'ready')
+        ready=('260/300',),('消耗：','20'),('领取奖励',),('1/1','耗费空闲行程')
+        for answers, item in (((('26O/300',),),'空闲行程余额'), ((('19/300',),),'空闲行程不足 20'),
+                              ((ready[0],('消耗：','40')),'领取价格'), ((*ready[:2],('重新挑战',)),'领取按钮文字'),
+                              ((*ready[:3],('1/2','耗费空闲行程')),'领取份数'), ((*ready,('2000',)),'奖励数量')):
+            with self.subTest(item):
+                self.assertIsNone(read(*answers))
+                self.assertEqual(self.why,[item])
+        before=read(*ready,('20000',))
+        self.assertEqual((before.state,self.why),('ready',[]))
         self.keys.add('paid')
         self.assertIsNone(read())
         self.keys={'complete','stars','paid','exit','again'}
@@ -96,14 +101,21 @@ class CoffeeClaimTest(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.journal = ActionJournal(Path(temp.name)/'daily.json', Path(temp.name)/'estate.txt').coffee_reward()
-        self.task = SimpleNamespace(config={'领取次数': 1}, sleep=Mock())
+        self.task = SimpleNamespace(config={'领取次数': 1}, sleep=Mock(), info_set=Mock())
         self.lease, self.guard = SimpleNamespace(assert_valid=Mock()), Mock()
         self.native = Mock()
 
     def run_claim(self, *observations, budget=20):
+        """字符串代表这一帧没有确认的项目。"""
         stream = iter(observations)
-        return self.claim(self.task, self.native, self.lease, self.journal,
-                          lambda: next(stream, None), self.guard, budget)
+
+        def read(why=None):
+            value = next(stream, None)
+            if isinstance(value, str):
+                why.append(value)
+                return None
+            return value
+        return self.claim(self.task, self.native, self.lease, self.journal, read, self.guard, budget)
 
     def test_approval_budget_and_three_fresh_observations(self):
         self.task.config = {'自动领取咖啡奖励': True, '本轮空闲行程上限': 300}
@@ -144,6 +156,27 @@ class CoffeeClaimTest(unittest.TestCase):
         self.native.click_client.assert_called_once()
         self.assertFalse(self.journal.has_pending())
         self.assertEqual(self.task.sleep.call_count, 5)
+
+    def test_a_brief_gap_before_the_click_is_read_again(self):
+        gap = '空闲行程余额'
+        for before in ([gap]*3, [self.ready, self.ready, gap], [self.ready, replace(self.ready, energy=250)], [None]):
+            with self.subTest(before):
+                self.native.reset_mock()
+                self.assertEqual(self.run_claim(*before, *([self.ready]*3), self.paid, self.paid), 20)
+                self.native.click_client.assert_called_once()
+                self.assertFalse(self.journal.has_pending())
+
+    def test_a_lasting_gap_names_the_item_and_never_clicks(self):
+        for frames, item in ((['领取价格']*99, '领取价格'), ([None]*99, ''), ([self.paid]*99, ''),
+                             ([self.ready, self.ready, replace(self.ready, energy=250)]*33, '前后读数不一致')):
+            with self.subTest(item):
+                self.task.sleep.reset_mock()
+                result = self.run_claim(*frames)
+                self.assertEqual((result, result.text), (0, item))
+                self.assertLess(sum(call.args[0] for call in self.task.sleep.call_args_list), 2.5)
+        self.assertIn('领取价格', str(self.task.info_set.call_args_list[0]))
+        self.native.click_client.assert_not_called()
+        self.assertFalse(self.journal.has_pending())
 
     def test_uncertain_keeps_record_and_blocks_retry(self):
         wrong = replace(self.paid, energy=239)

@@ -58,6 +58,26 @@ class BusinessTest(unittest.TestCase):
         self.frame[912:952, 1613:1725] = 0
         self.assertNotIn('click', self.step(*markers))
 
+    def test_selected_daily_tab_is_read_when_its_picture_scores_just_below(self):
+        """实机 3840×2160：选中的「日常营业」整块最高 0.90，差一点没过，任务停在选关页。"""
+        self.frame[101:142, 113:234] = 220
+        self.frame[912:952, 1613:1725] = 220
+        words = {'tab': ['日常营业'], 'stage': ['大胆的新尝试']}
+
+        def ocr(frame, **_):
+            # 放大两倍后标签是 132 高，关卡名是 188 高。
+            return [NS(name=w) for w in words['tab' if frame.shape[0] == 132 else 'stage']]
+        self.task.ocr = ocr
+        self.assertEqual(self.step('daily', 'start')['label'], '大胆的新尝试 · 开始制作')
+        self.assertNotIn('click', self.step('daily', 'start', 'peak_tab'))
+        self.assertNotIn('click', self.step('daily', 'start', 'peak_title'))
+        for tab in ([], ['峰值营业'], ['日常'], ['日常营业', '峰值营业']):
+            words['tab'] = tab
+            self.assertNotIn('click', self.step('daily', 'start'))
+        words['tab'] = ['日常营业']
+        self.frame[101:142, 113:234] = 60    # 没选中的标签是黑底，读出文字也不算
+        self.assertNotIn('click', self.step('daily', 'start'))
+
     def test_activity_dispatches_existing_start_once_for_selected_prerequisite(self):
         from src.daily_flow.activities import run_activity
 

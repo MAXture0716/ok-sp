@@ -191,7 +191,11 @@ def combat_result(task, outcome, info, run):
 
 
 def hotel_result(task, outcome, info, run):
-    return _settle(task, outcome, run, _after(info, '旅馆操作'))
+    from src.daily_flow.modules.hotel_reward import claim_once
+    chain = _chain(outcome if isinstance(outcome, BaseException) else None)
+    claim = next((Claim('住宿激励', local['clicked']) for local, _ in _frames(chain, claim_once)
+                  if local.get('token')), None)
+    return _settle(task, outcome, run, _after(info, '旅馆操作'), own='hotel', claim=claim)
 
 
 def bounty_result(task, outcome, info, run):

@@ -55,6 +55,34 @@ class HotelEntryTests(unittest.TestCase):
                 for j in range(i+1):
                     self.frame[146:162,1490+9*j:1493+9*j] = 170
 
+    def test_tier_without_a_team_is_never_taken_for_a_registration(self):
+        """退出一局后停在最高档；那一档没配队时按钮是「配置阵容」：不是目标档就换档，是目标档就报没配队。"""
+        self.registration(2)
+        self.words[(1539,953,1742,1026)] = '配置阵容'
+        self.assertEqual(self.read(),('选择难度I',(116,959)))
+        self.registration(0)
+        self.words[(1539,953,1742,1026)] = '配置阵容'
+        self.assertEqual(self.read(),(entry.NO_TEAM + 'I',(1518,988)))
+        self.words[(1430,132,1565,174)] = ''
+        self.assertIsNone(self.read())
+
+    def test_outside_run_needs_a_finished_register_page_or_the_world(self):
+        def outside():
+            return entry.outside_run(self.frame,self.task,lambda *a,**k:None)
+        self.assertFalse(outside())
+        for button, expected in (('登记入住',True),('配置阵容',True),('',False)):
+            self.registration(2)
+            self.words[(1539,953,1742,1026)] = button
+            with self.subTest(button):
+                self.assertIs(outside(),expected)
+        self.words[(1635,953,1850,1026)] = '续订客房'  # 只是保留了进度
+        self.assertFalse(outside())
+        self.words.clear()
+        with patch.object(entry,'entry_action',return_value=('打开主菜单','esc')):
+            self.assertTrue(outside())
+        with patch.object(entry,'entry_action',return_value=('续订客房',(1742,988))):
+            self.assertFalse(outside())
+
     def test_register_uses_highlight_and_title_not_cursor_or_particles(self):
         self.registration(2)
         self.assertEqual(self.read(),('选择难度I',(116,959)))
@@ -163,6 +191,15 @@ class HotelEntryTests(unittest.TestCase):
                 self.words[(90, 52, 290, 102)] = default_tab
                 self.assertEqual(self.read(), ('切换希尔伯特旅馆页签', (973, 238)))
 
+        # 左边的小图标被读成一个字粘在前面：照样认得，点的位置不跟着文字框左边跑。
+        for name, x in (('à'+entry.HOTEL, 884), (entry.HOTEL, 858)):
+            tab_boxes[2] = SimpleNamespace(name=name, x=x, y=224, width=1042-x, height=28)
+            with self.subTest(name):
+                self.assertEqual(self.read(), ('切换希尔伯特旅馆页签', (973, 238)))
+        tab_boxes[2] = SimpleNamespace(name='前往酒馆'+entry.HOTEL, x=804, y=224, width=238, height=28)
+        self.assertIsNone(self.read())
+        tab_boxes[2] = SimpleNamespace(name=entry.HOTEL, x=904, y=224, width=138, height=28)
+
         # 刚切换页签但亮底未稳定 -> 返回 None 并给出拒绝原因，禁止提前点卡片。
         self.words[(90, 52, 290, 102)] = entry.HOTEL
         self.words[(100, 29, 297, 98)] = '待办事项' + entry.HOTEL
@@ -193,6 +230,41 @@ class HotelEntryTests(unittest.TestCase):
         self.assertLessEqual(cy, 754 - 80)
         self.assertTrue(440 <= cy <= 600)
 
+    def test_overworld_needs_three_marks(self):
+        """夜里左上角半透明的 H 只有 0.836：三处都认到就算大世界，少一处不算。"""
+        scores = {'hud_h':.836, 'hud_tab':.818, 'hud_j':.831, 'hud_alt':.955, 'hud_esc':.639}
+        def read(**changed):
+            now = {**scores, **changed}
+            return entry.entry_action(self.frame, self.task,
+                                      lambda key,x,y,r,b,threshold=.90: (x,y) if now.get(key,0) >= threshold else None)
+        self.assertEqual(read(), ('打开主菜单', 'esc'))
+        self.assertEqual(read(hud_tab=.3), ('打开主菜单', 'esc'))
+        self.assertEqual(read(hud_alt=.6, hud_esc=.9), ('打开主菜单', 'esc'))
+        for gone in ({'hud_h':.6}, {'hud_tab':.3, 'hud_j':.3}, {'hud_alt':.6}):
+            with self.subTest(gone):
+                self.assertIsNone(read(**gone))
+
+    def test_page_open_finds_the_close_mark_wherever_it_is(self):
+        import cv2
+        mark = cv2.imread('assets/templates/sp_auto_settings_close_1920x1080_1815_30.png')
+        self.assertFalse(entry.page_open(self.frame, self.task))
+        loaded = {}
+        def exists(name):  # 和框架一样，用到才加载
+            loaded[name] = SimpleNamespace(mat=mark)
+            return True
+        self.task.executor = SimpleNamespace(feature_set=SimpleNamespace(feature_dict=loaded, feature_exists=exists))
+        rng = np.random.default_rng(3)
+        self.frame[:] = rng.integers(0, 90, self.frame.shape, np.uint8)
+        self.assertFalse(entry.page_open(self.frame, self.task))
+        for x, y in ((1815,30), (1815,36), (1383,280)):  # 全屏页、地图侧栏、公告弹窗
+            page = self.frame.copy()
+            page[y:y+mark.shape[0], x:x+mark.shape[1]] = mark
+            with self.subTest((x,y)):
+                self.assertTrue(entry.page_open(page, self.task))
+        light = np.full_like(self.frame, 170)  # 会员特权那页是浅灰底
+        light[30:30+mark.shape[0], 1815:1815+mark.shape[1]] = np.where(mark.max(axis=2, keepdims=True) > 90, mark, 170)
+        self.assertTrue(entry.page_open(light, self.task))
+
     def test_nearby_hotel_f_beats_overworld_hud_and_supports_full_bar_fallback(self):
         def overworld_hit(key, *a, **kw):
             return {'hud_h': (335, 54), 'hud_tab': (1842, 1038)}.get(key)
@@ -206,3 +278,17 @@ class HotelEntryTests(unittest.TestCase):
         self.words[(913,533,983,599)] = 'F'
         self.assertEqual(entry.entry_action(self.frame, self.task, overworld_hit), ('进入希尔伯特旅馆', 'f'))
         self.assertIsNone(entry.entry_action(np.zeros((720,1280,3),np.uint8),self.task,Mock()))
+
+    def test_entry_falls_back_to_renew_when_saved_run_exists(self):
+        self.frame.fill(0)
+        self.words.update({
+            (100, 29, 297, 98): entry.HOTEL + entry.LAYER,
+            (1430, 97, 1650, 138): entry.LAYER,
+            (1539, 953, 1742, 1026): '终止并结算',
+            (1635, 953, 1850, 1026): '续订客房',
+            (1430, 132, 1565, 174): '难度IV',
+        })
+        self.frame[972:1004, 1520:1580, :3] = (40, 40, 40)
+        self.frame[972:1004, 1648:1688, :3] = (150, 195, 220)
+        self.frame[972:1004, 1792:1832, :3] = (150, 195, 220)
+        self.assertEqual(self.read(), ('续订客房', (1742, 988)))

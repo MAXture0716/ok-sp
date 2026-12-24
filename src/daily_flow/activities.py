@@ -6,6 +6,7 @@ from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.modules import vine_rules
+from src.daily_flow.modules.training_reward_vision import hud_key
 from src.daily_flow.template_match import Feature, unique_hit
 from src.daily_flow.window_retry import RetryExhausted, WindowRetry, WindowTemporarilyBlocked
 from src.resolution import normalize_frame, supported_size
@@ -342,8 +343,11 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
 
     def matcher(frame):
         def hit(name, x, y, r, b, threshold=.90):
-            return unique_hit(frame, features, Feature('sp_auto_'+name,
-                              (x/1920, y/1080, r/1920, b/1080)), threshold)
+            found = unique_hit(frame, features, Feature('sp_auto_'+name,
+                               (x/1920, y/1080, r/1920, b/1080)), threshold)
+            if not found and name == 'hud_h' and hud_key(frame, features):
+                return 335, 54  # 键帽半透明，天空太亮时整块差一点过线：再只比键帽内部，返回它的中心
+            return found
         return hit
 
     if mode == 'riding':
@@ -813,6 +817,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     if mode == 'vine' and getattr(cost, 'text', ''):
                         return (f'红藤领奖{cost.text}。已核验领取 {completed}/{count}，'
                                 f'已核验消耗 {spent} 点空闲行程')
+                    if getattr(cost, 'text', ''):
+                        return f'奖励或行程未确认（{cost.text}），已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程'
                     return f'奖励或行程未确认，已核验领取 {completed}/{count}，消耗 {spent} 点空闲行程'
                 completed += 1
                 spent += cost

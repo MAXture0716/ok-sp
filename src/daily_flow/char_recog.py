@@ -6,8 +6,8 @@
    slug、中文名、点击中心 `(cx, cy)`、置信度、元素与可选等级。
 2. 旅馆选人页底部 4 槽位识别 (`recognize_hotel_slots`)：
    判断 1~4 号槽位是空槽（`+`）还是已上阵角色及其身份、当前选中高亮槽位。
-3. 旅馆选卡/查看队列底部横排头像识别 (`recognize_hotel_bar`)：
-   识别 4 人编队顺序，可用于自动补全轮盘模板缓存。
+3. 一排圆形头像识别 (`recognize_heads`)：
+   难度登记页右下、催化剂选择页左下都按队伍顺序排着 4 个头像，第一个是主控。
 4. 左下角 4 人常驻轮盘识别 (`recognize_wheel`)：
    带去角标圆形掩膜（屏蔽战斗中 `2/3/4` 按键角标与外圈光效），识别 12 点位当前主控及
    2/3/4 号协战位，并支持用已知编队自学习未缓存角色的轮盘模板。
@@ -49,7 +49,13 @@ HOTEL_CLEAR_BUTTON = (1822, 808)
 HOTEL_RECOMMEND_BUTTON = (1675, 808)
 HOTEL_REGISTER_BUTTON = (1715, 988)
 
-# 3. 旅馆选卡/队列查看底栏横排 4 槽位
+# 3. 按队伍顺序排成一排的 4 个头像：难度登记页右下；催化剂选择页左下
+HOTEL_TIER_CENTERS: tuple[tuple[int, int], ...] = (
+    (1490, 890),
+    (1609, 890),
+    (1707, 890),
+    (1806, 890),
+)
 HOTEL_BAR_CENTERS: tuple[tuple[int, int], ...] = (
     (200, 972),
     (322, 972),
@@ -128,8 +134,9 @@ class SlotState:
 class TeamState:
     active: str | None             # 主控/1号位 slug
     members: tuple[str | None, ...]  # 4 槽位完整顺序
-    source: str                    # 'wheel' | 'hotel_bar' | 'hotel_slots' | 'ocr'
+    source: str                    # 'wheel' | 'hotel_tier' | 'hotel_bar' | 'hotel_slots' | 'ocr'
     confidence: float              # 已识别槽位中的最低分
+    complete: bool = True          # 有人的槽位是否都认出来了
 
     def to_dict(self) -> dict:
         return {
@@ -381,6 +388,16 @@ class CharacterRecognizer:
         m = _LEVEL_RE.search(text)
         return int(m.group(1)) if m else None
 
+    def rank_cards(self, frame: np.ndarray, slug: str, corners: list[tuple[int, int]]) -> list[int]:
+        """选人页的卡片按像不像 slug 从高到低排，返回 corners 的下标。只决定先点谁，不当作认出。"""
+        bank = [sized[slug] for sized in self._roster_bank.values() if slug in sized]
+
+        def like(i: int) -> float:
+            x, y = corners[i]
+            card = frame[y:y + ROSTER_CELL_H, x:x + ROSTER_CELL_W, :3]
+            return max((float(cv2.matchTemplate(card, face, cv2.TM_CCOEFF_NORMED).max()) for face in bank), default=0.)
+        return sorted(range(len(corners)), key=like, reverse=True)
+
     @staticmethod
     def _is_empty_plus_slot(patch: np.ndarray) -> bool:
         """检测旅馆选人底部圆槽是否为空白 `+` 槽位（兼容 1 号位蓝紫发光环）。"""
@@ -451,59 +468,41 @@ class CharacterRecognizer:
                     results.append(SlotState(idx, (cx, cy), True, slug, zh_name(slug), sc, sc - sec))
         return results
 
-    def recognize_hotel_bar(
+    def recognize_heads(
         self,
         frame: np.ndarray,
+        centers: tuple[tuple[int, int], ...],
+        source: str,
         *,
-        centers: tuple[tuple[int, int], ...] = HOTEL_BAR_CENTERS,
-        min_score: float = 0.55,
+        min_score: float = 0.85,
+        min_margin: float = 0.10,
     ) -> TeamState | None:
-        """识别旅馆选卡/查看队列页底部横排 4 头像（1 号位可能带强白光，兼容 72% 上半区匹配）。"""
-        img = _prepare_frame(frame)
-        if not self.avatars:
-            return None
-        cand_scores: list[dict[str, float]] = []
-        for cx, cy in centers:
-            patch = img[max(0, cy - 44):min(1080, cy + 44), max(0, cx - 48):min(1920, cx + 48)]
-            # 若底部被隐私黑块截断（如离线测试图），自动改用可见上半区匹配
-            black_rows = (patch.max(axis=(1, 2)) == 0)
-            valid_h = int(np.argmax(black_rows)) if black_rows.any() else patch.shape[0]
-            clipped = valid_h < patch.shape[0] - 8
-            use_patch = patch[:max(40, valid_h), :] if clipped else patch
-            scores: dict[str, float] = {}
-            for slug in self.avatars:
-                best = -1.0
-                for sz, tpls in self._circle_bank.items():
-                    tpl = tpls[slug]
-                    mask = _circle_mask(sz, radius_ratio=0.43)
-                    if clipped:
-                        cut = min(sz, max(36, int(sz * 0.72)))
-                        tpl, mask = tpl[:cut, :], mask[:cut, :]
-                    if use_patch.shape[0] < tpl.shape[0] or use_patch.shape[1] < tpl.shape[1]:
-                        continue
-                    v = float(cv2.matchTemplate(use_patch, tpl, cv2.TM_CCOEFF_NORMED, mask=mask).max())
-                    if v > best:
-                        best = v
-                scores[slug] = best
-            cand_scores.append(scores)
+        """认出排成一排的圆形头像，第一个是主控。「+」是空位；认不准的留空，complete 为 False。
 
-        assigned = _unique_assign(cand_scores, min_score=min_score)
-        if not assigned:
+        只比脸正中的一块方形，圆框、外圈光效和背景都不参与。
+        """
+        img = _prepare_frame(frame)
+        patches = [img[cy - 46:cy + 46, cx - 46:cx + 46] for cx, cy in centers]
+        filled = [i for i, patch in enumerate(patches) if not self._is_empty_plus_slot(patch)]
+        scores = [dict.fromkeys(self.avatars, -1.0) for _ in filled]
+        for size in range(48, 81, 4):
+            cut = slice(size // 2 - round(size * .27), size // 2 + round(size * .27))
+            for slug, head in self.avatars.items():
+                face = cv2.resize(head, (size, size), interpolation=cv2.INTER_AREA)[cut, cut]
+                for found, idx in zip(scores, filled):
+                    v = float(cv2.matchTemplate(patches[idx][10:82, 10:82], face, cv2.TM_CCOEFF_NORMED).max())
+                    found[slug] = max(found[slug], v)
+        sure = {filled[pos]: match for pos, match in _unique_assign(scores, min_score=min_score).items()
+                if match[1] - match[2] >= min_margin}
+        if not sure:
             return None
-        members: list[str | None] = []
-        confs: list[float] = []
-        for idx in range(len(centers)):
-            m = assigned.get(idx)
-            if m:
-                members.append(m[0])
-                confs.append(m[1])
-            else:
-                members.append(None)
+        members = tuple(sure[i][0] if i in sure else None for i in range(len(centers)))
         return TeamState(
             active=members[0],
-            members=tuple(members),
-            source='hotel_bar',
-            confidence=min(confs) if confs else 0.0,
+            members=members,
+            source=source,
+            confidence=min(score for _, score, _ in sure.values()),
+            complete=len(sure) == len(filled),
         )
 
     def recognize_wheel(
@@ -555,6 +554,7 @@ class CharacterRecognizer:
             members=tuple(members),
             source='wheel',
             confidence=min(confs) if confs else 0.0,
+            complete=all(members),
         )
 
     def learn_wheel_from_frame(self, frame: np.ndarray, members: tuple[str | None, ...]) -> list[str]:

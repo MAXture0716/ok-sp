@@ -19,10 +19,10 @@ class LogOverlayTests(unittest.TestCase):
 
     def test_fight_counts_share_one_line(self):
         lo.reset()
-        for text in ('状态 看到战斗，接手', '右键派发次数 1', 'Shift 派发次数 1', '右键派发次数 2'):
+        for text in ('状态 看到战斗，接手', '右键派发次数 1', 'Shift 派发次数 1', '右键派发次数 2', 'F 追击次数 1'):
             grade, line = lo.translate('CombatAssist', 'info_set '+text)
             lo.push(line, grade)
-        self.assertEqual([line for _, _, line in lo._lines], ['状态：看到战斗，接手', '战斗中：化解 2 次，闪避 1 次'])
+        self.assertEqual([line for _, _, line in lo._lines], ['状态：看到战斗，接手', '战斗中：化解 2 次，闪避 1 次，追击 1 次'])
         lo.reset()
 
     def test_f10_starts_only_while_the_window_is_on(self):

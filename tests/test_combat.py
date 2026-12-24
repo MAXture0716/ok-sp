@@ -18,6 +18,7 @@ class CombatReadTests(unittest.TestCase):
         self.player = Player()
         self.image = np.zeros((1080, 1920, 3), dtype=np.uint8)
         self.markers = {'clock', 'objective', 'e_key', 'shift', 'q_key', 'q_lit', 'e_lit'}
+        self.asked = []
         self.dx = 0
 
     def detect(self, config=None):
@@ -25,6 +26,7 @@ class CombatReadTests(unittest.TestCase):
             self.assertTrue(0 <= x < r <= 1920 and 0 <= y < b <= 1080)
             self.assertLessEqual((r-x)*(b-y), 256000)
             key = name.removeprefix('combat_')
+            self.asked.append(key)
             if key in self.markers:
                 return (1768+self.dx, 897) if key == 'e_key' else ((x+r)//2, (y+b)//2)
         return self.player.step(self.image, SimpleNamespace(ocr=None, config=config or {}), hit)
@@ -163,6 +165,7 @@ class CombatReadTests(unittest.TestCase):
     def test_confirmed_objective_end_outweighs_remaining_combat_hud(self):
         self.draw_lights()
         self.assertTrue(self.detect()['ultimate_ready'])
+        self.markers.remove('clock')  # 打完时倒计时先消失，其余战斗画面还在
         self.markers.add('objective_done')
         result = self.detect()
         self.assertEqual(result['page'], 'settlement')
@@ -170,6 +173,34 @@ class CombatReadTests(unittest.TestCase):
         self.markers.remove('objective_done')
         self.markers.add('objective_done_2')
         self.assertEqual(self.detect()['page'], 'settlement')
+
+    def test_done_marks_are_compared_only_after_the_countdown_is_gone(self):
+        self.draw_lights()
+        self.assertEqual(self.detect()['page'], 'combat')
+        self.assertFalse(set(self.asked) & set(combat.DONE_MARKS))
+        self.markers.remove('clock')
+        self.detect()
+        self.assertTrue(set(combat.DONE_MARKS) <= set(self.asked))
+
+    def test_objective_count_is_read_as_text(self):
+        from src.daily_flow.modules import fight_icon
+        seen = []
+        def read(text):
+            def ocr(frame, **_):
+                seen.append(frame.shape[:2])
+                return [SimpleNamespace(name=part, x=x) for x, part in text]
+            return fight_icon.full(self.image, SimpleNamespace(ocr=ocr))
+        self.assertIsNone(read([(8, '击败所有敌人：10/10')]))
+        self.assertEqual(seen, [])  # 整行没有笔画就不读
+        self.image[258:282, 78:280:6] = 220
+        for text, count in (('击败所有敌人：10/10', '10'), ('击败所有敌人: 3 / 3', '3'), ('击败所有敌人：９/９', '9'),
+                            ('击败所有敌人：9/10', None), ('击败所有敌人：1/10', None), ('击败所有敌人：10/1', None),
+                            ('击败所有敌人：0/1', None), ('击败所有敌人：0/0', None), ('击败所有敌人：', None),
+                            ('收集线索：3/3', None), ('10/10', None), ('', None)):
+            with self.subTest(text):
+                self.assertEqual(read([(8, text)]), count)
+        self.assertEqual(read([(400, '10/10'), (8, '击败所有敌人：')]), '10')  # 分成两段时按左右顺序拼接
+        self.assertIsNone(fight_icon.full(self.image, SimpleNamespace(ocr=None)))
 
     def test_both_layouts_and_alt_icon(self):
         for self.dx in (0, 60):

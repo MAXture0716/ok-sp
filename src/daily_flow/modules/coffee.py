@@ -37,13 +37,20 @@ def _stage(frame, task):
     return stages[0] if len(stages) == 1 else None
 
 
+def _daily_tab_text(frame, task):
+    return (callable(getattr(task, 'ocr', None))
+            and read_region_words(frame, task, 64, 90, 296, 156) == ('日常营业',))
+
+
 def _business(frame, find, task, *, expected=None):
     # 两个营业页共享标题和底部操作区。峰值营业只允许切到日常页。
-    daily = find('active', 64, 74, 296, 169)
+    lit = frame[101:142, 113:234, :3].mean() > 165
+    # 4K、2K 缩小后笔画比识别图细，整块差一点不到 0.90。白底标签上完整读出「日常营业」同样算选中。
+    daily = lit and (find('active', 64, 74, 296, 169) or _daily_tab_text(frame, task))
     peak = find('peak_tab', 311, 79, 518, 164, .87)
     theory = find('stage', 526, 192, 841, 314)
     peak_title = find('peak_title', 1232, 185, 1532, 305)
-    if daily and not (peak or peak_title) and frame[101:142, 113:234, :3].mean() > 165:
+    if daily and not (peak or peak_title):
         current = LAST if theory else _stage(frame, task)
         if expected is not None and current != expected:
             # 下一关只能是列表中确实亮起、名称相符的紧邻关卡。

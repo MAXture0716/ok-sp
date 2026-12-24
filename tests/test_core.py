@@ -39,7 +39,8 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(config['mcp']['enabled'])
         self.assertEqual(config['trigger_tasks'], [['src.tasks.FramePumpTask', 'FramePumpTask'],
                                                    ['src.tasks.AssistTask', 'CombatAssist'],
-                                                   ['src.tasks.AssistTask', 'StoryAssist']])
+                                                   ['src.tasks.AssistTask', 'StoryAssist'],
+                                                   ['src.tasks.AssistTask', 'TravelAssist']])
         # #142：普通手动任务只有七项，按首屏顺序；独立地产入口已移除。
         self.assertEqual(config['onetime_tasks'], [
             ['src.tasks.DailyUnifiedTask', 'DailyUnifiedTask'],
