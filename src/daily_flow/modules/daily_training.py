@@ -1,10 +1,10 @@
 """用当前日常的窗口租约、超时和待核记录执行所选历练。"""
 from dataclasses import dataclass, field
-from src.daily_flow import battle_mode
+from src.daily_flow import battle_mode, consumption_plan
 from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.frame_gate import FrameGate
-from src.daily_flow.modules import training_nav, training_return, training_run
+from src.daily_flow.modules import training_nav, training_return, training_run, training_plan_executor
 from src.daily_flow.modules.pc_ui import read_pc
 from src.daily_flow.modules.reward_ui import HOME
 from src.resolution import supported_size
@@ -53,9 +53,11 @@ class DailyTraining:
     evidence_level = EvidenceLevel.PC_TEST
     supports_menu = True  # 接受前一模块的主菜单，完成后仍需确认大世界。
 
-    def __init__(self, target):
+    def __init__(self, target, plan_targets=None):
         self.target = target
-        self.title = '历练 · '+str(target)
+        self.plan_targets = tuple(plan_targets) if plan_targets is not None else None
+        self.title = ('历练 · 全部消耗 · '+' / '.join(self.plan_targets)
+                      if self.plan_targets is not None else '历练 · '+str(target))
         self.receipt = training_run.TrainingReceipt()
 
     def run(self, task, lease, gateway, *, keep_menu=False):
@@ -71,10 +73,18 @@ class DailyTraining:
 
         lease.assert_valid()
         gateway.journal.assert_clear()
-        if (self.target not in training_run.TARGETS
-                or training_run.training_options.selected(task.config, daily=True) != self.target
-                or not training_run.authorized(task)):
-            return result(ModuleStatus.NOT_AUTHORIZED, '历练目标或精力授权未确认')
+        if self.plan_targets is None:
+            if (self.target not in training_run.TARGETS
+                    or training_run.training_options.selected(task.config, daily=True) != self.target
+                    or not training_run.authorized(task)):
+                return result(ModuleStatus.NOT_AUTHORIZED, '历练目标或精力授权未确认')
+        else:
+            valid = (task.config.get(consumption_plan.TRAIN_MODE_KEY) == consumption_plan.MODE_ALL
+                     and consumption_plan.training_plan(task.config).ok
+                     and tuple(consumption_plan.training_all_targets_from_config(task.config) or ())
+                     == self.plan_targets)
+            if not valid:
+                return result(ModuleStatus.NOT_AUTHORIZED, '全部消耗清单或模式未确认')
         if self.receipt.submitted or gateway.expired():
             return result(ModuleStatus.FAILED, '本轮已提交或已超时，停止历练')
         simple = getattr(task, '_daily_simple_confirmed', False)
@@ -102,9 +112,13 @@ class DailyTraining:
             try:
                 if not simple:
                     raise training_run.TrainingSkip('缺少简化模式模板')
-                message = training_run.run_training(task, native, lease, gateway.journal,
-                                                    prepare=training_nav.prepare, target=self.target,
-                                                    receipt=self.receipt, direct_only=True)
+                if self.plan_targets is None:
+                    message = training_run.run_training(task, native, lease, gateway.journal,
+                                                        prepare=training_nav.prepare, target=self.target,
+                                                        receipt=self.receipt, direct_only=True)
+                else:
+                    message = training_plan_executor.run_all_training(
+                        task, native, lease, gateway.journal, receipt=self.receipt)
             except training_run.TrainingSkip as error:
                 if gateway.journal.has_pending() or self.receipt.submitted:
                     return result(ModuleStatus.UNCERTAIN, '已有待核验操作，未执行返回')

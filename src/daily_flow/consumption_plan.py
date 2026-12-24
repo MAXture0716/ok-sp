@@ -263,10 +263,12 @@ def training_plan(config, energy: int | None = None) -> Plan:
 
 
 def execution_reason_for_training(config) -> str | None:
-    """新计划尚未接入执行器：任何新选择都不授权旧执行器消耗。"""
+    """只有全部消耗已接入新执行器；次数消耗继续明确拒绝，避免回退到旧循环。"""
     plan = training_plan(config)
     if not plan.ok:
         return plan.error
+    if config.get(TRAIN_MODE_KEY) == MODE_ALL:
+        return None
     return '历练的新消耗计划目前仅支持配置与试算，尚未接入执行器；未发送任何输入。'
 
 

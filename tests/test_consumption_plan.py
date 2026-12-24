@@ -32,8 +32,9 @@ class DefaultsAndAuthorization(unittest.TestCase):
         self.assertEqual(cp.training_plan({}).ok, False)
         self.assertEqual(cp.weekly_plan({}).ok, False)
 
-    def test_new_modes_are_preview_only_and_never_authorize_input(self):
-        for config in (count_config(((A, 30),)), all_config((A, B)),
+    def test_only_training_all_is_executable_other_new_modes_are_preview_only(self):
+        self.assertIsNone(cp.execution_reason_for_training(all_config((A, B))))
+        for config in (count_config(((A, 30),)),
                        {cp.WEEK_MODE_KEY: cp.MODE_COUNT, **{k: 1 for k in cp.WEEK_COUNT_KEYS.values()}}):
             if cp.WEEK_MODE_KEY in config:
                 self.assertTrue(cp.weekly_plan(config).ok)

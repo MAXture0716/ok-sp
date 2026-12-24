@@ -87,12 +87,24 @@ class DailyUnifiedTask(BaseTask):
         self.info_set(training_run.ESTIMATE, training_run.estimate(config, daily=True).text())
         target = training_run.training_options.selected(config, daily=True)
         self._build_skips = []
+        plan_module = None
         plan_mode = config.get(consumption_plan.TRAIN_MODE_KEY, consumption_plan.MODE_NONE)
         if plan_mode != consumption_plan.MODE_NONE:
             reason = consumption_plan.execution_reason_for_training(config) or '未获得新的消耗授权'
-            self.info_set('历练', reason)
-            self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
-                                                  '历练 · 精力消耗计划', DailyTraining.evidence_level, note=reason))
+            if reason:
+                self.info_set('历练', reason)
+                self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
+                                                      '历练 · 精力消耗计划', DailyTraining.evidence_level, note=reason))
+            elif config.get(training_run.training_options.AUTO) is not True:
+                reason = '自动历练已关闭；全部消耗设置保留，本次不执行。'
+                self.info_set('历练', reason)
+                self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
+                                                      '历练 · 全部消耗', DailyTraining.evidence_level, note=reason))
+            else:
+                targets = consumption_plan.training_all_targets_from_config(config)
+                plan_module = DailyTraining(targets[0], plan_targets=targets)
+                self.info_set(training_run.ESTIMATE,
+                              '按开始任务时的实际精力自动计算场数并逐场轮换；详见执行日志的「历练分配」「历练顺序」')
             target = training_run.OFF
         elif target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
             reason = ('跳过重案回顾，尚未适配编队' if target == '永恒与瞬息'
@@ -106,7 +118,8 @@ class DailyUnifiedTask(BaseTask):
         return [
             EstateModule(),
             MailModule(profiles.get('mail')),
-            *([DailyTraining(target)] if target != training_run.OFF else []),
+            *([plan_module if plan_module is not None else DailyTraining(target)]
+              if plan_module is not None or target != training_run.OFF else []),
             gift.GiftModule(),  # 足迹里有「向任意角色送出1份礼物」，先送再领
             RoamModule(profiles.get('roam')),
             DetectiveModule(profiles.get('detective')),
