@@ -46,9 +46,11 @@ class FakeModule:
         self.result = result
         self.error = error
         self.calls = 0
+        self.keep_menu_calls = []
 
-    def run(self, task, lease, gateway):
+    def run(self, task, lease, gateway, *, keep_menu=None):
         self.calls += 1
+        self.keep_menu_calls.append(keep_menu)
         lease.assert_valid()
         if self.error:
             raise self.error
@@ -318,6 +320,7 @@ class DailyFlowTests(unittest.TestCase):
                                   config={'自动执行授权':True},lease_manager=self.manager).run()
             self.assertEqual(first.calls,1)
             self.assertEqual(next_step.calls,expected)
+            self.assertEqual(next_step.keep_menu_calls, [True] if expected else [])
             self.assertEqual(visited,[next_step])
             self.assertEqual(r.overall_status,'failed' if expected else 'not_returned')
 

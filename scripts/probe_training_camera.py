@@ -39,8 +39,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-WORKSPACE = ROOT.parents[3]
-DEFAULT_OUT_ROOT = WORKSPACE / 'reports' / 'evidence' / 'v035-probe'
+# 诊断输出落在当前检出仓库内，不按目录深度猜测工作区；CI 的浅层路径也能导入。
+DEFAULT_OUT_ROOT = ROOT / 'reports' / 'evidence' / 'v035-probe'
 SIZE = (1920, 1080)
 DEFAULT_TIMES = (0.15, 0.5, 1.2)
 VK_F10 = 0x79
@@ -411,12 +411,18 @@ def _save_marker_crop(frame, marker, path):
 
 def process_frame(frame, meta, *, features, run_dir, near_hint, compute_raw, screen_origin):
     import cv2
+    from ok.util.blur import apply_blur_areas, get_blur_algorithm
+    from src.config import blur_area
     rec = dict(meta)
     h, w = frame.shape[:2]
     rec['image_size'] = [int(w), int(h)]
     rec['mean_bgr'] = [round(float(v), 2) for v in frame.reshape(-1, 3).mean(axis=0)]
+    # 磁盘证据复用 OK 原生 blur_area（左下 UID）脱敏；识别仍用内存里的原始帧。
+    # 原始帧、标注图和标记裁片都从脱敏副本生成，避免任何一张落盘图泄露 UID。
+    saved_frame = apply_blur_areas(frame, blur_area, get_blur_algorithm(None))
+    rec['saved_frame_privacy'] = 'ok.util.blur:blur_area'
     raw_path = run_dir / f'{meta["label"]}.png'
-    if not cv2.imwrite(str(raw_path), frame):
+    if not cv2.imwrite(str(raw_path), saved_frame):
         raise RuntimeError(f'无法写入截图 {raw_path}')
     rec['file'] = raw_path.name
     analysis, view, next_hint = analyze_frame(frame, features, near_hint=near_hint,
@@ -428,14 +434,14 @@ def process_frame(frame, meta, *, features, run_dir, near_hint, compute_raw, scr
                                        int(screen_origin[1] + marker[1])]
     else:
         rec['reward_marker_screen'] = None
-    ann = _annotate(frame, rec, meta['label'])
+    ann = _annotate(saved_frame, rec, meta['label'])
     ann_path = run_dir / f'{meta["label"]}-annotated.png'
     if not cv2.imwrite(str(ann_path), ann):
         raise RuntimeError(f'无法写入标注图 {ann_path}')
     rec['annotated_file'] = ann_path.name
     if marker:
         crop_path = run_dir / f'{meta["label"]}-marker-x3.png'
-        _save_marker_crop(frame, marker, crop_path)
+        _save_marker_crop(saved_frame, marker, crop_path)
         rec['marker_crop_file'] = crop_path.name
     return rec, next_hint
 

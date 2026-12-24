@@ -2,6 +2,7 @@
 """离线探针脚本的纯参数/判别单测；不读真实窗口、不抓屏、不发送任何输入。"""
 import argparse
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,6 +119,29 @@ class PreflightGateTest(unittest.TestCase):
         self.assertFalse(r2['ok'])
         self.assertFalse(r2['page_is_turn'])
         self.assertFalse(r2['opposite_direction_allowed'])
+
+
+class SavedFramePrivacyTest(unittest.TestCase):
+    def test_persisted_frames_reuse_native_uid_blur_and_leave_input_untouched(self):
+        import cv2
+        import numpy as np
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        # 在原生 blur_area 覆盖的左下 UID 区放高对比条纹，未脱敏时必然可读。
+        frame[1050:1076, 36:260] = 255
+        original = frame.copy()
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.object(probe, 'analyze_frame', return_value=({}, None, None)):
+                rec, _ = probe.process_frame(
+                    frame, {'label': 'privacy-check'}, features={}, run_dir=Path(folder),
+                    near_hint=None, compute_raw=False, screen_origin=None)
+            raw = cv2.imread(str(Path(folder) / rec['file']))
+            ann = cv2.imread(str(Path(folder) / rec['annotated_file']))
+        self.assertIsNotNone(raw)
+        self.assertIsNotNone(ann)
+        self.assertTrue(np.array_equal(frame, original), '识别帧不应被落盘前的脱敏改写')
+        self.assertFalse(np.array_equal(raw[1050:1076, 36:260], original[1050:1076, 36:260]))
+        self.assertFalse(np.array_equal(ann[1050:1076, 36:260], original[1050:1076, 36:260]))
+        self.assertEqual(rec['saved_frame_privacy'], 'ok.util.blur:blur_area')
 
 
 if __name__ == '__main__':

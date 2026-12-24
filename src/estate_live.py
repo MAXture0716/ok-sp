@@ -15,7 +15,7 @@ import win32security
 from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMethod
 from ok.device.interaction_methods.pynput import PynputInteraction
 
-from src.config import GAME_CLASS, GAME_EXE
+from src.config import GAME_CLASS, GAME_EXE, host_input_ready
 from src.daily_flow.camera_turn import hotel_turn_delta
 from src.daily_flow.window_retry import INTERRUPTIONS, blocked, hard_stop
 from src.daily_flow.journal import LEGACY_ESTATE_PENDING_PATH as LOCK
@@ -289,6 +289,10 @@ class LiveInput(PynputInteraction):
         if win32api.GetAsyncKeyState(0x79) & 0x8000:  # F10
             raise hard_stop('按下 F10，停止本次前台操作')
         self.check_window(self.hwnd_window)
+        from ok import og
+        if not host_input_ready(getattr(og, 'device_manager', None)):
+            from src.daily_flow.actions import refused
+            raise refused('WGC 截图目标已切换，停止本次前台操作')
         if getattr(self.capture, 'capture_hwnd', 0) not in (0, self.target):
             raise RuntimeError('WGC 截图目标已切换，停止本次前台操作')
 
@@ -425,10 +429,14 @@ class LiveInput(PynputInteraction):
         if not (0 <= client[0] < w and 0 <= client[1] < h):
             raise RuntimeError('目标超出实际客户区')
         hover_wait = .045 if action == 'activity_hand' and y in (780, 938, 965) else .09
-        self._settle_cursor(client, hover_wait, guard)
+        down_time, retry_wait = .06, .35
+        if action.startswith('story_'):
+            # 剧情按钮无悬停动画，缩短落位等待、按下时长和光标被晃动后的重试间隔，归位与按键检查照旧。
+            hover_wait, down_time, retry_wait = .02, .04, .1
+        self._settle_cursor(client, hover_wait, guard, retry_wait=retry_wait)
         self._click_tol = self._cursor_tol()
         try:
-            self.click(name=action, down_time=.06)
+            self.click(name=action, down_time=down_time)
         finally:
             self._click_tol = 0
 
