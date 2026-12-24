@@ -343,7 +343,9 @@ class GuideRecoverReplayTest(unittest.TestCase):
                 self.assertIn(f'累计补找达到 {rs.SECONDS_CAP:.0f} 秒', r.error)
                 self.assertIn('重读=1', r.error)
                 self.assertIn(f'末两帧={page}/{page}', r.error)
-                self.assertRegex(r.error, r'用时=2[45]\.\d/24秒')   # 重读用时计入同场累计用时
+                # 重读用时计入同场累计用时。给截帧留出时钟余量后，会在到点前
+                # 约 0.3 秒停止，实测为 23.7 秒而不是跨过 24 秒。
+                self.assertRegex(r.error, r'用时=2[34]\.\d/24秒')
                 self.assertLessEqual(r.now[0]-r.last_turn_time(), rs.SECONDS_CAP+1)
 
     def test_long_loss_hands_to_bounded_search_after_reread(self):

@@ -8,6 +8,7 @@ from unittest import TestCase, skipIf
 from unittest.mock import Mock, patch
 
 from src.daily_flow.actions import ActionGateway, acquire_window_lease
+from src.daily_flow import consumption_plan as cp
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.journal import NoPendingJournal
 from src.daily_flow.orchestrator import DailyOrchestrator
@@ -18,7 +19,6 @@ AUTO = '自动历练'  # 一键日常的历练开关（#142）
 
 try:
     from src.daily_flow.modules import daily_training, training_run as tr
-    from src.daily_flow import consumption_plan as cp
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
         raise
@@ -43,73 +43,106 @@ class DailyTrainingTests(TestCase):
         self.assertEqual(getattr(tr.training_options, 'AUTO', None), AUTO)
         default = self.task.default_config
         self.assertIs(default[AUTO], False)
-        self.assertEqual(self.task.config_type[AUTO]['sub_configs'], {True: [tr.TARGET, cp.TRAIN_MODE_KEY, tr.ALLOW]})
-        self.assertEqual(default[tr.TARGET], tr.training_options.DEFAULT_GROUP)
-        self.assertEqual(default['日常筹备'], tr.training_options.CHOOSE)
-        self.assertEqual(self.task.config_type[tr.TARGET]['options'], [*tr.training_options.GROUPS])
-        self.assertEqual(default[tr.RATE], tr.SINGLE)
-        self.assertNotIn(tr.RUNS, default)  # 一键日常不设场数
-        self.assertEqual(default[tr.BUDGET], 180)
-        self.assertEqual(default[tr.RESERVE], 0)
-        self.assertIs(default[tr.ALLOW], False)
+        # 开启后必须先选新的精力消耗方式；旧目标仍保留在原位，但不再直接暴露在第一层。
+        self.assertEqual(self.task.config_type[AUTO]['sub_configs'], {True: [cp.TRAIN_MODE_KEY]})
+        self.assertIs(default[cp.TRAIN_MODE_KEY], cp.MODE_NONE)
+        self.assertEqual(default[cp.TRAIN_COUNT_PLAN_KEY], '[]')
+        self.assertEqual(default[cp.TRAIN_ALL_PLAN_KEY], '[]')
+        self.assertEqual(default[cp.RATE_KEY], cp.RATE_AUTO)
+        for old in (cp.LEGACY_EXPECTED_KEY, cp.LEGACY_TRAIN_PLAN_KEY, '编辑历练刷取清单',
+                    tr.TARGET, *tr.training_options.GROUPS):
+            self.assertNotIn(old, default)
+            self.assertNotIn(old, self.task.config_type)
+        for key in (tr.RUNS, tr.BUDGET, tr.RESERVE):
+            self.assertNotIn(key, default)
+            self.assertNotIn(key, self.task.config_type)
         for key in ('城市地产', '邮件', '城中漫游/足迹', '侦探行令', '保存执行报告', tr.combat.ATTACK,
                     tr.combat.OPTIONAL['parry'], tr.combat.OPTIONAL['dodge']):
             self.assertIs(default[key], True, key)
         self.task.config = dict(default, **{'自动执行授权': True, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE,
-                                            tr.ALLOW: True})
+                                            })
         self.assertNotIn('training', [m.module_id for m in self.task.build_modules()])  # 开关关闭
         self.task.config[AUTO] = True
-        self.assertIn('training', [m.module_id for m in self.task.build_modules()])
-        for allow, rate in ((False,tr.DOUBLE), (True,0), (True,59), (True,61), ('true',tr.SINGLE)):
-            self.task.config.update({tr.ALLOW:allow, tr.RATE:rate})
-            modules = [m.module_id for m in self.task.build_modules()]
-            self.assertNotIn('training', modules)
-            self.assertIn('roam', modules)
-        # 旧字典没有开关时，「不刷」仍表示关闭。
-        legacy = {k: v for k, v in self.task.config.items() if k != AUTO}
-        self.task.config = dict(legacy, **{tr.TARGET: tr.OFF, tr.ALLOW: True, tr.RATE: tr.SINGLE})
         self.assertNotIn('training', [m.module_id for m in self.task.build_modules()])
+        self.assertIn('未选择精力消耗方式', self.task._build_skips[-1].note)
+        # 新方式可以成功试算，但对应执行器未接入前构建阶段明确拒绝，绝不回退到旧的无限续战。
+        self.task.config[cp.TRAIN_MODE_KEY] = cp.MODE_COUNT
+        self.task.config[cp.TRAIN_COUNT_PLAN_KEY] = cp.training_count_to_config((('凶手的执意', 60),))
+        self.assertTrue(cp.training_plan(self.task.config).ok)
+        self.assertNotIn('training', [m.module_id for m in self.task.build_modules()])
+        self.assertIn('尚未接入', self.task._build_skips[-1].note)
+        # 只有完全没有新字段的旧调用字典才走单目标旧实现；旧授权/预算等不影响该旧路径的构建。
+        legacy_base = {k: v for k, v in self.task.config.items() if k != cp.TRAIN_MODE_KEY}
+        for legacy, value in ((tr.ALLOW, False), (tr.ALLOW, True), (tr.RATE, tr.SINGLE), (tr.RATE, tr.DOUBLE),
+                              (tr.RUNS, 0), (tr.RUNS, '3'), (tr.RUNS, 9),
+                              (tr.BUDGET, -1), (tr.BUDGET, 0), (tr.BUDGET, 29), (tr.RESERVE, -1), (tr.RESERVE, 99999)):
+            with self.subTest(legacy=legacy, value=value):
+                self.task.config = dict(legacy_base, **{legacy: value})
+                modules = [m.module_id for m in self.task.build_modules()]
+                self.assertIn('training', modules)
+                self.assertIn('roam', modules)
         self.task.executor.interaction.foreground_input.assert_not_called()
 
     def test_offscreen_description_and_estimate_follow_saved_config(self):
-        """不开界面：读取任务说明、选项说明和运行前写入的预计消耗，核对数字与实际策略同源。"""
+        """不开界面：读取说明、选项说明和运行前试算，核对新计划显示与纯规划同源。"""
         self.assertIn('F10', self.task.description)
         instructions = getattr(self.task, 'instructions', None) or ''
-        self.assertIn('不设固定场数', instructions)
+        self.assertIn('实际可支付的倍率', instructions)
+        self.assertIn('只提供配置与试算', instructions)
         self.assertNotIn('三场', self.task.description + instructions)
-        self.assertIn('填 0 只打一场', self.task.config_tooltip[tr.BUDGET])
+        # 一键日常只展示新的精力方式/多副本方案/倍率，不再展示旧的场数/预算/预留。
+        for key in (tr.RUNS, tr.BUDGET, tr.RESERVE):
+            self.assertNotIn(key, self.task.default_config)
+            self.assertNotIn(key, self.task.config_type)
+        for key in (cp.TRAIN_MODE_KEY, cp.TRAIN_COUNT_PLAN_KEY, cp.TRAIN_ALL_PLAN_KEY, cp.RATE_KEY):
+            self.assertIn(key, self.task.default_config)
+            self.assertIn(key, self.task.config_type)
+        self.assertNotIn(cp.LEGACY_EXPECTED_KEY, self.task.config_type)
         shown = lambda: dict(c.args for c in self.task.info_set.call_args_list)[tr.ESTIMATE]
         self.task.config = dict(self.task.default_config)
         self.task.build_modules()
-        self.assertIn('未启用', shown())
+        self.assertIn('未选择精力消耗方式', shown())
         selected = {AUTO: True, tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE}
-        for change, expected in (({tr.ALLOW:True}, '单倍 30 精力/场 · 预算 180 · 本轮预计最多 6 场、180 精力'),
-                                 ({tr.ALLOW:True, tr.RATE:tr.DOUBLE}, '最多 3 场、180 精力'),
-                                 ({tr.ALLOW:True, tr.RATE:tr.DOUBLE, tr.BUDGET:100}, '最多 1 场、60 精力'),
-                                 ({tr.ALLOW:True, tr.BUDGET:0}, '单场 · 本轮预计最多 1 场、30 精力'),
-                                 ({tr.ALLOW:True, tr.BUDGET:480}, '最多 16 场、480 精力')):
-            self.task.config = {**self.task.default_config, '自动执行授权': True, **selected, **change}
-            self.assertIn('training', [m.module_id for m in self.task.build_modules()])
-            self.assertIn(expected, shown())
-            self.assertIn('不是实际扣除', shown())
-            self.assertNotIn('计划', shown())
-        for change, reason in (({tr.ALLOW:False}, '未授权'), ({tr.ALLOW:True, tr.BUDGET:481}, '预算设置无效'),
-                               ({tr.ALLOW:True, tr.BUDGET:True}, '预算设置无效'),
-                               ({tr.ALLOW:True, tr.RATE:tr.DOUBLE, tr.BUDGET:30}, '低于单场')):
-            self.task.config = {**self.task.default_config, **selected, **change}
-            self.task.build_modules()
-            self.assertIn(reason, shown())
-            self.assertNotIn('最多', shown())
+        count60 = cp.training_count_to_config((('凶手的执意', 60),))
+        count90 = cp.training_count_to_config((('凶手的执意', 90),))
+        all_two = cp.training_all_to_config(('凶手的执意', '资金筹集'))
+        for mode, extra, reason in ((cp.MODE_NONE, {}, '未选择精力消耗方式'),
+                                    (cp.MODE_COUNT, {}, '尚未设置副本'),
+                                    (cp.MODE_COUNT, {cp.TRAIN_COUNT_PLAN_KEY: count60}, '双倍 1 场'),
+                                    (cp.MODE_COUNT, {cp.TRAIN_COUNT_PLAN_KEY: count90}, '共 2 场'),
+                                    (cp.MODE_ALL, {cp.TRAIN_ALL_PLAN_KEY: all_two}, '已选 2 个副本')):
+            with self.subTest(mode=mode, extra=extra):
+                self.task.config = {**self.task.default_config, '自动执行授权': True, **selected,
+                                    cp.TRAIN_MODE_KEY: mode, **extra}
+                modules = [m.module_id for m in self.task.build_modules()]
+                if mode == cp.MODE_ALL and extra:  # 全部消耗已接入一键日常执行器
+                    self.assertIn('training', modules)
+                else:  # 未选择/次数消耗/无效清单仍只试算，不构建执行模块
+                    self.assertNotIn('training', modules)
+                self.assertIn(reason, shown())
+        # 旧预算/场数/预留/周本授权残值不再影响新试算；固定双倍时按60校验每行预算。
+        self.task.config = {**self.task.default_config, '自动执行授权': True, **selected,
+                            cp.TRAIN_MODE_KEY: cp.MODE_COUNT,
+                            cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config((('凶手的执意', 120),)),
+                            cp.RATE_KEY: tr.DOUBLE, tr.RUNS: 99, tr.BUDGET: 480, tr.RESERVE: 60,
+                            tr.ALLOW: True}
+        self.assertTrue(cp.training_plan(self.task.config).ok)
+        self.assertIn('双倍 2 场', cp.training_plan(self.task.config).text)
+        self.assertIn('凶手的执意：预计 120 精力', cp.training_plan(self.task.config).text)
         self.task.executor.interaction.foreground_input.assert_not_called()
 
     def test_one_receipt_then_home_before_roam(self):
+        # 此用例锁定仍在维护的旧单目标执行内核；正式界面默认未选择新模式，构建层不会走到这里。
+        self.task.config.pop(cp.TRAIN_MODE_KEY)
+        self.task.config_type[tr.TARGET] = {'options': [tr.OFF, *tr.training_options.GROUPS]}
         self.task.config.update({tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE, tr.ALLOW:True, tr.RATE:tr.DOUBLE})
         modules = self.task.build_modules()
         names = [m.module_id for m in modules]
-        self.assertEqual(names[names.index('mail'):names.index('roam')+1], ['mail','training','gift','roam'])
+        self.assertEqual(names[names.index('mail'):names.index('roam')+1], ['mail','training','roam'])
         trainer = modules[names.index('training')]
         seen = []
-        def train(task, native, lease, journal, *, prepare, target, receipt, direct_only):
+        def train(task, native, lease, journal, *, prepare, target, receipt, direct_only, auto_rate=False):
+            self.assertTrue(auto_rate)
             self.assertIs(task, self.task)
             self.assertIs(native, self.native)
             self.assertIs(journal, self.gateway.journal)
@@ -140,6 +173,7 @@ class DailyTrainingTests(TestCase):
             self.assertEqual(trainer.run(self.task,lease,self.gateway).status, ModuleStatus.FAILED)
 
     def test_no_follow_up_after_unknown_or_unconfirmed_home(self):
+        self.task.config.pop(cp.TRAIN_MODE_KEY)
         self.task.config.update({tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE,tr.ALLOW:True,tr.RATE:tr.DOUBLE})
         self.task._daily_simple_confirmed = True
         def simulate(task,native,lease,journal,*,receipt,**kwargs):
@@ -155,6 +189,8 @@ class DailyTrainingTests(TestCase):
 
     def test_unreadable_training_level_skips_to_roam_after_safe_return(self):
         from src.daily_flow.modules import training_return
+        self.task.config.pop(cp.TRAIN_MODE_KEY)
+        self.task.config_type[tr.TARGET] = {'options': [tr.OFF, *tr.training_options.GROUPS]}
         self.task.config.update({tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE, tr.ALLOW:True, tr.RATE:tr.DOUBLE})
         trainer = daily_training.DailyTraining(tr.EXERCISE)
         follower = SimpleNamespace(module_id='roam',title='漫游',order=40, supports_menu=True,
@@ -199,6 +235,7 @@ class DailyTrainingTests(TestCase):
             lookup.assert_called_once()
 
     def test_target_change_or_expired_lease_stops_before_navigation(self):
+        self.task.config.pop(cp.TRAIN_MODE_KEY)
         self.task.config.update({tr.TARGET:'日常筹备','日常筹备':tr.TARGETS[1],tr.ALLOW:True,tr.RATE:tr.DOUBLE})
         self.task._daily_simple_confirmed = True
         with acquire_window_lease() as lease:
@@ -210,6 +247,7 @@ class DailyTrainingTests(TestCase):
         self.task.executor.interaction.foreground_input.assert_not_called()
 
     def test_daily_requires_direct_travel_even_after_opening_preparation(self):
+        self.task.config.pop(cp.TRAIN_MODE_KEY)
         self.task.config.update({tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE,tr.ALLOW:True,tr.RATE:tr.DOUBLE})
         scene = [tr.Scene('prep',(344,420),240)]
         moves=[]
@@ -222,7 +260,7 @@ class DailyTrainingTests(TestCase):
         clock = [0]
         self.task.sleep = lambda _: clock.__setitem__(0,clock[0]+1)
         with patch.object(tr,'monotonic',side_effect=lambda:clock[0]), self.assertRaisesRegex(RuntimeError,'直接快速移动'):
-            tr.execute(self.task,native,Mock(),NoPendingJournal(),lambda reward:scene[0],lambda:None,direct_only=True)
+            tr.execute(self.task,native,Mock(),NoPendingJournal(),lambda reward:scene[0],lambda:None,direct_only=True,auto_rate=True)
         self.assertEqual(moves,['training_prep','training_list'])
 
 
@@ -240,6 +278,8 @@ class ResumeCountTests(TestCase):
 
     def setUp(self):
         DailyTrainingTests.setUp(self)
+        self.task.config.pop(cp.TRAIN_MODE_KEY)
+        self.task.config_type[tr.TARGET] = {'options': [tr.OFF, *tr.training_options.GROUPS]}
         self.task.config.update({tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE, tr.ALLOW:True, tr.RATE:tr.DOUBLE})
         self.task._daily_simple_confirmed = True
         self.task.wait_window_ready = Mock(return_value=True)

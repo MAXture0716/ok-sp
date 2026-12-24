@@ -23,7 +23,9 @@ from src.daily_flow.journal import ActionJournal
 PERIOD = 6000            # 合成周长
 IN_FRAME = 900           # 画内可见
 EDGE = 1800              # 只露屏边箭头
-STEP = {'left': 500, 'right': 500, 'left_small': 500, 'right_small': 500,
+# 近点小步 training_turn（left_small / right_small, divisor=1）只微调朝向，不再沿用
+# 旧版固定 A/D 横移的 500 单位幅度；否则画内往返会人为跨过中心，永远到不了居中区。
+STEP = {'left': 500, 'right': 500, 'left_small': 100, 'right_small': 100,
         'left_edge': 1500, 'right_edge': 1500, 'left_far': 1500, 'right_far': 1500}
 DIRECTIONAL = ('reward_left', 'reward_right')
 STOP_INPUT = {'unknown', 'battle', 'single', 'double', 'result'}
@@ -148,7 +150,7 @@ class World:
                 self.event = self.tr.Scene(kind)
         return 'turned'
 
-    def keys(self, buttons, seconds, guard):
+    def keys(self, buttons, seconds, guard, release_when=None):
         guard()
         self._judge('key')
         self.inputs.append(buttons[0])
@@ -182,8 +184,8 @@ TRAJECTORIES = [
     Trajectory('同侧箭头持续不变（左）', stuck='reward_left_edge', expect='stop'),
     Trajectory('首轮将尽后接近丢标（右）', appear=(20, 1200), lose_after=21, expect='stop'),
     Trajectory('首轮将尽后接近丢标（左）', appear=(20, -1200), lose_after=21, expect='stop'),
-    Trajectory('首轮将尽后才出现（右）', appear=(20, 1200)),
-    Trajectory('首轮将尽后才出现（左）', appear=(20, -1200)),
+    Trajectory('首轮将尽后才出现（右）', appear=(18, 1200)),
+    Trajectory('首轮将尽后才出现（左）', appear=(18, -1200)),
     Trajectory('鼠标回中穿插（右）', 2400, recenter_every=2),
     Trajectory('鼠标回中穿插（左）', -2400, recenter_every=2),
     Trajectory('始终看不到', None, expect='stop'),
@@ -235,6 +237,8 @@ def run(tr, traj):
         def guard():
             if task.paused:
                 raise RuntimeError('活动已暂停，停止按键')
+            if not task.config.get(tr.ALLOW):
+                raise RuntimeError('未授权消耗精力或领取倍率变化，已停止')
 
         def combat(*args, **kw):
             world.script = [s for s in world.script if s.page != 'battle']

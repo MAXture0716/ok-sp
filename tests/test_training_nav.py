@@ -3,13 +3,17 @@ import unittest
 from unittest.mock import Mock, patch
 
 from src.daily_flow.modules.training_nav import prepare
-from src.daily_flow.modules.training_run import ALLOW, RATE, SINGLE, Scene
+from src.daily_flow.modules.training_run import ALLOW, RATE, SINGLE, Scene, training_options
 
 
 class TrainingNavTest(unittest.TestCase):
     def run_path(self, pages, enabled=True):
         self.sent = []
-        task = SimpleNamespace(config={ALLOW:enabled, RATE:SINGLE}, sleep=lambda _: None, info_set=Mock())
+        # 独立历练点击运行即授权，旧 ALLOW 开关不再拦截；未授权只由无效倍率或一键日常关闭「自动历练」造成。
+        config = {ALLOW: False, RATE: SINGLE}
+        if not enabled:
+            config[training_options.AUTO] = False
+        task = SimpleNamespace(config=config, sleep=lambda _: None, info_set=Mock())
         scenes = iter(pages)
         current = next(scenes)
         def send(key, point, guard):
