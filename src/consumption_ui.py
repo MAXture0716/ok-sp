@@ -11,7 +11,7 @@ from src.daily_flow import consumption_plan as cp
 
 def configure_training(task):
     """把精力消耗方式挂到历练任务；不覆盖或删除最新主分支原有设置。"""
-    from src.daily_flow.modules import training_options
+    from src.daily_flow.modules import training_options, training_run
     from src.daily_flow.modules.training_targets import TARGET
     task.default_config.update({
         cp.TRAIN_MODE_KEY: cp.MODE_NONE,
@@ -38,7 +38,7 @@ def configure_training(task):
     if training_options.AUTO in task.config_type:
         shown = task.config_type[training_options.AUTO]['sub_configs'][True]
         if cp.TRAIN_MODE_KEY not in shown:
-            at = shown.index(training_options.ALLOW) if training_options.ALLOW in shown else len(shown)
+            at = shown.index(training_run.ALLOW) if training_run.ALLOW in shown else len(shown)
             shown.insert(at, cp.TRAIN_MODE_KEY)
     return task
 
