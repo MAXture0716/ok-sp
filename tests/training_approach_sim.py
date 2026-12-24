@@ -62,7 +62,7 @@ class Trajectory:
     # 以下扰动均从第 N 次移动（W/A/D）之后的第一帧开始
     distance_jump: tuple | None = None    # (N, 帧数, 读数)
     occlude: tuple | None = None      # (N, 帧数)：标记被遮挡
-    flash_prompt: int | None = None   # N：单独闪现一帧交互提示
+    flash_prompt: int | None = None   # N：单独闪现一帧交互提示（注入假帧）
     prompt_gone: bool = False         # 连续两帧提示后，F 前一帧提示消失
     rival: tuple | None = None        # (N, 帧数, 画面)：竞争目标、未知画面或别处标记
     pause_at: int | None = None       # 第 N 次移动后触发 F10（紧急停止）
@@ -81,6 +81,7 @@ class World:
         self.scripted = []            # 来自脚本的帧：其真值即该帧本身
         self.fake = []                # 与真实画面不符的注入帧（竞争目标、别处标记、闪现提示）
         self.inputs = []
+        self.progress = 0.      # 已移动的 0.12 秒步数（连续按住 W 按时长累计）
         self.wrong = 0
         self.near_hint = None
         self.prompt_frames = 0        # 真实画面出现交互提示的帧数（到达提示）
@@ -123,7 +124,7 @@ class World:
         self.frames += 1
         if self.frames == 1:
             self.since = {}
-        moved = sum(k[0] in MOVE_KEYS and not k.startswith(('left', 'right')) for k in self.inputs)
+        moved = int(self.progress + 1e-9)
 
         def active(spec, count):
             if spec is None or moved < spec[0]:
@@ -185,8 +186,8 @@ class World:
         self.yaw += angle if side == 'right' else -angle
         return 'turned'
 
-    def keys(self, buttons, seconds, guard):
-        if not driver_accepts(tuple(buttons), seconds):
+    def keys(self, buttons, seconds, guard, release_when=None):
+        if not driver_accepts(tuple(buttons), seconds, release_when):
             self.violations += 1
             raise RuntimeError('不支持的操作')
         guard()
@@ -194,21 +195,39 @@ class World:
         self.inputs.append(key if seconds >= .12 or key == 'f' else key+'/2')
         if key == 'f':
             self.f += 1
-            truth = self.samples[-1] if self.scripted and self.scripted[-1] else self.truth()
+            truth = self.samples[-1] if self.samples and not self.fake[-1] else self.truth()
             self.wrong += truth.page != 'reward_prompt'
             raise Handoff('f')
         self._check_move(key)
+        if key == 'w':
+            # 真实驱动按住 W 期间按 release_when 轮询（见 hold_keys）；这里用模拟时钟
+            # 逐小步前进，使按住期间的取样能看到移动后的标记与交互提示。
+            held = 0.
+            step = .01 if release_when is not None else seconds
+            while held < seconds - 1e-9:
+                dt = min(step, seconds-held)
+                self.task.sleep(dt)
+                held += dt
+                r = radians(self.yaw)
+                s = self.t.w_step*(dt/.12)
+                self.x += sin(r)*s
+                self.z += cos(r)*s
+                self.yaw += self.t.drift*(dt/.12)
+                self.progress += dt/.12
+                guard()
+                if self.t.pause_at is not None and self.progress + 1e-9 >= self.t.pause_at:
+                    self.task.paused = True
+                guard()
+                if release_when is not None and release_when():
+                    break
+            return
         scale = seconds/.12
         r = radians(self.yaw)
-        if key == 'w':
-            self.x += sin(r)*self.t.w_step*scale
-            self.z += cos(r)*self.t.w_step*scale
-            self.yaw += self.t.drift
-        else:
-            s = self.t.strafe*scale*(1 if key == 'd' else -1)
-            self.x += cos(r)*s
-            self.z -= sin(r)*s
-        if self.t.pause_at is not None and sum(k[0] in MOVE_KEYS for k in self.inputs) >= self.t.pause_at:
+        s = self.t.strafe*scale*(1 if key == 'd' else -1)
+        self.x += cos(r)*s
+        self.z -= sin(r)*s
+        self.progress += scale
+        if self.t.pause_at is not None and self.progress + 1e-9 >= self.t.pause_at:
             self.task.paused = True
 
     def click(self, name, point, guard):
@@ -252,7 +271,9 @@ def trajectories(tr):
         Trajectory('稳定远端提示需重新转向（右）', (3., 3.)),
         Trajectory('距离读数缺失（右）', (.7, 5.), cam=0., no_distance=True),
         Trajectory('距离跳变一帧（右）', (.7, 5.), distance_jump=(2, 1, 40)),
-        Trajectory('距离持续跳变（右）', (.7, 5.), distance_jump=(2, 4, 40)),
+        # 连续按住 W 时，只有角色因漂移离开正前方后主循环才读距离；给这条轨迹一点
+        # 横移漂移，才能在主循环里持续看到跳变读数，而不是被 release_when 提前截断。
+        Trajectory('距离持续跳变（右）', (.3, 3.), drift=2., cam=0., distance_jump=(2, 400, 40)),
         Trajectory('短暂遮挡后同一目标（右）', (.7, 5.), occlude=(2, 12)),
         Trajectory('长时间遮挡（右）', (.7, 5.), occlude=(2, 400), expect='stop'),
         Trajectory('单帧交互提示（右）', (.7, 5.), flash_prompt=2),

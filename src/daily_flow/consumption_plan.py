@@ -1,7 +1,7 @@
-"""精力消耗计划：离线配置、校验与试算；不读游戏、不发输入。
+"""精力消耗授权、多副本计划与离线试算。
 
-这一层只描述用户的选择。预计场数不是实际消耗；执行器接入前，选择任何新计划
-都必须在发送输入前停止，不能借用旧版的宽泛授权代替本计划的明确授权。
+这一层只描述用户的选择，不读游戏、不发输入。真正的执行器仍须在每场
+结算后重新核对游戏里的次数与精力，不能把这里的预计值当成已花费。
 """
 from __future__ import annotations
 
@@ -9,12 +9,9 @@ from dataclasses import dataclass
 import json
 from typing import Any
 
+from src.daily_flow.modules import weekly_review
 from src.daily_flow.modules.training_catalog import GROUPS
-
-# 与 training_run.RATE 的两种取值保持一致；本规划层保持轻量，可脱离 Qt/游戏依赖离线测试。
-RATE_KEY = '领取倍率'
-SINGLE = '单倍（30精力）'
-DOUBLE = '双倍（60精力）'
+from src.daily_flow.modules.training_run import DOUBLE, SINGLE
 
 
 MODE_NONE = '未选择'
@@ -23,27 +20,37 @@ MODE_ALL = '全部消耗'
 MODES = (MODE_NONE, MODE_COUNT, MODE_ALL)
 
 TRAIN_MODE_KEY = '历练精力消耗'
+WEEK_MODE_KEY = '周本精力消耗'
+RATE_KEY = '领取倍率'
+LEGACY_EXPECTED_KEY = '预计消耗'
+LEGACY_WEEK_EXPECTED_KEY = '周本预计消耗'
+LEGACY_TRAIN_PLAN_KEY = '_历练刷取清单'
+LEGACY_PLAN_KEY = '_周本刷取清单'
 TRAIN_COUNT_PLAN_KEY = '_历练次数消耗清单'
 TRAIN_ALL_PLAN_KEY = '_历练全部消耗清单'
 EDIT_TRAIN_PLAN_KEY = '设置历练目标'
 TRAIN_PREVIEW_KEY = '查看历练试算'
-
-WEEK_MODE_KEY = '周本精力消耗'
 WEEK_COUNT_PLAN_KEY = '_周本次数消耗清单'
+WEEK_COUNT_EDIT_KEY = '设置周本次数'
+# 上一版单目标字段只用于迁移清理，不再出现在界面或新配置里。
+WEEK_COUNT_TARGET_KEY = '周本次数目标'
+WEEK_COUNT_VALUE_KEY = '周本次数'
 WEEK_PREVIEW_KEY = '查看周本试算'
-WEEK_COUNT_KEYS = {dungeon: f'{dungeon}次数' for dungeon in ('永恒与瞬息', '告别与焚毁')}
-WEEKLY_DUNGEONS = tuple(WEEK_COUNT_KEYS)
 
-RATE_OPTIONS = (SINGLE, DOUBLE)
+RATE_AUTO = '自动选择'
+RATE_OPTIONS = (RATE_AUTO, SINGLE, DOUBLE)
+
+# 实测面板：周本一次固定 60 精力；日常历练每场 30（双倍 60）。
 WEEKLY_COST = 60
-WEEKLY_MAX_COUNT = 3  # 两个周本次数合计的每周硬上限
+WEEKLY_MAX_COUNT = 3  # 本周可收取次数硬上限；两个周本填写的次数合计不得超过它
 DAILY_UNIT = 30
 MAX_PLANNED_COUNT = 99
 MAX_DAILY_BUDGET = 9990
 
-# 日常历练可直接选择的副本；重案回顾是周本，不混入日常历练清单。
+# 日常历练可直接选择的副本（不含尚未适配的重案回顾编队目标）。
 TRAINING_GROUPS = tuple((group, tuple(names)) for group, names in GROUPS.items() if group != '重案回顾')
 TRAIN_TARGETS = tuple(name for _, names in TRAINING_GROUPS for name in names)
+WEEK_COUNT_KEYS = {dungeon: f'{dungeon}次数' for dungeon in weekly_review.DUNGEONS}
 
 
 @dataclass(frozen=True)
@@ -53,7 +60,6 @@ class Plan:
     lines: tuple[str, ...] = ()
     error: str = ''
     allocations: tuple[tuple[str, int], ...] = ()
-    schedule: tuple[str, ...] = ()
 
     @property
     def text(self) -> str:
@@ -66,8 +72,8 @@ def _whole(value: Any) -> int | None:
     return value if type(value) is int else None
 
 
-def _yes(title, *lines, allocations=(), schedule=()):
-    return Plan(True, title, tuple(lines), allocations=tuple(allocations), schedule=tuple(schedule))
+def _yes(title, *lines, allocations=()):
+    return Plan(True, title, tuple(lines), allocations=tuple(allocations))
 
 
 def _no(message):
@@ -100,7 +106,7 @@ def training_count_entries_from_config(config) -> tuple[tuple[str, int], ...] | 
         return None
     entries = []
     for item in raw:
-        if not isinstance(item, dict) or set(item) != {'target', 'energy'}:
+        if not isinstance(item, dict):
             return None
         name, energy = item.get('target'), _whole(item.get('energy'))
         if name not in TRAIN_TARGETS or energy is None:
@@ -110,12 +116,13 @@ def training_count_entries_from_config(config) -> tuple[tuple[str, int], ...] | 
 
 
 def training_all_targets_from_config(config) -> tuple[str, ...] | None:
-    """全部消耗配置只保存「分类-副本」，没有预算、次数或精力字段。"""
+    """全部消耗配置只有「分类-副本」，没有逐目标次数。"""
     raw = _read_list(config.get(TRAIN_ALL_PLAN_KEY, '[]'))
     if raw is None:
         return None
     targets = []
     for item in raw:
+        # 全部消耗只授权副本，不授权次数；旧原型残留的 count 不能静默带入。
         if (not isinstance(item, dict) or set(item) != {'target'}
                 or item.get('target') not in TRAIN_TARGETS):
             return None
@@ -136,12 +143,12 @@ def training_all_to_config(targets) -> str:
     return json.dumps([{'target': target} for target in targets], ensure_ascii=False, separators=(',', ':'))
 
 
-def validate_training_count_entries(entries, rate=SINGLE) -> str | None:
+def validate_training_count_entries(entries, rate=RATE_AUTO) -> str | None:
     entries = tuple(entries)
     if rate not in RATE_OPTIONS:
         return f'未知的领取倍率：{rate!r}'
     if not entries:
-        return '尚未设置副本。请点「添加副本」，逐行选择分类、副本并填写预计消耗。'
+        return '尚未设置副本。请在历练清单内点「添加副本」，逐行选择分类、副本并填写预计消耗。'
     seen = set()
     for target, energy in entries:
         if target not in TRAIN_TARGETS:
@@ -159,7 +166,7 @@ def validate_training_count_entries(entries, rate=SINGLE) -> str | None:
 def validate_training_all_targets(targets) -> str | None:
     targets = tuple(targets)
     if not targets:
-        return '尚未选择副本。请点「添加副本」，逐行选择分类和副本。'
+        return '尚未选择副本。请在历练清单内点「添加副本」，逐行选择分类和副本。'
     seen = set()
     for target in targets:
         if target not in TRAIN_TARGETS:
@@ -170,28 +177,49 @@ def validate_training_all_targets(targets) -> str | None:
     return None
 
 
-def total_training_runs(energy: int) -> int:
-    """全部消耗：按进入任务时实读精力，每场按 30 计，向下取整。"""
+def training_auto_charges(energy: int) -> tuple[int, ...]:
+    """自动倍率下，按每次领奖页实读余额会实际扣除的精力序列。
+
+    余额≥60时游戏选双倍并扣60；余额30–59只能选单倍扣30；低于30停止。
+    因此不能再按 ``energy // 30`` 预估场数：例如102会先扣60再扣30，只剩12。
+    """
     if type(energy) is not int or energy < 0:
         raise ValueError('实际精力必须是非负整数')
-    return energy // DAILY_UNIT
+    charges = []
+    left = energy
+    while left >= 30:
+        charge = 60 if left >= 60 else 30
+        charges.append(charge)
+        left -= charge
+    return tuple(charges)
 
 
 def split_training_runs(targets, energy: int) -> tuple[tuple[str, int], ...]:
-    """把全部可打场次尽量平分；余数从前往后每个副本先多 1 场。"""
+    """把自动倍率下实际能支付的全部场次按所选顺序尽量平分。
+
+    场次由 ``training_auto_charges`` 决定（双倍60、单倍30交替取决于余额），
+    余下不足30的精力不计；除不尽的场次从前往后各多一场。
+    """
     targets = tuple(targets)
     if not targets or len(set(targets)) != len(targets):
         raise ValueError('分配目标不能为空或重复')
-    total, extra = divmod(total_training_runs(energy), len(targets))
+    if type(energy) is not int or energy < 0:
+        raise ValueError('实际精力必须是非负整数')
+    total, extra = divmod(len(training_auto_charges(energy)), len(targets))
     return tuple((target, total + (1 if index < extra else 0)) for index, target in enumerate(targets))
 
 
 def round_robin_training_runs(targets, energy: int) -> tuple[str, ...]:
-    """按所选顺序轮流排场次，例如精力 95、两目标 → A,B,A。"""
-    remaining = [count for _target, count in split_training_runs(targets, energy)]
+    """把所有可支付场次按选择顺序轮流排给各副本，余数也在首轮依次分配。
+
+    例如精力95、选择[英雄的道路, 护卫的刚韧] → A,B,A；
+    不是先让A连续打两场再换B。每次换本都退出结算页回到大世界后重新进入。
+    """
+    allocations = split_training_runs(targets, energy)
+    remaining = [count for _target, count in allocations]
     schedule = []
     while any(remaining):
-        for index, (target, _count) in enumerate(split_training_runs(targets, energy)):
+        for index, (target, _count) in enumerate(allocations):
             if remaining[index]:
                 schedule.append(target)
                 remaining[index] -= 1
@@ -199,12 +227,13 @@ def round_robin_training_runs(targets, energy: int) -> tuple[str, ...]:
 
 
 def training_plan(config, energy: int | None = None) -> Plan:
-    """离线试算。全部消耗只有在给出实读精力时才计算具体场数与顺序。"""
+    """预览或按已知实际精力计算。全部消耗只在提供 energy 时给出具体场数。"""
     mode = config.get(TRAIN_MODE_KEY, MODE_NONE)
     if mode == MODE_NONE:
         return _no('尚未选择历练的消耗方式。请选择「次数消耗」或「全部消耗」；未选择时不会自动历练。')
+
     if mode == MODE_COUNT:
-        rate = config.get(RATE_KEY, SINGLE)
+        rate = config.get(RATE_KEY, RATE_AUTO)
         entries = training_count_entries_from_config(config)
         problem = validate_training_count_entries(entries if entries is not None else (), rate)
         if problem:
@@ -213,17 +242,27 @@ def training_plan(config, energy: int | None = None) -> Plan:
         for index, (target, budget) in enumerate(entries, 1):
             if rate == SINGLE:
                 runs, detail = budget // 30, f'单倍 {budget // 30} 场'
-            else:
+            elif rate == DOUBLE:
                 runs, detail = budget // 60, f'双倍 {budget // 60} 场'
+            else:
+                doubles, rem = divmod(budget, 60)
+                singles = bool(rem)
+                runs = doubles + int(singles)
+                parts = [piece for piece in ((f'双倍 {doubles} 场' if doubles else ''),
+                                             ('单倍 1 场' if singles else '')) if piece]
+                detail = ' + '.join(parts)
             allocations.append((target, runs))
             lines.append(f'{index}. {training_category(target)} · {target}：预计 {budget} 精力 → {detail}')
-        total_energy = sum(energy for _, energy in entries)
-        total_runs = sum(runs for _, runs in allocations)
+        total_energy, total_runs = sum(x[1] for x in entries), sum(x[1] for x in allocations)
         lines.append(f'合计 {len(entries)} 个副本，预计消耗 {total_energy} 精力、共 {total_runs} 场。')
-        lines.append('按所选固定倍率逐场核验；实际场次与消耗以逐场结算为准。')
+        if rate == RATE_AUTO:
+            lines.append('每场按当时余额重新选择能支付的倍率；实际场次以逐场结算为准。')
+        else:
+            lines.append('按所选固定倍率逐场核验；实际场次以逐场结算为准。')
         lines.append('余额不足、次数耗尽或上次结果不明即停；未执行的部分不计入消耗。')
         return _yes(f'次数消耗 · {len(entries)} 个副本 · 预计 {total_energy} 精力', *lines,
                     allocations=allocations)
+
     if mode != MODE_ALL:
         return _no(f'未知的消耗方式：{mode!r}')
     targets = training_all_targets_from_config(config)
@@ -233,16 +272,15 @@ def training_plan(config, energy: int | None = None) -> Plan:
     rows = [f'{index}. {training_category(target)} · {target}' for index, target in enumerate(targets, 1)]
     if energy is None:
         lines = rows + [
-            '进入历练时读取实际精力：按每场 30 计算可打场数（向下取整），余额不足 30 不执行。',
-            f'将所有场次按以上顺序轮流分给 {len(targets)} 个副本；除不尽的场次从前往后各多 1 场。',
-            '当前仅展示配置和分配规则；实际执行仍须逐场核对精力、剩余次数与结算结果。',
+            '进入历练、开始任务时读取当时实际精力：余额≥60按双倍扣60，30–59按单倍扣30，循环至不足30。',
+            f'将总场数按以上顺序尽量平分给 {len(targets)} 个副本；除不尽的场次从前往后各多 1 场。',
+            '当前仅展示分配规则；实际执行仍须逐场核对精力、入场次数和结算结果。',
         ]
         return _yes(f'全部消耗 · 已选 {len(targets)} 个副本', *lines)
     if type(energy) is not int or energy < 0:
         return _no('实际精力必须是非负整数。')
     allocations = split_training_runs(targets, energy)
-    schedule = round_robin_training_runs(targets, energy)
-    total_runs = len(schedule)
+    total_runs = sum(count for _, count in allocations)
     lines = [f'{index}. {training_category(target)} · {target} ×{count} 场'
              for index, (target, count) in enumerate(allocations, 1)]
     base, extra = divmod(total_runs, len(targets))
@@ -250,40 +288,81 @@ def training_plan(config, energy: int | None = None) -> Plan:
         lines.append(f'当前精力 {energy}，不足 30，本次不执行任何场次。')
     else:
         lines.append(f'当前精力 {energy} → {total_runs} 场（不足 30 的 {energy % 30} 精力不计）。')
-        lines.append('执行顺序：' + ' → '.join(schedule))
         if len(targets) == 1:
             lines.append(f'全部 {total_runs} 场分给唯一选中的副本。')
         elif extra:
             lines.append(f'按所选顺序平分：前 {extra} 个副本各 {base + 1} 场，其余各 {base} 场。')
         else:
             lines.append(f'按所选顺序平分：每个副本各 {base} 场。')
-    lines.append('这是按实际精力计算的计划；逐场核对消耗、剩余次数和结果，不足或结果不明即停。')
+    lines.append('这是按开始任务时精力计算的计划；逐场结算后核对消耗、次数与结果，不足或结果不明即停。')
     return _yes(f'全部消耗 · 当前精力 {energy} → {total_runs} 场 · {len(targets)} 个副本', *lines,
-                allocations=allocations, schedule=schedule)
+                allocations=allocations)
 
 
 def execution_reason_for_training(config) -> str | None:
-    """只有全部消耗已接入新执行器；次数消耗继续明确拒绝，避免回退到旧循环。"""
+    """新计划尚未接多副本执行器时一律拒绝，避免旧单目标循环忽略清单。"""
     plan = training_plan(config)
     if not plan.ok:
         return plan.error
     if config.get(TRAIN_MODE_KEY) == MODE_ALL:
-        return None
-    return '历练的新消耗计划目前仅支持配置与试算，尚未接入执行器；未发送任何输入。'
+        return None  # 已接入一键日常：按自动倍率实际扣费序列分配所选全部目标。
+    return '历练的限定次数/多目标执行器尚未接入；已完成配置与试算，未发送任何输入。'
 
 
-def _weekly_direct_counts(config) -> tuple[tuple[str, int], ...] | None:
+def _weekly_counts(config) -> tuple[tuple[str, int], ...] | None:
     entries = []
-    for dungeon in WEEKLY_DUNGEONS:
-        count = _whole(config.get(WEEK_COUNT_KEYS[dungeon], 0))
+    for dungeon, key in WEEK_COUNT_KEYS.items():
+        count = _whole(config.get(key, 0))
         if count is None or not 0 <= count <= WEEKLY_MAX_COUNT:
             return None
         entries.append((dungeon, count))
     return tuple(entries)
 
 
+def weekly_plan(config) -> Plan:
+    """周本试算：次数消耗逐行选择周本与次数；全部消耗直接读两个次数。"""
+    mode = config.get(WEEK_MODE_KEY, MODE_NONE)
+    if mode == MODE_NONE:
+        return _no('尚未选择周本的消耗方式。请选择「次数消耗」或「全部消耗」；未选择时不会打周本。')
+    dungeons = tuple(weekly_review.DUNGEONS)
+    if mode == MODE_COUNT:
+        legacy = weekly_count_entries_from_config(config)
+        if legacy is None:
+            return _no('周本次数配置格式无效，请在设置页重新填写两个周本的次数。')
+        # 新界面直接编辑两个内嵌次数；保留旧逐行清单的只读兼容供试算迁移。
+        entries = legacy or tuple((dungeon, count) for dungeon, count in (_weekly_counts(config) or ()) if count > 0)
+        problem = validate_weekly_count_entries(entries if entries is not None else ())
+        if problem:
+            return _no(problem if entries is not None else '周本次数配置格式无效，请在设置页重新填写两个周本的次数。')
+        total = sum(count for _, count in entries)
+        lines = [f'{index}. {target} ×{count} 次（最多 {count * WEEKLY_COST} 精力）'
+                 for index, (target, count) in enumerate(entries, 1)]
+        lines += [
+            f'合计 {total} 次，每次固定 {WEEKLY_COST} 精力，计划最多消耗 {total * WEEKLY_COST} 精力。',
+            '按以上顺序执行；每个周本达到所填次数、本周可用次数用尽或余额不足即停，'
+            '不自动增加次数或改打未选择的周本。',
+        ]
+        return _yes(f'次数消耗 · {len(entries)} 个周本 · 共 {total} 次 · 最多 {total * WEEKLY_COST} 精力', *lines,
+                    allocations=entries)
+    if mode != MODE_ALL:
+        return _no(f'未知的消耗方式：{mode!r}')
+    if len(dungeons) != 2:
+        return _no('周本列表与预期不符，停止试算。')
+    entries = _weekly_counts(config)
+    if entries is None:
+        return _no(f'每周最多 {WEEKLY_MAX_COUNT} 次；「{dungeons[0]}次数」和「{dungeons[1]}次数」须为 0–{WEEKLY_MAX_COUNT} 的整数。')
+    problem = validate_weekly_count_entries(tuple((dungeon, count) for dungeon, count in entries if count > 0))
+    if problem:
+        return _no(problem)
+    total = sum(count for _, count in entries)
+    lines = [f'{dungeon}：{count} 次（最多 {count * WEEKLY_COST} 精力）' for dungeon, count in entries]
+    lines.append(f'合计 {total} 次，计划最多消耗 {total * WEEKLY_COST} 精力。')
+    lines.append('按以上顺序执行；每个周本达到所填次数、本周可用次数用尽或余额不足即停止，不自行把次数加到另一个周本。')
+    return _yes('全部消耗 · 每周刷取次数', *lines, allocations=tuple(entries))
+
+
 def weekly_count_entries_from_config(config) -> tuple[tuple[str, int], ...] | None:
-    """旧版逐行选择列表的只读兼容；新界面在两个模式都直接编辑两个内嵌次数。"""
+    """次数消耗：按顺序保存的 (周本, 次数) 行。"""
     raw = _read_list(config.get(WEEK_COUNT_PLAN_KEY, '[]'))
     if raw is None:
         return None
@@ -292,7 +371,7 @@ def weekly_count_entries_from_config(config) -> tuple[tuple[str, int], ...] | No
         if not isinstance(item, dict) or set(item) != {'target', 'count'}:
             return None
         target, count = item.get('target'), _whole(item.get('count'))
-        if target not in WEEKLY_DUNGEONS or count is None or not 1 <= count <= MAX_PLANNED_COUNT:
+        if target not in weekly_review.DUNGEONS or count is None or not 1 <= count <= MAX_PLANNED_COUNT:
             return None
         entries.append((target, count))
     return tuple(entries)
@@ -310,10 +389,10 @@ def weekly_count_to_config(entries) -> str:
 def validate_weekly_count_entries(entries) -> str | None:
     entries = tuple(entries)
     if not entries:
-        return '尚未选择周本。请直接填写两个周本的次数；填 0 表示不打对应周本。'
+        return '尚未选择周本。请直接在设置页填写「永恒与瞬息次数」「告别与焚毁次数」；填 0 表示不打。'
     seen = set()
     for target, count in entries:
-        if target not in WEEKLY_DUNGEONS:
+        if target not in weekly_review.DUNGEONS:
             return f'未知的周本：{target!r}'
         if target in seen:
             return f'周本「{target}」重复；同一周本的次数合并写在一行即可。'
@@ -326,44 +405,45 @@ def validate_weekly_count_entries(entries) -> str | None:
     return None
 
 
-def weekly_plan(config) -> Plan:
-    """周本试算：每次固定 60 精力，两个周本次数合计最多 3 次，不互相补足。"""
-    mode = config.get(WEEK_MODE_KEY, MODE_NONE)
-    if mode == MODE_NONE:
-        return _no('尚未选择周本的消耗方式。请选择「次数消耗」或「全部消耗」；未选择时不会打周本。')
-    if mode not in (MODE_COUNT, MODE_ALL):
-        return _no(f'未知的消耗方式：{mode!r}')
-    direct = _weekly_direct_counts(config)
-    if direct is None:
-        return _no(f'每周最多 {WEEKLY_MAX_COUNT} 次；「{WEEKLY_DUNGEONS[0]}次数」和「{WEEKLY_DUNGEONS[1]}次数」须为 0–{WEEKLY_MAX_COUNT} 的整数。')
-    legacy = weekly_count_entries_from_config(config)
-    if legacy is None:
-        return _no('周本次数配置格式无效，请在设置页重新填写两个周本的次数。')
-    if mode == MODE_COUNT:
-        if legacy:
-            entries = legacy
-        else:
-            entries = tuple((dungeon, count) for dungeon, count in direct if count > 0)
-    else:
-        entries = tuple((dungeon, count) for dungeon, count in direct if count > 0)
-    problem = validate_weekly_count_entries(entries)
-    if problem:
-        return _no(problem)
-    total = sum(count for _, count in entries)
-    lines = [f'{index}. {target} ×{count} 次（最多 {count * WEEKLY_COST} 精力）'
-             for index, (target, count) in enumerate(entries, 1)]
-    lines += [
-        f'合计 {total} 次，每次固定 {WEEKLY_COST} 精力，计划最多消耗 {total * WEEKLY_COST} 精力。',
-        '按以上顺序执行；每个周本达到所填次数、本周可用次数用尽或余额不足即停，'
-        '不自动增加次数或改打未选择的周本。',
-    ]
-    title = (f'次数消耗 · {len(entries)} 个周本 · 共 {total} 次 · 最多 {total * WEEKLY_COST} 精力'
-             if mode == MODE_COUNT else '全部消耗 · 每周刷取次数')
-    return _yes(title, *lines, allocations=entries)
-
-
 def execution_reason_for_weekly(config) -> str | None:
+    """周本新授权尚未接多轮执行器时，宁可停手，也不运行忽略新设置的旧流程。"""
     plan = weekly_plan(config)
     if not plan.ok:
         return plan.error
-    return '周本的新消耗计划目前仅支持配置与试算，尚未接入执行器；未发送任何输入。'
+    return '周本的新消耗计划已完成配置与试算；多周本执行器尚未接入，未发送任何输入。'
+
+
+def migrate_plan_keys(raw, config):
+    """丢弃旧原型字段，避免旧清单或旧预算被误当成新的多副本授权。"""
+    notes = []
+    old = raw.get(LEGACY_PLAN_KEY, config.get(LEGACY_PLAN_KEY))
+    if old is not None:
+        try:
+            items = json.loads(old) if isinstance(old, str) else old
+        except (TypeError, ValueError):
+            items = None
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                dungeon, count = item.get('dungeon'), _whole(item.get('count'))
+                key = WEEK_COUNT_KEYS.get(dungeon)
+                if key and count is not None and 0 <= count <= WEEKLY_MAX_COUNT and key not in raw:
+                    dict.__setitem__(config, key, count)
+                    notes.append(f'已将周本旧清单的「{dungeon}」次数 {count} 搬到「{key}」')
+
+    old_train_mode = raw.get(TRAIN_MODE_KEY, config.get(TRAIN_MODE_KEY))
+    old_weekly_mode = raw.get(WEEK_MODE_KEY, config.get(WEEK_MODE_KEY))
+    obsolete = (LEGACY_EXPECTED_KEY, LEGACY_WEEK_EXPECTED_KEY, LEGACY_TRAIN_PLAN_KEY, '编辑历练刷取清单')
+    had_old = any(key in raw for key in obsolete) or any(key in raw for key in (TRAIN_COUNT_PLAN_KEY, TRAIN_ALL_PLAN_KEY, WEEK_COUNT_PLAN_KEY))
+    if old_train_mode != MODE_NONE and TRAIN_COUNT_PLAN_KEY not in raw and TRAIN_ALL_PLAN_KEY not in raw:
+        dict.__setitem__(config, TRAIN_MODE_KEY, MODE_NONE)
+        notes.append('旧版历练预算/次数清单格式已变更，已恢复为「未选择」，请重新设置副本')
+    if old_weekly_mode == MODE_COUNT and WEEK_COUNT_PLAN_KEY not in raw:
+        dict.__setitem__(config, WEEK_MODE_KEY, MODE_NONE)
+        notes.append('旧版单目标周本次数设置已取消，已恢复为「未选择」，请重新选择各周本和次数')
+    for key in (*obsolete, LEGACY_PLAN_KEY, '分配方式', '编辑刷取清单',
+                WEEK_COUNT_TARGET_KEY, WEEK_COUNT_VALUE_KEY):
+        raw.pop(key, None)
+        config.pop(key, None)
+    return notes

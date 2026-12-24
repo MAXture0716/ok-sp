@@ -59,7 +59,9 @@ class SearchBudget:
     def exhausted(self):
         if self.rounds > ROUND_CAP:
             return f'退回补找超过 {ROUND_CAP} 轮'
-        if self.turns >= TURN_CAP:
+        # 接近流程的「对准转向」同样在改变镜头，必须消耗同一场的总转动上限；
+        # 不能因为阶段或前进后重置了子计数就获得无限次转向。
+        if self.turns + self.aimed >= TURN_CAP:
             return f'实际转向达到 {TURN_CAP} 次'
         if self.recovers >= RECOVER_CAP:
             return f'鼠标回中或边缘重试达到 {RECOVER_CAP} 次'
@@ -108,7 +110,7 @@ class SearchBudget:
         self.tail = (*self.tail, page)[-2:]
 
     def summary(self, last_page):
-        return (f'实际转向={self.turns}/{TURN_CAP}，对准转向={self.aimed}，'
+        return (f'实际转向={self.turns + self.aimed}/{TURN_CAP}，对准转向={self.aimed}，'
                 f'回中/边缘={self.recovers}/{RECOVER_CAP}，无变化={self.stills}/{STILL_CAP}，'
                 f'轮次={self.rounds}/{ROUND_CAP}，重读={self.rereads}，用时={self.spent:.1f}/{SECONDS_CAP:.0f}秒，'
                 f'末次原因={self.reason}，末帧={last_page}，末两帧={"/".join(self.tail) or "无"}')
