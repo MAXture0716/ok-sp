@@ -12,7 +12,8 @@ from src.daily_flow.modules.detective import DetectiveModule
 from src.daily_flow.modules import gift, gift_plan
 from src.daily_flow.modules.mail import MailModule
 from src.daily_flow.modules.roam import RoamModule
-from src import task_settings
+from src import task_settings, consumption_ui
+from src.daily_flow import consumption_plan
 from src.daily_flow.modules import combat, energy_refill, training_run
 from src.daily_flow.modules.daily_training import DailyTraining
 from src.daily_flow.orchestrator import DailyOrchestrator
@@ -43,13 +44,14 @@ class DailyUnifiedTask(BaseTask):
                              '每日送礼默认关闭；开启后给同伴送他喜欢的礼物，不够时用古董币买，可以关掉购买或限制花费。'
                              '历练默认关闭；开启后按分类选择直达副本，另行授权才消耗精力。默认最高已解锁难度、单倍 30 精力，'
                              '可选双倍 60。不设固定场数：按实际余额、领取倍率、剩余预算和预留精力逐场决定，'
-                             '每场结算核验后才继续。运行开始时显示本轮预计最多消耗。'
+                             '每场结算核验后才继续。运行开始时显示本轮预计最多消耗。新增的精力消耗计划仅支持配置，尚未接入执行。'
                              '窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
         self.default_config.update({
             '城市地产': True,
             '邮件': True,
         })
         training_run.configure(self, daily=True)
+        consumption_ui.configure_training(self)
         self.default_config.update({
             combat.ATTACK: True,
             combat.OPTIONAL['parry']: True,
@@ -85,7 +87,14 @@ class DailyUnifiedTask(BaseTask):
         self.info_set(training_run.ESTIMATE, training_run.estimate(config, daily=True).text())
         target = training_run.training_options.selected(config, daily=True)
         self._build_skips = []
-        if target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
+        plan_mode = config.get(consumption_plan.TRAIN_MODE_KEY, consumption_plan.MODE_NONE)
+        if plan_mode != consumption_plan.MODE_NONE:
+            reason = consumption_plan.execution_reason_for_training(config) or '未获得新的消耗授权'
+            self.info_set('历练', reason)
+            self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
+                                                  '历练 · 精力消耗计划', DailyTraining.evidence_level, note=reason))
+            target = training_run.OFF
+        elif target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
             reason = ('跳过重案回顾，尚未适配编队' if target == '永恒与瞬息'
                       else '已跳过，请选择分类和副本，并允许消耗精力领奖')
             self.info_set('历练', reason)

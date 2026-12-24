@@ -18,6 +18,7 @@ AUTO = '自动历练'  # 一键日常的历练开关（#142）
 
 try:
     from src.daily_flow.modules import daily_training, training_run as tr
+    from src.daily_flow import consumption_plan as cp
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
         raise
@@ -42,7 +43,7 @@ class DailyTrainingTests(TestCase):
         self.assertEqual(getattr(tr.training_options, 'AUTO', None), AUTO)
         default = self.task.default_config
         self.assertIs(default[AUTO], False)
-        self.assertEqual(self.task.config_type[AUTO]['sub_configs'], {True: [tr.TARGET, tr.ALLOW]})
+        self.assertEqual(self.task.config_type[AUTO]['sub_configs'], {True: [tr.TARGET, cp.TRAIN_MODE_KEY, tr.ALLOW]})
         self.assertEqual(default[tr.TARGET], tr.training_options.DEFAULT_GROUP)
         self.assertEqual(default['日常筹备'], tr.training_options.CHOOSE)
         self.assertEqual(self.task.config_type[tr.TARGET]['options'], [*tr.training_options.GROUPS])

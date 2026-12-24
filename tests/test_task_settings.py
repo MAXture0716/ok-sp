@@ -23,6 +23,7 @@ AUTO = '自动历练'
 try:
     from src.daily_flow.modules import bounty, combat, training_options, training_run as tr
     from src.daily_flow.modules.training_goal import GOAL, ONLY
+    from src.daily_flow import consumption_plan as cp
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
         raise
@@ -66,7 +67,7 @@ def first_screen():
     return {
         'DailyUnifiedTask': [AUTO],
         'CombatTask': [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']],
-        'TrainingTask': [tr.TARGET, GOAL, tr.ALLOW, tr.RATE, tr.energy_refill.LIMIT],
+        'TrainingTask': [tr.TARGET, cp.TRAIN_MODE_KEY, GOAL, tr.ALLOW, tr.RATE, tr.energy_refill.LIMIT],
         'CoffeeTask': ['领取次数', '通关后进入下一关'],
         'VineTask': ['领取次数'],
         'HotelTask': [hotel, '旅馆自动选人', '旅馆选牌策略'],
@@ -116,7 +117,7 @@ class LayoutTests(unittest.TestCase):
                     self.assertIn(key, getattr(task, 'advanced_keys', ()))
         # 一键日常的目标与授权只在开启自动历练后出现；两级联动保持原样。
         daily = make('DailyUnifiedTask')
-        self.assertEqual(daily.config_type.get(AUTO, {}).get('sub_configs'), {True: [tr.TARGET, tr.ALLOW]})
+        self.assertEqual(daily.config_type.get(AUTO, {}).get('sub_configs'), {True: [tr.TARGET, cp.TRAIN_MODE_KEY, tr.ALLOW]})
         for task in (daily, make('TrainingTask')):
             self.assertEqual(task.config_type[tr.TARGET]['sub_configs'],
                              {group: [group] for group in training_options.GROUPS})
@@ -538,7 +539,7 @@ class OffscreenFormTests(unittest.TestCase):
         self.assertFalse(hidden & set(self.visible(form)))
         form.config_widget_by_key[AUTO].switch_button.setChecked(True)
         shown = self.visible(form)
-        self.assertEqual(shown[:5], [AUTO, tr.TARGET, training_options.DEFAULT_GROUP, tr.ALLOW, ADVANCED])
+        self.assertEqual(shown[:6], [AUTO, tr.TARGET, training_options.DEFAULT_GROUP, cp.TRAIN_MODE_KEY, tr.ALLOW, ADVANCED])
         self.assertEqual([g for g in training_options.GROUPS if g in shown], [training_options.DEFAULT_GROUP])
         target = form.config_widget_by_key[tr.TARGET].combo_box
         target.setCurrentIndex(list(training_options.GROUPS).index('潜质探索'))
@@ -557,8 +558,8 @@ class OffscreenFormTests(unittest.TestCase):
     def test_standalone_training_shows_two_level_dropdowns_without_scrolling_past_combat(self):
         task, form = self.form('TrainingTask')
         shown = self.visible(form)
-        self.assertEqual(shown[:8], [tr.TARGET, training_options.DEFAULT_GROUP, GOAL, ONLY, tr.ALLOW, tr.RATE,
-                                     tr.energy_refill.LIMIT, ADVANCED])
+        self.assertEqual(shown[:9], [tr.TARGET, training_options.DEFAULT_GROUP, cp.TRAIN_MODE_KEY, GOAL, ONLY, tr.ALLOW,
+                                     tr.RATE, tr.energy_refill.LIMIT, ADVANCED])
         self.assertEqual((task.config[GOAL], task.config[ONLY]), (True, False))
         self.assertNotIn(combat.ATTACK, shown)
 

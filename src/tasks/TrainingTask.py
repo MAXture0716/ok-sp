@@ -4,7 +4,8 @@ from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import (
     combat, energy_refill, training_goal, training_options, training_queue, training_run)
 from src.daily_flow.modules.training_nav import prepare
-from src import task_settings
+from src import task_settings, consumption_ui
+from src.daily_flow import consumption_plan as cp
 from src.daily_flow import stop_outcome
 from src.tasks.CombatTask import TIMEOUT, CombatTask
 
@@ -20,10 +21,12 @@ class TrainingTask(CombatTask):
         self.description = '从大世界、主菜单或历练页开始，打最高已解锁难度。授权后才消耗精力。按住 F10 停止。'
         self.instructions = ('从大世界、主菜单或历练页开始。自动打最高已解锁难度，默认一场。授权后默认单倍 30 精力，可选双倍 60 精力。'
                              '可设连续挑战场数、本轮总预算（含首场）和预留精力。运行开始时显示本轮预计最多消耗。战斗中接手不领奖，也不续战。'
-                             '也可编排多个副本的队列，各项共用本轮预算。窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
+                             '也可编排多个副本的队列，各项共用本轮预算。窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。'
+                             '新增的「次数消耗 / 全部消耗」计划目前仅支持设置与离线试算，尚未接入执行；选择后不会发送任何输入。')
         self.default_config.pop(combat.SINGLE, None)
         training_run.configure(self)
         training_queue.configure(self)
+        consumption_ui.configure_training(self)
         self.default_config.update({training_goal.GOAL: True, training_goal.ONLY: False})
         self.config_type[training_goal.GOAL] = {'sub_configs': {True: [training_goal.ONLY]}}
         self.arrange_settings()
@@ -33,7 +36,7 @@ class TrainingTask(CombatTask):
         descriptions = getattr(self, 'config_description', {})
         tips = {key: descriptions[key] for key in (ENABLE, QUEUE) if key in descriptions}
         task_settings.arrange(
-            self, [training_run.TARGET, training_goal.GOAL, training_run.ALLOW, training_run.RATE, energy_refill.LIMIT],
+            self, [training_run.TARGET, cp.TRAIN_MODE_KEY, training_goal.GOAL, training_run.ALLOW, training_run.RATE, energy_refill.LIMIT],
             [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.LOCK_ONCE,
              '大招 Q', '技能 E', training_run.RUNS, training_run.BUDGET, training_run.RESERVE,
              ENABLE, QUEUE, TIMEOUT],
@@ -177,6 +180,9 @@ class TrainingTask(CombatTask):
         self._receipt = self._queue = None
         self._potions = []
         self.check_exit_policy()
+        if self.config.get(cp.TRAIN_MODE_KEY, cp.MODE_NONE) != cp.MODE_NONE:
+            self._refuse(cp.execution_reason_for_training(self.config) or '未获得新的消耗授权')
+            return None
         journal = ActionJournal()
         with acquire_window_lease() as lease:
             self.note_start(journal)

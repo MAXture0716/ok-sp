@@ -157,6 +157,7 @@ def install():
     """给 OK 任务设置表单补悬停提示和不落盘的展开开关。不改 site-packages，失败时保持原生表单。"""
     try:
         from ok.ui.qt.tasks.config_form import ConfigForm
+        from src import consumption_ui
     except Exception:
         return False
     original = ConfigForm._create_config_widget
@@ -164,6 +165,12 @@ def install():
         return True
 
     def create(form, key, value):
+        try:
+            inline = consumption_ui.create_inline_widget(form, key)
+            if inline is not None:
+                return inline
+        except Exception:
+            pass  # 内嵌编辑器失败时退回原生按钮，不影响其它设置
         widget = original(form, key, value)
         try:
             decorate(widget, getattr(form, 'task', None), key)
