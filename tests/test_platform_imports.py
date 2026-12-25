@@ -49,6 +49,7 @@ NEEDS_PLATFORM = {
     'src.tasks.DailyReadTask': 'OK BaseTask',
     'src.tasks.DailyRoundTask': 'OK BaseTask',
     'src.tasks.DailyUnifiedTask': 'OK BaseTask',
+    'src.tasks.WeeklyReviewTask': 'OK BaseTask，复用一键日常窗口与超时保护',
     'src.tasks.EstateTask': 'OK BaseTask',
     'src.tasks.AssistTask': 'OK TriggerTask',
     'src.tasks.FramePumpTask': 'OK TriggerTask',

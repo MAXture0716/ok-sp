@@ -160,9 +160,14 @@ class KeyInsideTests(unittest.TestCase):
     def test_entrance_prompt_needs_its_label_as_well_as_the_key(self):
         from src.daily_flow.modules.training_run import recognize
         for label, key, page in ((True, True, 'open_prompt'), (True, False, 'unknown'), (False, True, 'unknown')):
-            hit = lambda name, *a: (1100, 563) if name == 'training_start' and label else None
+            def hit(name, *a):
+                if name == 'training_start':
+                    return (1100, 563) if label else None
+                if name in ('training_interact', 'training_reward_f'):
+                    return (1100, 563) if key else None
+                return None
             with self.subTest(label=label, key=key):
-                self.assertEqual(recognize(None, None, hit, plain_key=lambda: key).page, page)
+                self.assertEqual(recognize(None, None, hit).page, page)
 
     def test_bright_key_also_needs_clear_alt(self):
         def hit(alt):

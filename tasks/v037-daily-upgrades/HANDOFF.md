@@ -1,0 +1,12 @@
+# v0.0.37 日常能力接入 — HANDOFF（2026-12-25 19:45 更新）
+
+- 分支与基线：`feat/v037-daily-merged`（本地 worktree `F:\ok-sp-c\v037-merge`，fork `MAXture0716/ok-sp`），HEAD `13cc1c5`；基线官方 `v0.0.37`（`24b5b1e`，合并 `c8cd241`）+ main `3c317eb`（`4bef209`）+ 上游 `672321b` 旅馆文件同步（`582b500`、`0000edb`）。**PR #341 已由 lead 关闭**：未实机验证就提 PR，且维护者要求拆分为单功能 PR。当前不 push、不新开 PR，先实机与拆分。
+- 已接能力（离线验证）：一键日常内嵌「自动战斗」分组与历练精力消耗 UI（次数/全部/未选择不执行）、`consumption_plan.py`/`consumption_ui.py`；`daily_training.DailyTrainingCount/All`、`training_reward_star.py`、auto_rate/charged 校验；自动重案回顾独立任务 `WeeklyReviewTask` + `weekly_plan_runner`/`weekly_review_runner`/`weekly_ledger_ui`；`energy_refill.bottles_for_costs/before_training(costs=)`。独立「自动历练」保持官方 v0.0.37 原设置与原执行器（队列/培养目标/补能/预算），新内嵌 UI 只在「一键日常」生效。
+- 保留上游：training_run 以官方 `v0.0.37` 为底稿增量加钩子（官方 approach/search/reread/领奖/重试/失败文案均在）；`estate_live.py` 纯追加；官方 F10、地产协助、旅馆/刷狼人/打轴均保留。真实 v0.0.37（非 v0.0.36 派生场景）仍待系统性实机。
+- 实机记录：`tmp/live-v037-ok.log`（19:25 首跑）、`tmp/live-v037-ok2.log`（19:32 二跑）、报告 `tmp/portable-v037-live/ok-sp/data/apps/ok-sp/working/reports/daily/`、配置快照 `tmp/live-evidence/before_daily.json`。
+- 首跑（用户开启一键日常：地产/地产协助/邮件/自动战斗/自动历练-全部消耗[亡者的谕示、救星的援手]/自动重案回顾次数0）：
+  - 报告序列化崩溃已修：`ModuleResult` 的 evidence_level 必须传枚举，不能传字符串 `'未执行'`（`DailyUnifiedTask.py:207`、`WeeklyReviewTask.py:54/59` → `WeeklyReviewModule.evidence_level`）；补 `tests/test_weekly_review_runner.py` 回归，commit `13cc1c5`。
+  - 城市地产：19:26:20 提交 `estate:income` 后 19:26:30 报待核验（窗口失焦+入页标题证据被判缺失）。人工核对到账：余额 `16 / 198,190` → `343,744 / 208,036`，普通收益清空并出现约 299s 冷却；已在「待核验记录」执行核对归档，原记录移至 `working/configs/pending-archive/daily-pending-estate-20261225-192831-138230900-4e46f6.json`（归档仅解除锁定，不等于到账）。用户要求地产有 bug 先关 → UI 已关闭「城市地产」「地产协助」。
+- 二跑（地产关，游戏在大世界；用户此前手动Esc可正常开主菜单）：从 world 起点执行 reward_esc 后 8 秒仍识别 reward_home，邮件/历练/漫游/侦探都失败，历练「操作模式检查 world」后约6秒报 RuntimeException“未确认简化模式或返回页面…”，全部 0 动作；唯一窗口打断是 19:33:09 探险行令。报告正常保存（修复有效）。周本因重启后 `周本精力消耗=未选择` 被跳过。无新待核验、无资源消耗。根因未定：可能实机时其他工具窗口抢焦点/按键未达，或发送 Esc 的路径与环境问题，非已证实代码缺陷。19:39 用户按 Esc 取消继续启动→等待用户明确许可再跑，禁止自动重试。
+- 测试：`tests.test_weekly_review_runner tests.test_task_settings tests.test_weekly_plan_runner` Ran 94 OK（skipped=7，2026-12-25 19:40）。此前 PR 阶段离线：官方 4 组 CI 全绿（group1 465/group2 491/group3 700/group4 2615 skipped21）及 `python -S` 16 OK；`test_combat_task_entry` 单独运行有 numpy 重复导入环境伪影（预导入 numpy 后 2 OK）。
+- 未解决/下一步：1) 用户许可后从主菜单重启一键日常（避免任何 UI 抢焦点），验证全部消耗、次数消耗/自动倍率、星芒领奖、周本计数/全部消耗；2) 未到账不要称成功；3) 地产 bug 留给后续单卡，当前保持 OFF；4) 转向动态校准用户决定暂不做；5) 不 push 不发布，待实机成熟后按单能力拆分。

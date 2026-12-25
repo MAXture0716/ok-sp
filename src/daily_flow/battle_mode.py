@@ -86,7 +86,17 @@ def switch_mode(read, send, sleep, *, return_world=False, allow_combat=False):
             raise RuntimeError('正在战斗中，请回到大世界或主菜单后执行日常')
         return '战斗中已显示简化模式'
     if current[0] == 'world':
-        current = go(current,'menu')
+        try:
+            current = go(current,'menu')
+        except RuntimeError:
+            # 刚启动任务时游戏可能还没有处理第一下按键。只有画面仍是同一个
+            # 大世界时才补发一次；若已经离开大世界（菜单但识别暂未稳定），
+            # 再按一次 Esc 反而会把菜单关掉，因此绝不重试。
+            latest = read()
+            if latest != current:
+                raise
+            send(*latest)
+            current = wait('menu')
     if current[0] == 'menu':
         current = go(current,'settings','classic','simple')
     if current[0] == 'settings':

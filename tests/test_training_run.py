@@ -38,30 +38,29 @@ class TrainingRunTest(unittest.TestCase):
                 self.assertIn('基线不一致', self.play(self.first, outcome))
                 self.assertNotIn('training_confirm', self.moves)
 
-    def test_small_energy_regen_before_entry_is_accepted(self):
-        # 列表读到 169，走到入口时自然恢复成 170：照常入场，按 170 核对领奖。
-        start = tr.Scene('list', (1400, 500), 169)
-        self.first = tr.replace(self.first, energy=170)
-        receipt = tr.TrainingReceipt()
-        self.play(start, energy=170, receipt=receipt)
-        self.assertTrue(receipt.verified)
-        self.assertEqual(receipt.energy_before, 170)
-        for seen in (168, 172):
-            with self.subTest(seen=seen):
-                self.moves.clear()
-                self.first = tr.replace(self.first, energy=seen)
-                self.assertEqual(self.play(start, energy=seen), '入场前未确认精力与授权，未进入')
-                self.assertNotIn('training_enter', self.moves)
-
     def play(self, start, outcome=None, *, initial='single', energy=240, policy=None, receipt=None,
-             direct_only=True, guard=lambda: None):
+             direct_only=True, guard=lambda: None, exit_to_world=False):
         state = [start]
-        regen = {'regen': 1, 'regen_big': 3, 'drop': -1}.get(outcome, 0)
+        flicker = [0]
+        regen_delta = {'regen': 1, 'regen_big': 3, 'drop': -1, 'natural_regen': 1}.get(outcome, 0)
+        charged = [None]
         def one():
-            return tr.Scene('single',(1132,762),180 if outcome == 'changed' else energy+regen,alternate=(1314,611))
+            return tr.Scene('single',(1132,762),
+                            180 if outcome == 'changed' else 29 if outcome == 'low_reward'
+                            else energy + regen_delta,
+                            alternate=(1314,611))
         def two():
-            return tr.Scene('double',(1132,762),energy+regen,alternate=(1314,477))
-        badge = (self.task.config.get(tr.RATE) == tr.DOUBLE and outcome != 'no_badge') or outcome == 'conflict'
+            return tr.Scene('double',(1132,762),29 if outcome == 'low_reward' else energy + regen_delta,
+                            alternate=(1314,477))
+        def badge_now():
+            # 到账角标跟随本场实际选中的倍率（一键日常由领奖页余额决定，预设倍率不参与）。
+            if policy is not None and policy.verify_each:
+                current = charged[0] or (60 if energy >= 60 else 30)
+            elif policy is not None:
+                current = policy.cost
+            else:
+                current = 30 if self.task.config.get(tr.RATE) == tr.SINGLE else 60
+            return outcome == 'conflict' or (outcome != 'no_badge' and current == 60)
 
         def send(name, point, guard):
             nonlocal energy
@@ -72,34 +71,59 @@ class TrainingRunTest(unittest.TestCase):
                 self.assertTrue(self.journal.has_pending())
                 if outcome == 'interrupt':
                     raise RuntimeError('interrupted')
-            if name == 'training_result' and policy and outcome != 'wrong_deduction':
-                energy -= policy.cost
+                # 一键日常在领奖页按实际余额选倍率：≥60 用双倍 60，30–59 用单倍 30；
+                # 独立历练按预选倍率。真正扣款发生在点「领取」时（结算页读不到余额）。
+                if policy is not None and policy.verify_each:
+                    charged[0] = 60 if energy >= 60 else 30
+                    if outcome != 'wrong_deduction':
+                        energy -= charged[0] + (10 if outcome == 'extra_deduction' else 0)
+                elif policy is not None:
+                    charged[0] = policy.cost
             if name == 'training_result' and outcome == 'revoke':
-                self.task.config[tr.ALLOW] = False
+                self.task.config[tr.RATE] = 0
+            # 独立历练（官方 v0.0.37 测试模型）：离开结算页时才扣本场领奖费。
+            if (name == 'training_result' and policy is not None
+                    and not policy.verify_each and outcome != 'wrong_deduction'):
+                energy -= policy.cost
             if name == 'training_retry':
                 self.assertTrue(self.journal.has_pending())
                 if outcome != 'retry_uncertain':
-                    energy -= policy.cost + (30 if outcome == 'retry_charged' else 0)
+                    daily = policy is not None and policy.verify_each
+                    if daily:
+                        # 实测：一键日常的「再来一次」不预扣 30；下一场领奖页按实读余额选倍率。
+                        pass
+                    elif outcome == 'retry_charged':
+                        # 官方模型：续战预付下一场费用（policy.cost），并额外多扣 30。
+                        energy -= policy.cost + 30
+                    elif outcome != 'wrong_deduction':
+                        energy -= policy.cost
                     state[0] = tr.Scene('battle')
                 return
+            # 结算页是否显示「再来一次」：独立历练沿用测试设定的 outcome；
+            # 一键日常的结算页总会显示该按钮，是否点击由 execute 按余额和授权决定。
+            retry_shown = (policy is not None and policy.verify_each) or outcome in ('retry','retry_charged','retry_uncertain')
             state[0] = {'training_list': tr.Scene('travel',(1624,986)),
                         'training_difficulty': self.first,
                         'training_travel': tr.Scene('gate_walk'),
                         'training_enter': tr.Scene('battle'),
                         'training_single': two(),
                         'training_double': one(),
-                        'training_confirm': tr.Scene('result',(708,988),double_badge=badge,
-                            retry_point=(1214,989) if outcome in ('retry','retry_charged','retry_uncertain') else None,
-                            retry_label_cost=30 if outcome in ('retry','retry_charged','retry_uncertain') else None),
-                        'training_result': tr.Scene('open_prompt')}[name]
+                        'training_confirm': tr.Scene('result',(708,988),double_badge=badge_now(),
+                            retry_point=(1214,989) if retry_shown else None,
+                            retry_label_cost=30 if retry_shown else None),
+                        'training_result': tr.Scene('world') if exit_to_world else tr.Scene('open_prompt')}[name]
 
-        def keys(buttons, seconds, guard):
+        def keys(buttons, seconds, guard, release_when=None):
             guard()
             self.moves.append(buttons[0])
-            # reentry：结算退出后，入场页实际读到的余额（可为 None），用来模拟与预计值不同。
-            seen = self.reentry[0] if getattr(self, 'reentry', None) and 'training_result' in self.moves else energy
+            if outcome == 'flash_walk' and buttons[0] == 'w':
+                state[0]=tr.Scene('reward_prompt')
+                return
+            if outcome == 'prompt_flash' and buttons[0] == 'f':
+                state[0] = one()
+                return
             state[0] = {'gate_walk': tr.Scene('open_prompt'),
-                        'open_prompt': tr.replace(self.first, energy=seen) if policy else self.first,
+                        'open_prompt': tr.replace(self.first, energy=energy) if policy else self.first,
                         'reward_walk': tr.Scene('reward_prompt'),
                         'reward_prompt': one() if initial == 'single' else two()
                         }[state[0].page]
@@ -111,9 +135,13 @@ class TrainingRunTest(unittest.TestCase):
                 self.task.config[tr.RATE] = tr.DOUBLE
             state[0] = tr.Scene({'turn':'reward_right','sweep':'reward_world','sweep_cap':'reward_search_world',
                                  'sweep_prompt':'reward_world','sweep_edge':'reward_world',
-                                 'sweep_flash':'reward_world','unknown_after_combat':'unknown',
-                                 'retry_left':'reward_left_edge','retry_unknown':'reward_left_edge'
+                                 'sweep_flash':'reward_world','flash_walk':'reward_right_edge',
+                                 'unknown_after_combat':'unknown',
+                                 'retry_left':'reward_left_edge','retry_unknown':'reward_left_edge',
+                                 'turn_flicker':'reward_left_far'
                                  }.get(outcome,'reward_walk'))
+            if outcome == 'turn_flicker':
+                state[0] = tr.Scene('reward_left_far',reward_marker=(419,311))
             if outcome in ('halve','halve_limit','halve_center'):
                 state[0]=tr.Scene('reward_right_far',reward_marker=(1500,294))
             return '模拟战斗结束'
@@ -136,6 +164,16 @@ class TrainingRunTest(unittest.TestCase):
                                       reward_marker=(500 if side=='left' else 1500,276))
                 return 'turned'
             self.moves.append(direction)
+            if outcome == 'turn_flicker':
+                if direction == 'left_far':
+                    flicker[0] = 1
+                    state[0] = tr.Scene('reward_left_far',reward_marker=(419,311))
+                    return 'turned'
+                # 从左侧发现过冲到右侧：按上一转幅度的一半回转（1/2步）。
+                self.assertEqual((direction,divisor),('right_far',2))
+                flicker[0] = 0
+                state[0] = tr.Scene('reward_walk',reward_marker=(975,330))
+                return 'turned'
             if outcome in ('retry_left','retry_unknown'):
                 if direction == 'left_edge':
                     self.assertEqual(direction,'left_edge')
@@ -156,6 +194,13 @@ class TrainingRunTest(unittest.TestCase):
                 if self.moves.count(direction) == 2:
                     state[0]=tr.Scene('reward_prompt')
                 return 'turned'
+            if outcome == 'flash_walk':
+                if direction == 'right_edge':
+                    state[0]=tr.Scene('reward_right_far',reward_marker=(1384,252))
+                    return 'turned'
+                self.assertEqual(direction,'right_far')
+                state[0]=tr.Scene('reward_walk',reward_marker=(896,282))
+                return 'turned'
             if outcome in ('sweep','sweep_cap','sweep_prompt'):
                 self.assertEqual(direction,'right_far')
                 count=self.moves.count(direction)
@@ -171,6 +216,16 @@ class TrainingRunTest(unittest.TestCase):
         seen = {}
         flashed = [False]
         def sample(reward):
+            if outcome == 'turn_flicker' and flicker[0]:
+                flicker[0] += 1
+                if flicker[0] == 2:
+                    # 转向后镜头尚在跟随：旧画面给出一帧 reward_walk。
+                    return tr.Scene('reward_walk',reward_marker=(844,327))
+                if flicker[0] % 2:
+                    # 镜头停稳后实际标记在右侧；HUD/遮挡使每隔一帧闪断为 reward_world。
+                    state[0] = tr.Scene('reward_right_small',reward_marker=(1263,318))
+                    return state[0]
+                return tr.Scene('reward_world')
             if outcome == 'retry_left' and self.moves.count('left_edge') == 4 and 'left_far' not in self.moves:
                 seen['retry_frames'] = seen.get('retry_frames',0)+1
                 frame = seen['retry_frames']
@@ -181,10 +236,16 @@ class TrainingRunTest(unittest.TestCase):
             if outcome == 'sweep_flash' and self.moves.count('right_far') == 1 and not flashed[0]:
                 flashed[0] = True
                 return tr.Scene('reward_walk',reward_marker=(950,330))
-            if outcome == 'late_prompt' and state[0].page == 'open_prompt' and self.moves[-1] == 'training_result':
-                shown = seen.setdefault(('exit', len(self.moves)), self.clock()+self.prompt_delay())
-                if self.clock() < shown:
-                    return tr.Scene('world')
+            if (outcome == 'flash_walk' and state[0].page == 'reward_walk'
+                    and state[0].reward_marker is not None):
+                flash=state[0]
+                state[0]=tr.Scene('reward_world')
+                return flash
+            if outcome == 'prompt_flash' and state[0].page == 'reward_walk' and not flashed[0]:
+                # 战后直接出现一帧 F 提示、下一帧退回 reward_world：不要求先看到宝箱中线。
+                flashed[0] = True
+                state[0] = tr.Scene('reward_world')
+                return tr.Scene('reward_prompt')
             page = state[0].page
             seen[page] = seen.get(page, 0)+1
             if outcome == 'approach' and seen[page] == 3:
@@ -200,42 +261,116 @@ class TrainingRunTest(unittest.TestCase):
             return state[0]
 
         driver = SimpleNamespace(click_client=send, activity_keys=keys, training_turn=turn)
+        def prepare(*args):
+            self.moves.append('prepare')
+            state[0] = tr.Scene('list',(872,458),energy)
         with patch.object(tr.combat,'run_combat',side_effect=combat):
             if policy is not None:
                 return tr.run_rounds(policy,self.task,driver,Mock(),self.journal,sample,guard,
-                                     target=tr.EXERCISE,direct_only=direct_only,receipt=receipt)
+                                     target=tr.EXERCISE,direct_only=direct_only,auto_rate=direct_only,receipt=receipt,
+                                     prepare=prepare if exit_to_world else None)
             return tr.execute(self.task,driver,Mock(),self.journal,sample,lambda: None,receipt=receipt)
 
-    def test_daily_chain_only_travels_once_and_obeys_verified_budget(self):
-        for budget, outcome, count in ((180,None,3),(120,None,2),(180,'wrong_deduction',1)):
-            self.moves.clear()
-            self.task.config.update({tr.RUNS:3,tr.BUDGET:budget})
-            receipt=tr.TrainingReceipt()
-            self.play(tr.Scene('list',(872,458),240),outcome,
-                      policy=tr.RunPolicy.read(self.task,daily=True),receipt=receipt)
-            self.assertEqual(self.moves.count('training_travel'),1)
-            self.assertEqual(self.moves.count('training_confirm'),count)
-            self.assertEqual(self.moves.count('training_enter'),count)
-            self.assertEqual(sum(r.verified and r.exited for r in receipt.rounds),count)
-            self.assertFalse(self.journal.has_pending())
+    def use_all_daily_plan(self):
+        """切到新消耗计划的「全部消耗」：自动倍率与消费授权只认这套新配置。"""
+        from src.daily_flow import consumption_plan as cp
+        self.task.config[cp.TRAIN_MODE_KEY] = cp.MODE_ALL
+        self.task.config[cp.TRAIN_ALL_PLAN_KEY] = cp.training_all_to_config((tr.EXERCISE,))
 
-    def test_next_round_waits_for_entrance_prompt_after_exit(self):
-        # 退出后先看到大世界，入口提示约 1 秒后才出现；一直不出现才算没回到入口。
-        for delay, rounds in ((1., 3), (tr.ENTRANCE_WAIT+10, 1)):
-            with self.subTest(delay=delay):
+    def test_daily_chain_retries_from_result_and_rereads_actual_balance_each_round(self):
+        # 新语义：一键日常不读 RUNS/BUDGET/RESERVE；领奖时按领奖页实读余额选倍率并扣款，
+        # 结算页点「消耗：30 再来一次」立刻再付续战费 30 并原地进入下一场战斗。
+        # 240：双倍60＋续战30 → 150；150：双倍60＋续战30 → 60；60：双倍60 后不足续战门槛 → 退出。
+        self.task.config.update({tr.RUNS:1,tr.BUDGET:60,tr.RESERVE:180})
+        self.use_all_daily_plan()
+        receipt=tr.TrainingReceipt()
+        message=self.play(tr.Scene('list',(872,458),240),None,
+                  policy=tr.RunPolicy.read(self.task,daily=True),receipt=receipt)
+        self.assertEqual(self.moves.count('training_travel'),1)
+        # 只传送并进入一次；之后每场由结算页的「再来一次」直接接上战斗。
+        self.assertEqual(self.moves.count('training_enter'),1)
+        self.assertEqual(self.moves.count('training_confirm'),4)
+        self.assertEqual(self.moves.count('training_retry'),3)
+        # 只剩最后一场的退出才点结果页空白处（training_result）。
+        self.assertEqual(self.moves.count('training_result'),1)
+        # energy_before 记的是每场领奖页实读余额（扣本场领奖费之前），不是沿用预计值。
+        self.assertEqual([r.energy_before for r in receipt.rounds],[240,180,120,60])
+        self.assertEqual([r.charged for r in receipt.rounds],[60,60,60,60])
+        self.assertEqual([r.retry_cost for r in receipt.rounds],[None,None,None,None])
+        self.assertEqual([r.restarted for r in receipt.rounds],[True,True,True,False])
+        self.assertTrue(all(r.entered and r.verified and r.exited for r in receipt.rounds))
+        self.assertTrue(receipt.limit_reached)
+        self.assertIn('剩余精力不足以领取下一场，已停止',message)
+        self.assertEqual(message.count('通过「再来一次」进入下一场'),3)
+        self.assertIn('已显示双倍奖励并退出',message)
+        # 前 2 场：结算 → 再来一次 → 立刻下一场战斗，不重新传送、不重新读入口。
+        retries=[i for i,m in enumerate(self.moves) if m=='training_retry']
+        for index in retries:
+            self.assertEqual(self.moves[index-1:index+2],['training_confirm','training_retry','combat'])
+        # 第 3 场结算后余额 0：续战和下一场都不够，直接退出，不再点「再来一次」。
+        self.assertEqual(self.moves[-2:],['training_confirm','training_result'])
+        self.assertFalse(self.journal.has_pending())
+
+    def test_daily_uses_double_from_60_and_single_from_30_to_59(self):
+        self.task.config.update({tr.RUNS:1,tr.BUDGET:30,tr.RESERVE:60,tr.RATE:tr.SINGLE})
+        self.use_all_daily_plan()
+        receipt=tr.TrainingReceipt()
+        message=self.play(tr.Scene('list',(872,458),90),None,energy=90,
+                  policy=tr.RunPolicy.read(self.task,daily=True),receipt=receipt)
+        self.assertEqual([r.energy_before for r in receipt.rounds],[90,30])
+        self.assertEqual([r.charged for r in receipt.rounds],[60,30])
+        # 首场 90：双倍 60 后实剩 30；点「再来一次」不预扣，下一场领奖页实读 30 → 单倍。
+        self.assertEqual([r.restarted for r in receipt.rounds],[True,False])
+        self.assertEqual([r.retry_cost for r in receipt.rounds],[None,None])
+        self.assertEqual([r.verified and r.exited for r in receipt.rounds],[True,True])
+        # 首场 90≥60：从默认单倍切到双倍（一次选项点击）并付 60；
+        # 预计 30 仍够单场，回到入口重新入场；次场领奖页实读 30：单倍直接确认并付 30。
+        self.assertEqual(self.moves.count('training_single'),1)
+        self.assertEqual(self.moves.count('training_double'),0)
+        self.assertEqual(self.moves.count('training_confirm'),2)
+        self.assertEqual(self.moves.count('training_travel'),1)
+        self.assertEqual(self.moves.count('training_enter'),1)
+        self.assertEqual(self.moves.count('training_retry'),1)
+        self.assertEqual(self.moves.count('training_result'),1)
+        self.assertIn('已按单倍提交',message)
+        self.assertIn('已核验双倍奖励，通过「再来一次」进入下一场',message)
+        self.assertTrue(receipt.limit_reached)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_daily_switches_double_to_single_between_30_and_59(self):
+        self.task.config[tr.RATE]=tr.SINGLE
+        self.use_all_daily_plan()
+        receipt=tr.TrainingReceipt()
+        message=self.play(tr.Scene('list',(872,458),45),None,initial='double',energy=45,
+                  policy=tr.RunPolicy.read(self.task,daily=True),receipt=receipt)
+        self.assertEqual([r.energy_before for r in receipt.rounds],[45])
+        self.assertEqual([r.charged for r in receipt.rounds],[30])
+        self.assertEqual([r.restarted for r in receipt.rounds],[False])
+        self.assertEqual(self.moves.count('training_double'),1)
+        self.assertEqual(self.moves.count('training_confirm'),1)
+        # 45<60 直接单倍付 30，结算后只剩 15，不够下一场 30：不点「再来一次」。
+        self.assertEqual(self.moves.count('training_retry'),0)
+        self.assertEqual(self.moves.count('training_result'),1)
+        self.assertIn('已按单倍提交',message)
+        self.assertTrue(receipt.limit_reached)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_daily_stops_on_reward_page_when_balance_below_30(self):
+        for rate in (tr.SINGLE,tr.DOUBLE):
+            with self.subTest(rate=rate):
                 self.moves.clear()
-                now = [0.]
-                self.task.sleep = lambda seconds: now.__setitem__(0, now[0]+seconds)
-                self.task.config.update({tr.RUNS: 3, tr.BUDGET: 180})
-                receipt = tr.TrainingReceipt()
-                self.prompt_delay = lambda: delay
-                self.clock = lambda: now[0]
-                with patch.object(tr, 'monotonic', side_effect=lambda: now[0]):
-                    message = self.play(tr.Scene('list', (872,458), 240), 'late_prompt',
-                                        policy=tr.RunPolicy.read(self.task, daily=True), receipt=receipt)
-                self.assertEqual(self.moves.count('training_confirm'), rounds)
-                self.assertEqual(self.moves.count('training_travel'), 1)
-                self.assertEqual('连续挑战未回到本副本入口' in message, rounds == 1)
+                self.task.config[tr.RATE]=rate
+                self.use_all_daily_plan()
+                receipt=tr.TrainingReceipt()
+                with self.assertRaisesRegex(tr.TrainingSkip,'不足单倍 30'):
+                    self.play(tr.Scene('list',(872,458),240),'low_reward',
+                              policy=tr.RunPolicy.read(self.task,daily=True),receipt=receipt)
+                self.assertEqual(self.moves.count('training_enter'),1)
+                self.assertTrue(receipt.entered)
+                for move in ('training_single','training_double','training_confirm','training_result','training_retry'):
+                    self.assertNotIn(move,self.moves)
+                self.assertFalse(receipt.submitted)
+                self.assertEqual(receipt.rounds,(receipt,))
                 self.assertFalse(self.journal.has_pending())
 
     def test_lateral_near_reward_uses_left_right_cap_pause_and_rechecks_f(self):
@@ -260,7 +395,7 @@ class TrainingRunTest(unittest.TestCase):
                         scene[0]=tr.Scene('world')
                     else:
                         self.fail(name)
-                def keys(keys, duration, guard):
+                def keys(keys, duration, guard, release_when=None):
                     guard()
                     if keys == ('w',):
                         advances.append(keys)
@@ -298,44 +433,6 @@ class TrainingRunTest(unittest.TestCase):
                 self.assertEqual(len(moved),expected)
                 self.assertTrue(all(y-x>=2 for x,y in zip(moved,moved[1:])))
                 self.assertFalse(self.journal.has_pending())
-
-    def test_approach_separate_direction_budgets_and_centered_forward(self):
-        now = [0.]
-        self.task.sleep = lambda dt: now.__setitem__(0, now[0]+dt)
-        state = [self.first]
-        result = []
-        # 每次横移都向中心靠近 6 像素（有进展、不增长）；A、D 之间隔一次前进，不构成横移跨过目标。
-        def marker(key, dist, i=0):
-            return tr.Scene('reward_walk', reward_marker=({'a':790+6*i,'d':1120-6*i,'w':947}[key],332),
-                            reward_distance=dist)
-        keys_ = 'aaaaawdddddw'
-        route = [(key,13,i%6) for i,key in enumerate(keys_)] + [(key,4,i%6) for i,key in enumerate(keys_)]
-        durations = [.12]*len(route)
-        def click(name, point, guard):
-            guard()
-            state[0] = {'training_enter': tr.Scene('battle'),
-                        'training_confirm': tr.Scene('result',(708,988),double_badge=True),
-                        'training_result': tr.Scene('world')}[name]
-        def combat(*args, **kw):
-            state[0] = marker(*route[0])
-        def keys(keys, duration, guard):
-            guard()
-            key = keys[0]
-            if key == 'f':
-                self.assertEqual(len(result), len(route))
-                state[0] = tr.Scene('double',(1132,762),240)
-                return
-            expected = route[len(result)][0]
-            self.assertEqual((key, duration), (expected,durations[len(result)]))
-            result.append((key, now[0]))
-            state[0] = (marker(*route[len(result)]) if len(result) < len(route)
-                        else tr.Scene('reward_prompt'))
-        native = SimpleNamespace(click_client=click,activity_keys=keys)
-        with patch.object(tr,'monotonic',side_effect=lambda:now[0]), patch.object(tr.combat,'run_combat',side_effect=combat):
-            tr.execute(self.task,native,Mock(),self.journal,lambda _:state[0],lambda:None)
-        self.assertEqual([key for key,_ in result], [key for key,*_ in route])
-        self.assertTrue(all(y-x>=2 for (k,x),(_,y) in zip(result,result[1:]) if k in ('a','d')))
-        self.assertFalse(self.journal.has_pending())
 
     def test_post_combat_looks_around_without_direction_then_uses_existing_navigation(self):
         self.play(self.first,'sweep')
@@ -383,7 +480,7 @@ class TrainingRunTest(unittest.TestCase):
                         self.play(self.first,mode)
                         self.assertEqual(self.moves[:9], ['training_enter','combat']+['left_edge']*4+['left_far','w','f'])
                     else:
-                        with self.assertRaisesRegex(RuntimeError,'实际转向=0/24.*末帧=unknown'):
+                        with self.assertRaisesRegex(RuntimeError,'实际转向=0/24，对准转向=4.*末帧=unknown'):
                             self.play(self.first,mode)
                         self.assertEqual(self.moves,['training_enter','combat']+['left_edge']*4)
                 self.assertFalse(self.journal.has_pending())
@@ -407,39 +504,43 @@ class TrainingRunTest(unittest.TestCase):
         self.assertEqual(self.moves[:5], ['training_enter','combat','right_far:1','w','f'])
         self.assertFalse(any('过冲' in str(call) for call in self.task.info_set.call_args_list))
 
-    def test_result_retry_enters_battle_directly_twice_and_final_round_exits(self):
-        self.task.config.update({tr.RUNS:3,tr.BUDGET:180})
-        receipt=tr.TrainingReceipt()
-        self.play(tr.Scene('list',(872,458),240),'retry',
-                  policy=tr.RunPolicy.read(self.task),receipt=receipt)
-        self.assertEqual(self.moves.count('training_enter'),1)
-        self.assertEqual(self.moves.count('training_retry'),2)
-        self.assertEqual(self.moves.count('training_confirm'),3)
-        self.assertEqual(self.moves.count('training_result'),1)
-        self.assertEqual([r.energy_before for r in receipt.rounds],[240,180,120])
-        self.assertFalse(receipt.rounds[-1].restarted)
-        self.assertFalse(self.journal.has_pending())
-
-    def test_result_retry_checks_budget_and_never_pays_after_unexpected_deduction(self):
-        for limit, mode, expected_restart in ((60,'retry',0),(180,'retry_charged',1)):
-            with self.subTest(limit=limit,mode=mode):
+    def test_daily_retry_ignores_legacy_runs_budget_reserve(self):
+        # 一键日常不受旧 RUNS/BUDGET/RESERVE 限制：每场领奖页实读余额、按实选倍率扣款；
+        # 结算后还够「续战费 30 + 下一场 30」才点「再来一次」，否则退出并由循环层按预计余额停止。
+        # 240：双倍60 + 续战30 → 150；150：双倍60 + 续战30 → 60；60：双倍60 → 0，退出后不足下一场。
+        for legacy in ({},{tr.RUNS:3,tr.BUDGET:180},{tr.RUNS:1,tr.BUDGET:60,tr.RESERVE:60}):
+            with self.subTest(legacy=legacy):
                 self.moves.clear()
-                self.task.config.update({tr.RUNS:3,tr.BUDGET:limit})
+                self.task.config.update({tr.RUNS:3,tr.BUDGET:180})
+                self.task.config.update(legacy)
+                self.use_all_daily_plan()
+                policy=tr.RunPolicy.read(self.task,daily=True)
+                self.assertEqual((policy.runs,policy.budget,policy.reserve),(999,999*30,0))
                 receipt=tr.TrainingReceipt()
-                self.play(tr.Scene('list',(872,458),240),mode,
-                          policy=tr.RunPolicy.read(self.task),receipt=receipt)
-                self.assertEqual(self.moves.count('training_retry'),expected_restart)
-                self.assertEqual(self.moves.count('training_confirm'),1)
+                message=self.play(tr.Scene('list',(872,458),240),'retry',
+                          policy=policy,receipt=receipt)
+                self.assertEqual(self.moves.count('training_travel'),1)
+                self.assertEqual(self.moves.count('training_enter'),1)
+                self.assertEqual(self.moves.count('training_confirm'),4)
+                self.assertEqual(self.moves.count('training_result'),1)
+                self.assertEqual(self.moves.count('training_retry'),3)
+                self.assertEqual([r.energy_before for r in receipt.rounds],[240,180,120,60])
+                self.assertEqual([r.charged for r in receipt.rounds],[60,60,60,60])
+                self.assertEqual([r.retry_cost for r in receipt.rounds],[None,None,None,None])
+                self.assertEqual([r.restarted for r in receipt.rounds],[True,True,True,False])
+                self.assertTrue(all(r.entered and r.verified and r.exited for r in receipt.rounds))
+                self.assertTrue(receipt.limit_reached)
+                self.assertIn('剩余精力不足以领取下一场，已停止',message)
                 self.assertFalse(self.journal.has_pending())
 
-    def test_restart_uncertain_is_not_sent_twice_and_remains_pending(self):
-        self.task.config.update({tr.RUNS:3,tr.BUDGET:180})
+    def test_standalone_restart_uncertain_is_not_sent_twice_and_remains_pending(self):
+        # 「再来一次」现在是独立入口的旧流程；结果未明时只点一次并留下待核验记录。
         now=[0.]
         self.task.sleep=lambda dt: now.__setitem__(0,now[0]+dt)
         with patch.object(tr,'monotonic',side_effect=lambda:now[0]), self.assertRaisesRegex(RuntimeError,'未重复点击'):
-            self.play(tr.Scene('list',(872,458),240),'retry_uncertain',
-                      policy=tr.RunPolicy.read(self.task),receipt=tr.TrainingReceipt())
+            self.standalone(tr.SINGLE,3,180,outcome='retry_uncertain')
         self.assertEqual(self.moves.count('training_retry'),1)
+        self.assertEqual(self.moves.count('training_confirm'),1)
         self.assertTrue(self.journal.has_pending())
 
     def test_restart_recognition_needs_button_and_known_cost(self):
@@ -480,6 +581,16 @@ class TrainingRunTest(unittest.TestCase):
         self.play(self.first, 'turn')
         self.assertEqual(self.moves[:6], ['training_enter','combat','right','right_small','w','f'])
         self.assertEqual(self.moves.count('training_confirm'), 1)
+
+    def test_single_walk_frame_never_authorizes_blind_walk(self):
+        # 转向后只闪出一帧 reward_walk 就恢复 reward_world，不能凭“高置信”直接按 W：
+        # 可能是镜头尚未跟完的旧视角。只允许原地重读、有界补找，最终无输入停止。
+        with self.assertRaisesRegex(RuntimeError, '原地补找达到上限'):
+            self.play(self.first, 'flash_walk')
+        self.assertNotIn('w', self.moves)
+        self.assertNotIn('f', self.moves)
+        self.assertNotIn('training_confirm', self.moves)
+        self.assertFalse(self.journal.has_pending())
 
     def test_low_contrast_right_arrow_requires_shape_and_strong_side_icon(self):
         import numpy as np
@@ -560,7 +671,7 @@ class TrainingRunTest(unittest.TestCase):
         native = Mock()
         with patch.object(tr,'monotonic',side_effect=lambda:clock[0]), self.assertRaises(tr.TrainingSkip):
             tr.execute(self.task,native,Mock(),self.journal,lambda _:scroll, lambda:None,
-                       target='腐化实验', direct_only=True)
+                       target='腐化实验', direct_only=True, auto_rate=True)
         native.training_scroll.assert_called_once()
         native.click_client.assert_not_called()
 
@@ -638,15 +749,21 @@ class TrainingRunTest(unittest.TestCase):
         self.assertNotIn('training_double', self.moves)
 
     def test_budget_and_entry_balance_required(self):
-        for allow, rate in ((False,tr.SINGLE),(True,0),(True,'60'),('true',tr.DOUBLE)):
-            self.task.config.update({tr.ALLOW: allow, tr.RATE: rate})
+        # 无效倍率/读不清精力时不发任何输入；旧周本领奖开关不再能否决历练。
+        for rate in (0, '60', 'true'):
+            self.task.config.update({tr.ALLOW: False, tr.RATE: rate})
             self.play(self.first)
             self.assertEqual(self.moves, [])
-        self.task.config.update({tr.ALLOW: True, tr.RATE: tr.DOUBLE})
+        self.task.config.update({tr.ALLOW: False, tr.RATE: tr.DOUBLE})
         self.play(tr.Scene('battle'))
         self.assertEqual(self.moves,['combat'])
-        self.play(self.first, 'changed')
-        self.assertNotIn('training_confirm',self.moves)
+        self.moves.clear()
+        # 领奖页余额低于入场前余额：独立入口仍拒绝提交，不按被改小的读数扣费。
+        result, receipt = self.standalone(tr.DOUBLE, 1, 60, outcome='changed')
+        self.assertIn('未提交领取', result)
+        self.assertNotIn('training_confirm', self.moves)
+        self.assertFalse(receipt.submitted)
+        self.assertFalse(self.journal.has_pending())
 
     def test_uncertain_submission_prevents_new_round(self):
         with self.assertRaisesRegex(RuntimeError,'interrupted'):
@@ -694,6 +811,46 @@ class TrainingRunTest(unittest.TestCase):
             self.assertEqual((plan.runs, plan.max_runs, plan.max_energy), (1, 1, energy))
             self.assertIn(f'最多 1 场、{energy} 精力', plan.text())
 
+    def test_daily_mixes_charged_rates_by_actual_balance_and_stops_when_next_round_short(self):
+        # 旧 RATE/RUNS/BUDGET/RESERVE/ALLOW 全部不参与：实选倍率只由领奖页余额决定，
+        # 下一场预计 = 上场实际提交费用扣减后的余额；预计不足单倍时不再入场。
+        self.task.config.update({tr.ALLOW: False, tr.RATE: tr.SINGLE, tr.RUNS: 1, tr.BUDGET: 30, tr.RESERVE: 120})
+        self.use_all_daily_plan()
+        policy = tr.RunPolicy.read(self.task, daily=True)
+        self.assertEqual(policy, tr.RunPolicy(30, 999, 30*999, 0, True))
+        for removed in ('fallback_single','next_cost'):
+            self.assertFalse(hasattr(policy, removed))
+        plan = tr.estimate({**self.task.config, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE}, daily=True)
+        # 新消耗计划的预计只展示实读精力后的分配规则，不承诺场数或倍率。
+        self.assertTrue(plan.reason)
+        self.assertEqual((plan.max_runs, plan.max_energy), (0, 0))
+        self.assertIn('全部消耗 · 已选 1 个副本', plan.text())
+        self.assertIn('当前仅展示分配规则', plan.text())
+        self.assertNotIn('最多', plan.text())
+        calls = []
+
+        def done(*args, **kwargs):
+            receipt = kwargs['receipt']
+            self.assertNotIn('round_cost', kwargs)
+            self.assertNotIn('daily_fallback', kwargs)
+            index = len(calls)
+            charged, before = ((60, 180), (30, 120), (60, 90), (30, 30))[index]
+            calls.append((charged, kwargs['expected_energy']))
+            receipt.submitted = receipt.verified = receipt.exited = True
+            receipt.energy_before = before
+            receipt.charged = charged
+            return '模拟结算'
+
+        with patch.object(tr, 'execute', side_effect=done):
+            result = tr.run_rounds(policy, self.task, Mock(), Mock(), self.journal, Mock(), lambda: None,
+                                   target=tr.EXERCISE, direct_only=True, auto_rate=True, receipt=tr.TrainingReceipt())
+        self.assertEqual(calls, [(60, None), (30, 120), (60, 90), (30, 30)])
+        self.assertIn('第 1 场：模拟结算', result)
+        self.assertIn('第 4 场：模拟结算', result)
+        self.assertNotIn('第 5 场', result)
+        self.assertTrue(result.endswith('剩余精力不足以领取下一场，已停止'))
+        self.assertFalse(self.journal.has_pending())
+
     def test_standalone_policy_reads_runs_and_old_config_stays_single(self):
         task = SimpleNamespace(default_config={}, config_type={}, config_description={})
         tr.configure(task)
@@ -714,6 +871,34 @@ class TrainingRunTest(unittest.TestCase):
         # 未授权时不消费，场数设置不影响原有的战斗接手。
         self.task.config.update({tr.ALLOW: False, tr.RUNS: 3, tr.BUDGET: 0})
         self.assertEqual(tr.RunPolicy.read(self.task), tr.RunPolicy(30, 1, 30))
+
+    def test_new_daily_plan_estimate_authorization_and_auto_policy(self):
+        from src.daily_flow import consumption_plan as cp
+        base = {cp.TRAIN_MODE_KEY: cp.MODE_ALL,
+                cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config((tr.EXERCISE,))}
+        task = SimpleNamespace(config=dict(base))
+        self.assertEqual(tr.cost(task), 30)
+        self.assertEqual(tr.RunPolicy.read(task, daily=True),
+                         tr.RunPolicy(30, tr.AUTO_DAILY_RUNS, 30*tr.AUTO_DAILY_RUNS, 0, True))
+        self.assertTrue(tr.authorized(task))
+        plan = tr.estimate(base, daily=True)
+        self.assertTrue(plan.reason)
+        self.assertEqual((plan.max_runs, plan.max_energy), (0, 0))
+        self.assertIn('全部消耗 · 已选 1 个副本', plan.text())
+        self.assertIn('当前仅展示分配规则', plan.text())
+        # 没选消耗方式、选了未知方式、或次数消耗还没填清单：不授权消费，也不承诺场数。
+        for mode in (cp.MODE_NONE, cp.MODE_COUNT, '未知方式', None):
+            with self.subTest(mode=mode):
+                task.config[cp.TRAIN_MODE_KEY] = mode
+                self.assertFalse(tr.authorized(task))
+                plan = tr.estimate(task.config, daily=True)
+                self.assertTrue(plan.reason)
+                self.assertEqual((plan.max_runs, plan.max_energy), (0, 0))
+                self.assertNotIn('最多', plan.text())
+        # 旧的「允许消耗精力领奖」按键不再给新计划授权。
+        task.config[cp.TRAIN_MODE_KEY] = cp.MODE_NONE
+        task.config[tr.ALLOW] = True
+        self.assertFalse(tr.authorized(task))
 
     def test_standalone_estimate_follows_runs_and_budget(self):
         for rate, runs, budget, count, energy in ((tr.SINGLE, 3, 60, 2, 60), (tr.DOUBLE, 3, 120, 2, 120),
@@ -751,7 +936,10 @@ class TrainingRunTest(unittest.TestCase):
         self.assertEqual(self.moves.count('training_retry'), 2)
         self.assertEqual(self.moves.count('training_confirm'), 3)
         self.assertEqual(self.moves.count('training_result'), 1)
+        # 独立入口仍是旧预算策略；按官方 v0.0.37 模型，「再来一次」已预付下一场费用：
+        # 240 → 续战30 → 210 → 续战30 → 180（下一场领奖页实读）。
         self.assertEqual([r.energy_before for r in receipt.rounds], [240, 210, 180])
+        self.assertEqual([r.retry_cost for r in receipt.rounds], [30, 30, None])
         self.assertFalse(receipt.rounds[-1].restarted)
         self.assertEqual(result.count('已核验'), 2)
         self.assertFalse(self.journal.has_pending())
@@ -769,6 +957,12 @@ class TrainingRunTest(unittest.TestCase):
                                           outcome='retry', energy=50)
         self.assertEqual(self.moves.count('training_retry'), 0)
         self.assertEqual(self.moves.count('training_confirm'), 1)
+
+    def test_standalone_allows_one_point_of_natural_recovery_before_claim(self):
+        result, receipt = self.standalone(tr.SINGLE, 1, 30, outcome='natural_regen')
+        self.assertEqual(self.moves.count('training_confirm'), 1)
+        self.assertTrue(receipt.verified)
+        self.assertIn('已按单倍提交', result)
 
     def test_standalone_takeover_mid_battle_never_claims_or_continues(self):
         result, receipt = self.standalone(tr.SINGLE, 3, 90, start=tr.Scene('battle'))

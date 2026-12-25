@@ -72,10 +72,34 @@ def bottles(balance, cost, runs, reserve, limit):
     return best
 
 
-def before_training(task, native, journal, sample, guard, policy, used=None):
+def bottles_for_costs(balance, costs, reserve, limit):
+    """按逐场扣费序列（如自动倍率 60,30）算最少几瓶能多打一场；到不了整份就取能多打出场次的最少瓶数。"""
+    costs = tuple(costs)
+
+    def fights(n):
+        energy = balance + n * GAIN
+        count = 0
+        for fee in costs:
+            if energy - reserve < fee:
+                break
+            energy -= fee
+            count += 1
+        return count
+
+    best = 0
+    for n in range(1, limit + 1):
+        if balance + n * GAIN > FULL:
+            break
+        if fights(n) > fights(best):
+            best = n
+    return best
+
+
+def before_training(task, native, journal, sample, guard, policy, used=None, costs=None):
     """历练开始前在列表页或入场页按计划场数补精力。上限 0、余额够用或读不到余额时什么都不做。
 
-    used：本次运行已提交的用药，换副本时沿用同一份，合计不超过上限。"""
+    used：本次运行已提交的用药，换副本时沿用同一份，合计不超过上限。
+    costs：次数消耗计划逐场扣费序列；给出时按它计算能多打一场的最少瓶数。"""
     used = [] if used is None else used
     limit = allowed(task.config) - len(used)
     if limit <= 0 or policy.cost is None or policy.budget is None:
@@ -89,8 +113,12 @@ def before_training(task, native, journal, sample, guard, policy, used=None):
         task.sleep(.1)
     else:
         return
-    runs = min(policy.runs, policy.budget // policy.cost)
-    count = bottles(view.energy, policy.cost, runs, policy.reserve, limit)
+    if costs is None:
+        runs = min(policy.runs, policy.budget // policy.cost)
+        count = bottles(view.energy, policy.cost, runs, policy.reserve, limit)
+    else:
+        runs = len(costs)
+        count = bottles_for_costs(view.energy, costs, policy.reserve, limit)
     if not count:
         return
     from src.daily_flow.frame_gate import FrameGate

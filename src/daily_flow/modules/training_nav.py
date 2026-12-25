@@ -46,6 +46,18 @@ def prepare(task, native, lease, journal, sample, guard):
         raise TrainingSkip('未确认历练入口或下一页')
 
     view = wait({'world','menu','roam','prep','scroll','list','travel','gate_walk','open_prompt','difficulty','enter','battle'})
+    if view.page in ('open_prompt', 'gate_walk'):
+        # 战后会站在最后一次打过的机关前或仍在自动寻路；机关的「F 开启历练」沿用上次副本，
+        # 不保证还是本次清单的目标。不要图省一步从这里进详情，只退一次回主菜单走
+        # 完整历练列表，由列表中的目标名和入口页共同核对真正要刷的副本。
+        # 组间换副本也按这条已确认的安全路径回列表；它不重新检查操作模式设置。
+        check()
+        if sample() != view:
+            raise RuntimeError('开启历练提示已变化，未离开旧机关')
+        native.send_reward_esc(check)
+        task.info_set('历练导航', '机关提示属于上次副本，回主菜单按清单重新选择'
+                      if view.page == 'open_prompt' else '离开副本入口，回主菜单按清单重新选择')
+        view = wait({'world','menu','roam','prep','scroll','list'})
     from src.daily_flow import battle_mode
     if (view.page in ('world', 'menu') and not getattr(task, '_daily_simple_confirmed', False)
             and battle_mode.available()):

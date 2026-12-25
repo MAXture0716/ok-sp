@@ -1,4 +1,4 @@
-"""#142 六个手动任务的设置：首屏常用项、默认收起的高级设置、默认值与旧配置迁移。
+"""#142 手动任务的设置：首屏常用项、默认收起的高级设置、默认值与旧配置迁移。
 
 离屏界面测试用 OK 原生的 ConfigForm（需 PySide6 与 ok-script），不连接游戏、不发输入。
 """
@@ -53,22 +53,24 @@ def make(name):
     from src.tasks.HotelTask import HotelTask
     from src.tasks.StreetHuntTask import StreetHuntTask
     from src.tasks.TrainingTask import TrainingTask
+    from src.tasks.WeeklyReviewTask import WeeklyReviewTask
     cls = {'DailyUnifiedTask': DailyUnifiedTask, 'CombatTask': CombatTask, 'TrainingTask': TrainingTask,
-           'CoffeeTask': CoffeeTask, 'VineTask': VineTask, 'HotelTask': HotelTask, 'BountyTask': BountyTask,
-           'StreetHuntTask': StreetHuntTask}[name]
+           'WeeklyReviewTask': WeeklyReviewTask, 'CoffeeTask': CoffeeTask, 'VineTask': VineTask,
+           'HotelTask': HotelTask, 'BountyTask': BountyTask, 'StreetHuntTask': StreetHuntTask}[name]
     return cls(executor=SimpleNamespace(scene=None), app=None)
 
 
-ORDER = ('DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'CoffeeTask', 'VineTask', 'HotelTask', 'BountyTask',
-         'StreetHuntTask')
+ORDER = ('DailyUnifiedTask', 'CombatTask', 'WeeklyReviewTask', 'TrainingTask', 'CoffeeTask', 'VineTask', 'HotelTask',
+         'BountyTask', 'StreetHuntTask')
 
 
 def first_screen():
     """卡片表格的「首屏常用设置」，展开前可见（子项按当前值另行显示）。"""
     hotel = __import__('src.daily_flow.modules.hotel_difficulty', fromlist=['MODE']).MODE
     return {
-        'DailyUnifiedTask': [AUTO],
+        'DailyUnifiedTask': ['城市地产', '地产协助', '邮件', '自动战斗', '城中漫游/足迹', '侦探行令', '每日送礼'],
         'CombatTask': [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']],
+        'WeeklyReviewTask': ['周本精力消耗', '重案回顾阶段'],
         'TrainingTask': [tr.TARGET, GOAL, tr.ALLOW, tr.RATE, tr.energy_refill.LIMIT],
         'CoffeeTask': ['领取次数', '通关后进入下一关'],
         'VineTask': ['领取次数'],
@@ -80,7 +82,7 @@ def first_screen():
 
 @unittest.skipUnless(HAS_OK, '需要 NumPy 与 ok-script')
 class LayoutTests(unittest.TestCase):
-    def test_all_tasks_put_common_settings_first_and_fold_the_rest(self):
+    def test_seven_tasks_put_common_settings_first_and_fold_the_rest(self):
         expected = first_screen()
         for name in ORDER:
             with self.subTest(task=name):
@@ -101,10 +103,8 @@ class LayoutTests(unittest.TestCase):
     def test_table_items_land_in_advanced(self):
         vine_plan = __import__('src.daily_flow.modules.vine_plan', fromlist=['POLICY_OPTION'])
         must = {
-            'DailyUnifiedTask': ['城市地产', '邮件', '城中漫游/足迹', '侦探行令', combat.ATTACK,
-                                 combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.FINISH, '保存执行报告',
-                                 tr.RATE, tr.BUDGET, tr.RESERVE, tr.energy_refill.LIMIT, '总超时（秒）'],
-            'CombatTask': [combat.FINISH, combat.LOCK_ONCE, combat.SINGLE, '大招 Q', '技能 E', '总超时（秒）'],
+            'DailyUnifiedTask': ['保存执行报告', '总超时（秒）', '周本耗尽记录'],
+            'CombatTask': [combat.LOCK_ONCE, combat.SINGLE, '大招 Q', '技能 E', '总超时（秒）'],
             'TrainingTask': [combat.ATTACK, combat.FINISH, tr.RUNS, tr.BUDGET, tr.RESERVE, '启用历练队列', '历练队列', '总超时（秒）'],
             'CoffeeTask': ['当前关为末关', '总超时（秒）'],
             'VineTask': [vine_plan.POLICY_OPTION, '使用秘密线索升级牌型', 'E_s 自动出售知情者换卡',
@@ -118,12 +118,27 @@ class LayoutTests(unittest.TestCase):
                 task = make(name)
                 for key in keys:
                     self.assertIn(key, getattr(task, 'advanced_keys', ()))
-        # 一键日常的目标与授权只在开启自动历练后出现；两级联动保持原样。
+        # 一键日常：自动战斗 →（自动重案回顾、自动历练 → 精力消耗方式 → 多选方案、战斗设置）
         daily = make('DailyUnifiedTask')
-        self.assertEqual(daily.config_type.get(AUTO, {}).get('sub_configs'), {True: [tr.TARGET, tr.ALLOW]})
-        for task in (daily, make('TrainingTask')):
-            self.assertEqual(task.config_type[tr.TARGET]['sub_configs'],
-                             {group: [group] for group in training_options.GROUPS})
+        self.assertEqual(daily.config_type.get(AUTO, {}).get('sub_configs'),
+                         {True: ['历练精力消耗']})
+        self.assertEqual(daily.config_type['历练精力消耗']['sub_configs'],
+                         {'次数消耗': ['设置历练目标', '领取倍率', tr.energy_refill.LIMIT, '查看历练试算'],
+                          '全部消耗': ['设置历练目标', '查看历练试算']})
+        self.assertNotIn(tr.TARGET, daily.default_config)
+        self.assertNotIn(tr.TARGET, daily.config_type)
+        self.assertEqual(daily.config_type['自动战斗']['sub_configs'],
+                         {True: ['自动重案回顾', AUTO, '战斗设置']})
+        self.assertEqual(daily.config_type['战斗设置']['sub_configs'],
+                         {True: [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.FINISH]})
+        self.assertEqual(daily.config_type[ADVANCED]['sub_configs'],
+                         {True: ['保存执行报告', '总超时（秒）', '周本耗尽记录']})
+        # 独立入口保持 v0.36 原有设置（自动历练 → 分类 → 副本；场数/预算/预留/队列在高级设置）。
+        training = make('TrainingTask')
+        self.assertNotIn(training_options.AUTO, training.config_type)
+        self.assertNotIn(training_options.AUTO, training.default_config)
+        self.assertEqual(training.config_type[tr.TARGET]['sub_configs'],
+                         {group: [group] for group in training_options.GROUPS})
 
     def test_texts_are_one_line_and_keep_required_notes(self):
         texts = {}
@@ -144,27 +159,32 @@ class LayoutTests(unittest.TestCase):
             self.assertNotIn('单场测试', task.name)
             self.assertNotIn('最高已解锁）', task.name)
         self.assertEqual([texts[n].name for n in ORDER],
-                         ['一键日常', '自动战斗', '自动历练', '咖啡工坊', '红藤秘弈', '希尔伯特旅馆（实验）', '自动悬赏',
-                          '自动刷狼人（实验）'])
+                         ['一键日常', '自动战斗', '自动重案回顾', '自动历练', '咖啡工坊', '红藤秘弈',
+                          '希尔伯特旅馆（实验）', '自动悬赏', '自动刷狼人（实验）'])
         coffee, vine = texts['CoffeeTask'], texts['VineTask']
         self.assertEqual(coffee.config_description['领取次数'], '0 不领奖，每次领取按关卡消耗 4～20 点行程。')
         self.assertEqual(vine.config_description['领取次数'], '0 不领奖，每次领取消耗 5 点行程。')
         self.assertIn('不可撤销', vine.config_description['E_s 自动出售知情者换卡'])
         self.assertIn('不刷新', vine.config_description['使用秘密线索升级牌型'])
-        self.assertIn('不消耗精力', texts['DailyUnifiedTask'].config_description[tr.ALLOW])
+        self.assertIn('未选择', texts['DailyUnifiedTask'].config_description['自动历练'])
+        # 独立入口保留 v0.36 的逐次消费授权：默认关闭、文案说明不消耗精力。
         self.assertIn('不消耗精力', texts['TrainingTask'].config_description[tr.ALLOW])
-        for name in ('DailyUnifiedTask', 'TrainingTask'):
-            self.assertIn('消耗', getattr(texts[name], 'config_tooltip', {}).get(tr.ALLOW, ''))
+        self.assertIn('消耗', getattr(texts['TrainingTask'], 'config_tooltip', {}).get(tr.ALLOW, ''))
 
     def test_card_defaults_for_new_configs(self):
         vine = __import__('src.daily_flow.modules.vine', fromlist=['RETRY_OPTION'])
         daily = make('DailyUnifiedTask').default_config
-        for key in (AUTO, tr.ALLOW):
+        for key in (AUTO, '自动重案回顾'):
             self.assertIs(daily.get(key), False, key)
-        for key in ('城市地产', '邮件', '城中漫游/足迹', '侦探行令', '保存执行报告'):
+        self.assertNotIn(tr.ALLOW, daily)
+        for key in ('城市地产', '邮件', '自动战斗', '战斗设置', '城中漫游/足迹', '侦探行令', '保存执行报告'):
             self.assertIs(daily[key], True)
-        self.assertEqual((daily[tr.RATE], daily[tr.RESERVE], daily[tr.BUDGET], daily['总超时（秒）']),
-                         (tr.SINGLE, 0, 180, 600))
+        self.assertIs(daily['地产协助'], False)
+        self.assertEqual(daily['总超时（秒）'], 600)
+        self.assertEqual(daily[tr.RATE], '自动选择')
+        for key in (tr.BUDGET, tr.RESERVE):
+            self.assertNotIn(key, daily)
+        self.assertEqual((daily['历练精力消耗'], daily['周本精力消耗']), ('未选择', '未选择'))
         self.assertNotIn(tr.RUNS, daily)
         for name in ('DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'HotelTask'):
             config = make(name).default_config
@@ -174,7 +194,10 @@ class LayoutTests(unittest.TestCase):
             for key in (combat.LOCK_ONCE, combat.SINGLE, '大招 Q', '技能 E'):
                 self.assertIs(config.get(key, False), False, (name, key))
         training = make('TrainingTask').default_config
+        self.assertIs(training[tr.ALLOW], False)
         self.assertEqual((training[tr.RUNS], training[tr.BUDGET], training['启用历练队列']), (1, 0, False))
+        self.assertEqual(training[tr.RATE], tr.SINGLE)
+        self.assertEqual(training[tr.energy_refill.LIMIT], 0)
         for name in ('CoffeeTask', 'VineTask'):
             config = make(name).default_config
             self.assertEqual(config['领取次数'], 0)
@@ -224,7 +247,8 @@ class DailyMigrationTableTests(unittest.TestCase):
                 config = {k: v for k, v in raw.items() if k != tr.RUNS}
                 config.setdefault(tr.BUDGET, 180)  # 与 OK 加载结果一致
                 self.assertTrue(migrate(raw, config))
-                self.assertEqual((config[tr.BUDGET], config[tr.ALLOW]), (new_budget, allow))
+                self.assertEqual((config[tr.BUDGET], config[AUTO], config[tr.ALLOW]),
+                                 (new_budget, allow, False))
         # 已迁移（带「自动历练」键）的文件不再改动，即使还残留场数键。
         for raw in ({**base, AUTO: True, tr.BUDGET: 300},
                     {**base, AUTO: False, tr.RUNS: 1, tr.BUDGET: 300}):
@@ -233,26 +257,31 @@ class DailyMigrationTableTests(unittest.TestCase):
             self.assertEqual(config, {**base, tr.BUDGET: 300})
 
     @unittest.skipIf(tr is None, '需要 NumPy')
-    def test_never_widens_spending_for_any_old_setting(self):
-        base = {tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.ALLOW: True, tr.RESERVE: 0}
-        values = [*range(0, 481, 15), 1, 29, 31, 59, 61, 479, 481, -1, True, '180']
-        for rate in (tr.SINGLE, tr.DOUBLE):
-            for runs in (*range(0, 10), True, '3', 3.0):
-                for budget in values:
-                    raw = {**base, tr.RATE: rate, tr.RUNS: runs, tr.BUDGET: budget}
-                    # 旧版一键日常与现在的独立入口共用同一套场数与预算规则（类型不符时 OK 补默认 3 场、180）。
-                    old_runs = runs if isinstance(runs, int) else 3
-                    old_budget = budget if isinstance(budget, int) else 180
-                    old = tr.estimate({**raw, tr.RUNS: old_runs, tr.BUDGET: old_budget})
-                    config = {**raw, tr.BUDGET: old_budget}
-                    del config[tr.RUNS]
-                    migrate(raw, config)
-                    new = tr.estimate({**config, AUTO: True}, daily=True)
-                    with self.subTest(rate=rate, runs=runs, budget=budget):
-                        self.assertLessEqual(new.max_runs, old.max_runs)
-                        self.assertLessEqual(new.max_energy, old.max_energy)
-                        if old.max_runs:
-                            self.assertEqual((new.max_runs, new.max_energy), (old.max_runs, old.max_energy))
+    def test_daily_spending_requires_new_plan_or_official_rate(self):
+        """自动倍率逐场按余额选来自新消耗计划；旧字典仍按官方 v0.0.37 的倍率/预算规则。"""
+        from src.daily_flow import consumption_plan as cp
+        # 旧字典缺倍率：官方语义没有「按余额自动选倍率」，不承诺也不授权消费。
+        self.assertIsNone(tr.cost(SimpleNamespace(config={})))
+        old = {tr.ALLOW: True, tr.RATE: tr.SINGLE, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.BUDGET: 180}
+        self.assertEqual(tr.estimate({**old, tr.RATE: None}, daily=True).reason, '领取倍率无效，请重新选择')
+        # 旧字典官方配置：单倍 30、预算 180 → 最多 6 场（官方规则）。
+        policy = tr.RunPolicy.read(SimpleNamespace(config=old), daily=True)
+        self.assertEqual((policy.cost, policy.reserve, policy.runs, policy.verify_each), (30, 0, 6, True))
+        plan = tr.estimate(old, daily=True)
+        self.assertEqual((plan.rate, plan.cost, plan.max_runs, plan.max_energy), (tr.SINGLE, 30, 6, 180))
+        self.assertIn('预算 180 · 本轮预计最多 6 场、180 精力', plan.text())
+        # 新消耗计划（全部消耗）：运行前只展示实读精力后的平分与奇偶折算规则，不承诺场数，也不设单倍扣费兜底。
+        new = {cp.TRAIN_MODE_KEY: cp.MODE_ALL, cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config((tr.EXERCISE,))}
+        self.assertEqual(tr.cost(SimpleNamespace(config=new)), 30)
+        policy = tr.RunPolicy.read(SimpleNamespace(config=new), daily=True)
+        self.assertEqual((policy.cost, policy.reserve, policy.runs, policy.verify_each),
+                         (30, 0, tr.AUTO_DAILY_RUNS, True))
+        plan = tr.estimate(new, daily=True)
+        self.assertTrue(plan.reason)
+        self.assertEqual((plan.max_runs, plan.max_energy), (0, 0))
+        self.assertIn('全部消耗 · 已选 1 个副本', plan.text())
+        self.assertIn('进入历练、开始任务时读取当时实际精力', plan.text())
+        self.assertIn('当前仅展示分配规则', plan.text())
 
 
 @unittest.skipUnless(HAS_OK, '需要 NumPy 与 ok-script')
@@ -283,7 +312,7 @@ class SavedConfigTests(unittest.TestCase):
         return plan.max_runs, plan.max_energy
 
     def test_interrupted_migration_never_widens_on_restart(self):
-        # 审查用例 B：迁移进行中进程中断，重启后不能按新格式把预算 180 当上限。
+        # 迁移中断后重启：旧预算键会被清理，不会把旧的 180 当成新规则的上限。
         import src.tasks.DailyUnifiedTask as module
         self.write('DailyUnifiedTask', self.OLD_SINGLE)
         task = make('DailyUnifiedTask')
@@ -291,25 +320,27 @@ class SavedConfigTests(unittest.TestCase):
                 self.assertRaises(KeyboardInterrupt):
             task.load_config()
         config = self.load('DailyUnifiedTask').config
-        self.assertLessEqual(self.daily_cap(config)[1] if config[tr.ALLOW] else 0, 30)
-        self.assertEqual((config.get(AUTO), config[tr.BUDGET], config[tr.ALLOW]), (True, 30, True))
+        self.assertEqual((config.get(AUTO), config.get(tr.ALLOW, False)), (True, False))
+        self.assertEqual(config[tr.RATE], '自动选择')
+        for key in (tr.BUDGET, tr.RESERVE, tr.RUNS):
+            self.assertNotIn(key, config)
 
     def test_migration_error_turns_spending_off(self):
         import src.tasks.DailyUnifiedTask as module
         self.write('DailyUnifiedTask', self.OLD_SINGLE)
         with patch.object(module, 'migrate_config', side_effect=RuntimeError('迁移出错')):
             config = self.load('DailyUnifiedTask').config
-        self.assertIs(config[tr.ALLOW], False)
+        self.assertIs(config.get(tr.ALLOW, False), False)
         on_disk = json.loads(self.path('DailyUnifiedTask').read_text(encoding='utf-8'))
-        self.assertIs(on_disk[tr.ALLOW], False)
+        self.assertIs(on_disk.get(tr.ALLOW, False), False)
         config = self.load('DailyUnifiedTask').config  # 重启后再迁移也不会重新打开授权
-        self.assertIs(config[tr.ALLOW], False)
+        self.assertIs(config.get(tr.ALLOW, False), False)
 
     def test_old_off_config_with_saved_exercise_needs_new_authorisation(self):
         # 审查 S2：旧版「不刷」但下面还存着副本和授权，迁移后开关关闭且授权关闭。
         self.write('DailyUnifiedTask', dict(self.OLD_SINGLE, **{tr.TARGET: tr.OFF, tr.RUNS: 3}))
         config = self.load('DailyUnifiedTask').config
-        self.assertEqual((config.get(AUTO), config[tr.ALLOW]), (False, False))
+        self.assertEqual((config.get(AUTO), config.get(tr.ALLOW, False)), (False, False))
         # 审查用例 C：手工删掉开关键后重启，迁移不会打开历练或授权。
         on_disk = json.loads(self.path('DailyUnifiedTask').read_text(encoding='utf-8'))
         del on_disk[AUTO]
@@ -317,7 +348,7 @@ class SavedConfigTests(unittest.TestCase):
         self.write('DailyUnifiedTask', on_disk)
         config = self.load('DailyUnifiedTask').config
         self.assertIs(config.get(AUTO), False)
-        self.assertIs(config[tr.ALLOW], False)
+        self.assertIs(config.get(tr.ALLOW, False), False)
         self.assertEqual(training_options.selected(config, daily=True), training_options.OFF)
 
     def test_advanced_switch_never_reaches_disk(self):
@@ -429,14 +460,24 @@ class SavedConfigTests(unittest.TestCase):
         task = self.load('DailyUnifiedTask')
         config = task.config
         self.assertIs(config.get(AUTO), True)
-        self.assertEqual((config[tr.BUDGET], config[tr.ALLOW], config[tr.RESERVE]), (90, True, 30))
+        self.assertEqual(config['历练精力消耗'], '未选择')
+        self.assertNotIn('预计消耗', config)
+        self.assertNotIn('编辑历练刷取清单', config)
+        self.assertEqual(config['_历练次数消耗清单'], '[]')
+        self.assertEqual(config['_历练全部消耗清单'], '[]')
+        self.assertIs(config.get(tr.ALLOW, False), False)  # 旧授权已退役，新周本方式默认未选择
+        self.assertEqual(config['周本精力消耗'], '未选择')
+        self.assertEqual(config[tr.RATE], '自动选择')
+        for key in (tr.BUDGET, tr.RESERVE, tr.RUNS):
+            self.assertNotIn(key, config)
         for key in (combat.OPTIONAL['parry'], '侦探行令', '邮件'):
             self.assertIs(config[key], False, key)  # 用户已关的开关保持关闭
         self.assertIs(config[combat.OPTIONAL['dodge']], True)  # 缺失字段补新默认
         self.assertTrue(getattr(task, 'migration_notes', None))
         on_disk = json.loads(self.path('DailyUnifiedTask').read_text(encoding='utf-8'))
-        self.assertNotIn(tr.RUNS, on_disk)
-        self.assertEqual(on_disk[tr.BUDGET], 90)
+        self.assertEqual(on_disk[tr.RATE], '自动选择')
+        for key in (tr.BUDGET, tr.RESERVE, tr.RUNS):
+            self.assertNotIn(key, on_disk)
         # 重启：已迁移的文件不再变化。
         before = self.path('DailyUnifiedTask').read_bytes()
         again = self.load('DailyUnifiedTask')
@@ -444,10 +485,11 @@ class SavedConfigTests(unittest.TestCase):
         self.assertFalse(getattr(again, 'migration_notes', None))
         self.assertEqual(self.path('DailyUnifiedTask').read_bytes(), before)
         plan = tr.estimate(dict(again.config), daily=True)
-        self.assertEqual((plan.max_runs, plan.max_energy), (3, 90))
-        # 保存：改预算后重启仍是新值。
-        again.config[tr.BUDGET] = 150
-        self.assertEqual(self.load('DailyUnifiedTask').config[tr.BUDGET], 150)
+        self.assertEqual((plan.rate, plan.max_runs, plan.max_energy), (None, 0, 0))
+        self.assertIn('未选择精力消耗方式', plan.reason)
+        # 保存：改普通字段后重启仍是新值。
+        again.config['总超时（秒）'] = 123
+        self.assertEqual(self.load('DailyUnifiedTask').config['总超时（秒）'], 123)
         # 重置：回到卡片默认值。
         again.config.reset_to_default()
         reset = self.load('DailyUnifiedTask').config
@@ -458,8 +500,9 @@ class SavedConfigTests(unittest.TestCase):
         self.write('DailyUnifiedTask', {tr.TARGET: tr.OFF, tr.ALLOW: True, tr.RUNS: 3, tr.BUDGET: 0})
         config = self.load('DailyUnifiedTask').config
         self.assertIs(config.get(AUTO), False)
-        self.assertEqual(config[tr.TARGET], training_options.DEFAULT_GROUP)
-        self.assertIs(config[tr.ALLOW], False)  # 旧版多场预算 0 不入场，迁移后需重新授权
+        self.assertNotIn(tr.TARGET, config)
+        self.assertNotIn('日常筹备', config)
+        self.assertIs(config.get(tr.ALLOW, False), False)  # 旧版多场预算 0 不入场，迁移后需重新授权
         self.assertEqual(tr.estimate(dict(config, **{AUTO: True}), daily=True).max_energy, 0)
 
     def test_old_dodge_key_value_moves_to_new_key(self):
@@ -563,28 +606,53 @@ class OffscreenFormTests(unittest.TestCase):
         row = form.config_widget_by_key['E_s 自动出售知情者换卡']
         self.assertIn('仅 E_s', row.toolTip())
         task, form = self.form('TrainingTask')
-        self.assertIn('总超时按每项分别计算', form.config_widget_by_key['历练队列'].toolTip())
+        self.assertIn('同一提示只响应一次', form.config_widget_by_key[combat.OPTIONAL['parry']].toolTip())
 
     def test_daily_switch_reveals_two_level_dropdowns(self):
         task, form = self.form('DailyUnifiedTask')
         hidden = {tr.TARGET, tr.ALLOW, *training_options.GROUPS}
-        self.assertFalse(hidden & set(self.visible(form)))
+        shown = self.visible(form)
+        self.assertFalse(hidden & set(shown))
+        # 「自动战斗」默认启用，所以它的分组项默认就可见。
+        for key in (AUTO, '自动重案回顾', '战斗设置', combat.ATTACK, combat.OPTIONAL['parry'],
+                    combat.OPTIONAL['dodge']):
+            self.assertIn(key, shown)
+        self.assertNotIn(tr.TARGET, shown)
+        self.assertLess(shown.index('自动重案回顾'), shown.index('战斗设置'))
+        self.assertLess(shown.index('自动重案回顾'), shown.index(AUTO))
+        self.assertLess(shown.index(AUTO), shown.index('战斗设置'))
+        self.assertLess(shown.index('战斗设置'), shown.index(combat.ATTACK))
         form.config_widget_by_key[AUTO].switch_button.setChecked(True)
         shown = self.visible(form)
-        self.assertEqual(shown[:5], [AUTO, tr.TARGET, training_options.DEFAULT_GROUP, tr.ALLOW, ADVANCED])
-        self.assertEqual([g for g in training_options.GROUPS if g in shown], [training_options.DEFAULT_GROUP])
-        target = form.config_widget_by_key[tr.TARGET].combo_box
-        target.setCurrentIndex(list(training_options.GROUPS).index('潜质探索'))
+        self.assertIn('历练精力消耗', shown)
+        self.assertNotIn(tr.TARGET, shown)
+        self.assertNotIn(tr.ALLOW, shown)
+        mode = form.config_widget_by_key['历练精力消耗'].combo_box
+        mode.setCurrentIndex(mode.findText('次数消耗'))
         shown = self.visible(form)
-        self.assertEqual([g for g in training_options.GROUPS if g in shown], ['潜质探索'])
-        child = form.config_widget_by_key['潜质探索'].combo_box
-        child.setCurrentIndex(1 + training_options.GROUPS['潜质探索'].index('燃烧实验'))
-        self.assertEqual(task.config['潜质探索'], '燃烧实验')
-        self.assertEqual(training_options.selected(task.config, daily=True), '燃烧实验')
+        self.assertIn('设置历练目标', shown)
+        self.assertIn('领取倍率', shown)
+        self.assertIn('查看历练试算', shown)
+        self.assertNotIn(tr.TARGET, shown)
+        self.assertFalse({tr.TARGET, tr.ALLOW, *training_options.GROUPS} & set(shown))
+        mode.setCurrentIndex(mode.findText('全部消耗'))
+        shown = self.visible(form)
+        self.assertIn('设置历练目标', shown)
+        self.assertIn('查看历练试算', shown)
+        self.assertNotIn('领取倍率', shown)
+        self.assertFalse({tr.TARGET, tr.ALLOW, *training_options.GROUPS} & set(shown))
         saved = json.loads(Path(self.folder, 'DailyUnifiedTask.json').read_text(encoding='utf-8'))
-        self.assertEqual((saved[AUTO], saved[tr.TARGET], saved['潜质探索']), (True, '潜质探索', '燃烧实验'))
+        self.assertEqual((saved[AUTO], saved['历练精力消耗']), (True, '全部消耗'))
+        self.assertNotIn(tr.TARGET, saved)
         form.config_widget_by_key[AUTO].switch_button.setChecked(False)
         self.assertFalse(hidden & set(self.visible(form)))
+        self.assertEqual(training_options.selected(task.config, daily=True), training_options.OFF)
+        form.config_widget_by_key['自动战斗'].switch_button.setChecked(False)
+        off = self.visible(form)
+        self.assertFalse({AUTO, '自动重案回顾', '战斗设置', combat.ATTACK, combat.OPTIONAL['parry'],
+                          combat.OPTIONAL['dodge']} & set(off))
+        self.assertIn('城市地产', off)
+        self.assertIn('高级设置', off)
         self.assertEqual(training_options.selected(task.config, daily=True), training_options.OFF)
 
     def test_standalone_training_shows_two_level_dropdowns_without_scrolling_past_combat(self):
@@ -594,6 +662,44 @@ class OffscreenFormTests(unittest.TestCase):
                                      tr.energy_refill.LIMIT, ADVANCED])
         self.assertEqual((task.config[GOAL], task.config[ONLY]), (True, False))
         self.assertNotIn(combat.ATTACK, shown)
+
+    def test_weekly_task_and_nested_rows_have_distinct_indentation(self):
+        task, form = self.form('DailyUnifiedTask')
+        form.config_widget_by_key['自动重案回顾'].switch_button.setChecked(True)
+        self.app.processEvents()
+        # 顶层分组、分组下的条目、条目的子项，三个层级逐级缩进，不是共用同一个缩进。
+        self.assertEqual(settings().config_depth(task.config_type, '自动战斗'), 0)
+        self.assertEqual(settings().config_depth(task.config_type, '自动重案回顾'), 1)
+        self.assertEqual(settings().config_depth(task.config_type, '自动历练'), 1)
+        self.assertEqual(settings().config_depth(task.config_type, '战斗设置'), 1)
+        self.assertEqual(settings().config_depth(task.config_type, '设置历练目标'), 3)
+        self.assertEqual(settings().config_depth(task.config_type, '周本精力消耗'), 2)
+        self.assertEqual(settings().config_depth(task.config_type, combat.ATTACK), 2)
+        margins = {key: form.config_widget_by_key[key]._row_layout.contentsMargins().left()
+                   for key in ('自动战斗', '自动重案回顾', '自动历练', '战斗设置', '设置历练目标',
+                               '周本精力消耗', combat.ATTACK)}
+        self.assertLess(margins['自动战斗'], margins['自动重案回顾'])
+        self.assertEqual(margins['自动重案回顾'], margins['自动历练'])
+        self.assertEqual(margins['自动重案回顾'], margins['战斗设置'])
+        self.assertLess(margins['自动重案回顾'], margins['周本精力消耗'])
+        self.assertEqual(margins['周本精力消耗'], margins[combat.ATTACK])
+        self.assertLess(margins['自动重案回顾'], margins[combat.ATTACK])
+        self.assertLess(margins['战斗设置'], margins[combat.ATTACK])
+        self.assertLess(shown_index(self.visible(form), '自动重案回顾'), shown_index(self.visible(form), AUTO))
+
+    def test_weekly_standalone_task_shows_common_settings_before_advanced(self):
+        task, form = self.form('WeeklyReviewTask')
+        shown = self.visible(form)
+        self.assertEqual(shown[:3], ['周本精力消耗', '重案回顾阶段', ADVANCED])
+        self.assertNotIn('重案回顾副本', task.config_type)
+        self.assertNotIn('重案回顾副本', task.default_config)
+        self.assertNotIn(tr.ALLOW, shown)
+        self.assertEqual(task.config_type['重案回顾阶段']['options'],
+                         ['最高已解锁', '一阶', '二阶', '三阶', '四阶', '五阶', '六阶'])
+
+
+def shown_index(values, key):
+    return values.index(key)
 
 
 if __name__ == '__main__':

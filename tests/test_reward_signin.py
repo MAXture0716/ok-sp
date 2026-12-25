@@ -307,6 +307,7 @@ class SigninRewardTests(unittest.TestCase):
         class Base:
             def __init__(self):
                 self.default_config, self.config_type = {}, {}
+                self.config_description = {}
                 self.exit_after_task = False
                 self.executor = SimpleNamespace(check_enabled=Mock(), exit_event=Mock(is_set=Mock(return_value=False)))
             def log_warning(self, *_, **__):

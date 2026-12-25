@@ -107,6 +107,20 @@ def two_bars(bright):
                 and 5 <= bars[1].mean()-bars[0].mean() <= 9)
 
 
+def two_bars(bright):
+    """按每列亮点数找两条竖线，周围和中间都要干净。"""
+    import numpy as np
+    columns = np.flatnonzero(bright >= 11)
+    if not len(columns):
+        return False
+    bars = np.split(columns, np.flatnonzero(np.diff(columns) > 1)+1)
+    clear = np.ones(len(bright), bool)
+    for bar in bars:
+        clear[max(0, bar[0]-1):bar[-1]+2] = False
+    return bool(len(bars) == 2 and max(map(len, bars)) <= 4 and (bright[clear] < 5).all()
+                and 5 <= bars[1].mean()-bars[0].mean() <= 9)
+
+
 def title_matches(frame, text, selected):
     if text != '难度' + selected:
         return False

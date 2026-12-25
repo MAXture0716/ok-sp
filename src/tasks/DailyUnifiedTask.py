@@ -6,16 +6,18 @@ from ok.ui.qt.kit import icon
 
 from src.daily_flow.actions import ActionGateway
 from src.daily_flow import battle_mode, daily_order
+from src.daily_flow import consumption_plan as consumption
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.local_profile import load_local_profiles
 from src.daily_flow.modules.estate import EstateModule
 from src.daily_flow.modules.detective import DetectiveModule
-from src.daily_flow.modules import estate_assist, gift, gift_plan
+from src.daily_flow.modules import estate_assist
 from src.daily_flow.modules.mail import MailModule
 from src.daily_flow.modules.roam import RoamModule
-from src import task_settings
-from src.daily_flow.modules import combat, energy_refill, training_run
-from src.daily_flow.modules.daily_training import DailyTraining
+from src import task_settings, weekly_ledger_ui
+from src.daily_flow.modules import (combat, energy_refill, gift, gift_plan, training_run, weekly_plan_runner, weekly_review,
+                                    weekly_review_runner)
+from src.daily_flow.modules.daily_training import DailyTraining, DailyTrainingAll, DailyTrainingCount
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
 from src.daily_flow.report import (HEADLINE, PENDING_ROW, RESULT_COUNTS, RESULT_PREFIX, insert_skipped, report_failure,
@@ -25,11 +27,35 @@ from src.daily_flow.report import (HEADLINE, PENDING_ROW, RESULT_COUNTS, RESULT_
 # 弹窗或失焦后等待窗口恢复的上限（秒）。超时则停止后续自动输入。
 RESUME_WAIT_SECONDS = 60
 TIMEOUT = '总超时（秒）'
+COMBAT_SECTION = '自动战斗'
+WEEKLY_TOGGLE = '自动重案回顾'
+COMBAT_OPTIONS = '战斗设置'
 
 
 def migrate_config(raw, config):
-    """#142 前的一键日常：「不刷」改由「自动历练」开关表示，场数折算进预算。只收紧、不放宽消费上限。"""
-    return training_run.migrate_daily(raw, config)
+    """迁移旧版历练设置并清理已移出界面的倍率、预算、预留键。"""
+    notes = list(training_run.migrate_daily(raw, config) or [])
+    if '重案回顾（每周）' in raw:
+        if WEEKLY_TOGGLE not in config:
+            config[WEEKLY_TOGGLE] = raw.get('重案回顾（每周）') is True
+        raw.pop('重案回顾（每周）', None)
+    removed = []
+    # 旧版一键日常的 RATE 已删除；新版的 RATE 是我们的「领取倍率」，不能删。
+    new_consumption = consumption.TRAIN_MODE_KEY in raw
+    for key in (training_run.RATE, training_run.BUDGET, training_run.RESERVE):
+        if key == training_run.RATE and new_consumption:
+            continue
+        if key in raw:
+            raw.pop(key, None)
+            removed.append(key)
+        config.pop(key, None)
+    if removed:
+        notes.append('已移除旧版' + '、'.join(f'「{key}」' for key in removed) + '，历练改为按实际余额自动选择倍率')
+    if training_run.ALLOW in config:
+        # 旧周本领奖开关已并入「周本精力消耗」，保留键但不再作为授权。
+        config[training_run.ALLOW] = False
+    notes += consumption.migrate_plan_keys(raw, config)
+    return notes
 
 
 class DailyUnifiedTask(BaseSPTask):
@@ -39,21 +65,45 @@ class DailyUnifiedTask(BaseSPTask):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')
         self.name = '一键日常'
-        self.description = '从大世界或主菜单开始。历练默认关闭，开启并授权后才消耗精力。按住 F10 停止。'
+        self.description = '从大世界或主菜单开始。开启自动历练后按配置消耗精力。按住 F10 停止。'
         self.instructions = ('从大世界或主菜单开始，依次处理城市地产、地产协助、邮件、历练、每日送礼、城中漫游/足迹和侦探行令。'
                              '地产协助默认关闭；开启后领取完成的协助，让原来的人接着去，再给空着的地产派角色，不花东西。'
                              '每日送礼默认关闭；开启后给同伴送他喜欢的礼物，不够时用古董币买，可以关掉购买或限制花费。'
-                             '历练默认关闭；开启后按分类选择直达副本，另行授权才消耗精力。默认最高已解锁难度、单倍 30 精力，'
-                             '可选双倍 60。不设固定场数：按实际余额、领取倍率、剩余预算和预留精力逐场决定，'
-                             '每场结算核验后才继续。运行开始时显示本轮预计最多消耗。'
-                             '窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
+                             '历练默认关闭；开启后还须明确选择精力消耗方式，未选择不会执行。'
+                             '次数消耗：多选副本，每行分别设置预计消耗，按所选倍率逐场执行并核验扣费。'
+                             '全部消耗：只选副本，进入任务时按当时实际精力逐场核对倍率与扣费，可打场次轮流平分。'
+                             '两种方式都在余额不足、次数耗尽或结果不明时停止；窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
         self.default_config.update({
             '城市地产': True,
             estate_assist.ENABLED: False,
             '邮件': True,
         })
         training_run.configure(self, daily=True)
+        # 新消耗计划 UI 不再展示旧「允许消耗精力领奖」：日常的消费授权由
+        # consumption_plan.training_plan 的开关/预算/清单决定；旧键在 migrate_config 里强制为 False。
+        for key in (training_run.ALLOW, training_run.BUDGET, training_run.RESERVE, training_run.RUNS):
+            self.default_config.pop(key, None)
+            self.config_type.pop(key, None)
+            if hasattr(self, 'config_description'):
+                self.config_description.pop(key, None)
+            if hasattr(self, 'config_tooltip'):
+                self.config_tooltip.pop(key, None)
+        from src import consumption_ui
+        consumption_ui.configure_training(self)
+        # 次数消耗按计划场数逐场执行；余额不足时仍可按既有「体力药上限」用稳定剂补能（0＝不用）。
+        # 全部消耗按全部可支付精力执行，不补能。
+        count_controls = self.config_type[consumption.TRAIN_MODE_KEY]['sub_configs'][consumption.MODE_COUNT]
+        if energy_refill.LIMIT not in count_controls:
+            count_controls.insert(count_controls.index(consumption.RATE_KEY) + 1, energy_refill.LIMIT)
+        self.default_config[energy_refill.LIMIT] = 0
+        self.config_type[energy_refill.LIMIT] = {'min': 0, 'max': energy_refill.LIMIT_MAX}
+        if hasattr(self, 'config_description'):  # OK BaseTask 有；最小测试替身可省略
+            self.config_description[energy_refill.LIMIT] = '次数消耗用稳定剂补到计划场数，0 不用；一瓶 60 精力。'
+        consumption_ui.configure_weekly(self)
         self.default_config.update({
+            COMBAT_SECTION: True,
+            WEEKLY_TOGGLE: False,
+            COMBAT_OPTIONS: True,
             combat.ATTACK: True,
             combat.OPTIONAL['parry']: True,
             combat.OPTIONAL['dodge']: True,
@@ -63,23 +113,49 @@ class DailyUnifiedTask(BaseSPTask):
             **gift_plan.DEFAULTS,
             '保存执行报告': True,
             TIMEOUT: 600,
+            weekly_review_runner.STAGE_KEY: weekly_review_runner.STAGE,
+            weekly_review_runner.ASSEMBLE_KEY: False,
             daily_order.KEY: [],
         })
         self.config_type[TIMEOUT] = {'min': 60, 'max': 3600}
         self.config_type.update(gift_plan.CONFIG_TYPE)
+        self.config_type[COMBAT_SECTION] = {
+            'sub_configs': {True: [WEEKLY_TOGGLE, training_run.training_options.AUTO, COMBAT_OPTIONS]},
+        }
+        self.config_type[COMBAT_OPTIONS] = {
+            'sub_configs': {True: [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.FINISH]},
+        }
+        self.config_type[WEEKLY_TOGGLE] = {
+            'sub_configs': {True: [consumption.WEEK_MODE_KEY,
+                                    weekly_review_runner.STAGE_KEY, weekly_review_runner.ASSEMBLE_KEY]},
+        }
+        self.config_type[weekly_review.LEDGER_UI_KEY] = {
+            'type': 'button', 'buttons': weekly_ledger_ui.ledger_buttons()}
+        self.config_type[weekly_review_runner.STAGE_KEY] = {
+            'type': 'drop_down', 'options': [weekly_review_runner.STAGE, *weekly_review_runner.STAGE_NAMES]}
         task_settings.arrange(
-            self, [training_run.training_options.AUTO],
-            ['城市地产', estate_assist.ENABLED,
-             '邮件', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED, combat.ATTACK, combat.OPTIONAL['parry'],
-             combat.OPTIONAL['dodge'], combat.FINISH, '保存执行报告', training_run.RATE, training_run.BUDGET,
-             training_run.RESERVE, energy_refill.LIMIT, TIMEOUT],
-            descriptions={**combat.DESCRIPTIONS, combat.ATTACK: '仅在本轮开启并授权的历练战斗中生效。',
-                          **estate_assist.DESCRIPTIONS, **gift_plan.DESCRIPTIONS},
-            tips=combat.TIPS)
+            self, ['城市地产', estate_assist.ENABLED, '邮件', COMBAT_SECTION, '城中漫游/足迹', '侦探行令', gift_plan.ENABLED],
+            ['保存执行报告', TIMEOUT, weekly_review.LEDGER_UI_KEY],
+            descriptions={
+                COMBAT_SECTION: '统一控制历练、重案回顾和战斗选项；关闭时跳过这些项目。',
+                training_run.training_options.AUTO: '开启后选择目标与消耗方式；未选择不会执行。',
+                WEEKLY_TOGGLE: '开启后自动处理重案回顾每周奖励。',
+                COMBAT_OPTIONS: '展开后可调整战斗中的按键行为。',
+                weekly_review_runner.STAGE_KEY: '选择要挑战的阶段；最高已解锁需要进入副本后确认。',
+                weekly_review_runner.ASSEMBLE_KEY: '默认不改反应釜。尚未适配，开启时周本会拒绝执行。',
+                weekly_review.LEDGER_UI_KEY: '查看或清除本机本周的周本耗尽缓存；清除后会重新向游戏确认次数。',
+                **combat.DESCRIPTIONS,
+                **estate_assist.DESCRIPTIONS,
+                **gift_plan.DESCRIPTIONS,
+                combat.ATTACK: '仅在本轮开启并授权的战斗中生效。',
+            },
+            tips={**combat.TIPS, COMBAT_SECTION: '关闭时本轮不运行自动历练和自动重案回顾。',
+                  COMBAT_OPTIONS: '分组开关，仅影响下面三项是否显示；实际行为由三个子开关决定。'})
 
     def load_config(self):
         # 迁移出错时关闭消费授权，等用户重新确认。
-        task_settings.load(self, super().load_config, migrate_config, {training_run.ALLOW: False})
+        task_settings.load(self, super().load_config, migrate_config,
+                           {training_run.training_options.AUTO: False, training_run.ALLOW: False})
 
     def build_modules(self):
         try:
@@ -89,26 +165,72 @@ class DailyUnifiedTask(BaseSPTask):
             profiles = {}
         config = getattr(self, 'config', None) or self.default_config
         self.info_set(training_run.ESTIMATE, training_run.estimate(config, daily=True).text())
-        target = training_run.training_options.selected(config, daily=True)
+        combat_enabled = config.get(COMBAT_SECTION, True) is True
+        options = training_run.training_options
+        mode = config.get(consumption.TRAIN_MODE_KEY, consumption.MODE_NONE)
+        target = training_run.OFF
+        weekly_enabled = combat_enabled and config.get(WEEKLY_TOGGLE) is True
         self._build_skips = []
-        if target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
-            reason = ('跳过重案回顾，尚未适配编队' if target == '永恒与瞬息'
-                      else '已跳过，请选择分类和副本，并允许消耗精力领奖')
-            self.info_set('历练', reason)
-            title = f'历练 · {target}' if target in training_run.TARGETS else '历练'
-            self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
-                                                  title, DailyTraining.evidence_level,
-                                                  note=reason.removeprefix('已跳过，')))
-            target = training_run.OFF
+        new_ui = options.AUTO in config and consumption.TRAIN_MODE_KEY in config
+        if combat_enabled and config.get(options.AUTO) is True and new_ui:
+            reason, title = '', '历练'
+            if mode in (consumption.MODE_COUNT, consumption.MODE_ALL):
+                reason = consumption.execution_reason_for_training(config)
+                if mode == consumption.MODE_COUNT:
+                    entries = consumption.training_count_entries_from_config(config) or ()
+                    chosen = ' / '.join(name for name, _ in entries)
+                    title = f'历练 · 次数消耗 · {chosen}' if chosen else '历练 · 次数消耗'
+                    if not reason:
+                        target = entries[0][0] if entries else training_run.OFF
+                else:
+                    title = '历练 · 全部消耗'
+                    if not reason:
+                        target = consumption.training_all_targets_from_config(config)[0]
+            else:
+                reason = '未选择精力消耗方式；未选择不会自动历练。'
+            if reason:
+                self.info_set(title if title != '历练' else '历练', reason)
+                self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
+                                                      title, DailyTraining.evidence_level, note=reason))
+                target = training_run.OFF
+        elif combat_enabled and not new_ui and config.get(options.AUTO, True) is True:
+            # 纯旧字典没有新开关时保留单目标实现供旧调用测试；正式界面始终显式带新开关。
+            target = options.selected(config, daily=True)
+            if target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
+                reason = ('跳过重案回顾，尚未适配编队' if target == '永恒与瞬息'
+                          else '已跳过，请选择分类和副本')
+                self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
+                                                      f'历练 · {target}' if target in training_run.TARGETS else '历练',
+                                                      DailyTraining.evidence_level, note=reason.removeprefix('已跳过，')))
+                target = training_run.OFF
+        weekly_reason = consumption.execution_reason_for_weekly(config) if weekly_enabled else None
+        if weekly_reason:
+            self.info_set('重案回顾（每周）', weekly_reason)
+            self._build_skips.append(ModuleResult(weekly_review_runner.WeeklyReviewModule.module_id,
+                                                  ModuleStatus.NOT_AUTHORIZED, '重案回顾（每周）',
+                                                  weekly_review_runner.WeeklyReviewModule.evidence_level,
+                                                  note=weekly_reason))
         return daily_order.apply([
             EstateModule(),
             estate_assist.EstateAssistModule(),
             MailModule(profiles.get('mail')),
-            *([DailyTraining(target)] if target != training_run.OFF else []),
+            *([weekly_plan_runner.WeeklyPlanModule(consumption.weekly_plan(config).allocations)]
+              if weekly_enabled and not weekly_reason else []),
+            *(self._training_modules(config, mode, new_ui, combat_enabled, target, options)),
             gift.GiftModule(),  # 足迹里有「向任意角色送出1份礼物」，先送再领
             RoamModule(profiles.get('roam')),
             DetectiveModule(profiles.get('detective')),
         ], config)
+
+    def _training_modules(self, config, mode, new_ui, combat_enabled, target, options):
+        if not (new_ui and combat_enabled and config.get(options.AUTO) is True and target != training_run.OFF):
+            return [DailyTraining(target)] if target != training_run.OFF else []
+        if mode == consumption.MODE_COUNT:
+            entries = consumption.training_count_entries_from_config(config) or ()
+            return [DailyTrainingCount(config.get(consumption.RATE_KEY, consumption.RATE_AUTO), entries)]
+        if mode == consumption.MODE_ALL:
+            return [DailyTrainingAll(consumption.training_all_targets_from_config(config))]
+        return []
 
     def check_exit_policy(self):
         if self.executor.exit_event.is_set():

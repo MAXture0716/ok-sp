@@ -181,6 +181,7 @@ def load_task():
     class Base:
         def __init__(self):
             self.default_config, self.config_type, self.info = {}, {}, {}
+            self.config_description = {}
             self._executor = SimpleNamespace(check_enabled=Mock(), exit_event=Event())
             self.log_warning, self.sleep = Mock(), Mock()
 
@@ -242,12 +243,12 @@ class DailyTaskDisplayTests(unittest.TestCase):
             (RESULT_COUNTS, '已完成 2 · 已跳过 1 · 未开始 1 · 待核验 0 · 未完成 0'),
             (RESULT_PREFIX + '城市地产', '已完成'),
             (RESULT_PREFIX + '邮件', '已完成'),
-            (RESULT_PREFIX + '历练 · 实战锻炼', '已跳过（未授权）：请选择分类和副本，并允许消耗精力领奖'),
+            (RESULT_PREFIX + '历练', '已跳过（未授权）：未选择精力消耗方式；未选择不会自动历练。'),
             (RESULT_PREFIX + '城中漫游/足迹', '未开始：超过总超时，未执行。'),
         ])
         observation = self.emit.call_args.args[1]
         self.assertEqual([i.name for i in observation.items],
-                         ['城市地产', '邮件', '历练 · 实战锻炼', '城中漫游/足迹'])
+                         ['城市地产', '邮件', '历练', '城中漫游/足迹'])
 
     def test_next_round_has_no_stale_rows(self):
         self.task.info[RESULT_PREFIX + '侦探行令'] = '失败：上一轮'

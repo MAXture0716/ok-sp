@@ -102,7 +102,9 @@ class TrainingScrollTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.native.activity_keys(('w',), 2.1, self.guard)
         with self.assertRaises(RuntimeError):
-            self.native.activity_keys(('w',), 6.1, self.guard, release_when=lambda:False)
+            self.native.activity_keys(('w',), 6.1, self.guard, release_when=False)
+        with self.assertRaises(RuntimeError):
+            self.native.activity_keys(('w',), 12.1, self.guard, release_when=lambda: False)
         keyboard.press.assert_not_called()
         lost = Mock(side_effect=RuntimeError('lost focus'))
         for hold in (self.native.activity_keys, self.native.run):

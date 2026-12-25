@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+import re
 import unittest
 
 try:
@@ -343,7 +344,11 @@ class GuideRecoverReplayTest(unittest.TestCase):
                 self.assertIn(f'累计补找达到 {rs.SECONDS_CAP:.0f} 秒', r.error)
                 self.assertIn('重读=1', r.error)
                 self.assertIn(f'末两帧={page}/{page}', r.error)
-                self.assertRegex(r.error, r'用时=2[45]\.\d/24秒')   # 重读用时计入同场累计用时
+                # 重读用时计入同场累计用时。现实现为下一次取帧留 0.34 秒余量，会在到达 24 秒上限前
+                # 停手（旧实现可跨过上限一帧）；仍应接近上限，而不是只计了 1.5 秒重读窗口。
+                spent = float(re.search(r'用时=([\d.]+)/24秒', r.error).group(1))
+                self.assertGreaterEqual(spent, rs.SECONDS_CAP - .34 - LATENCY - .05)
+                self.assertLessEqual(spent, rs.SECONDS_CAP + LATENCY + .05)
                 self.assertLessEqual(r.now[0]-r.last_turn_time(), rs.SECONDS_CAP+1)
 
     def test_long_loss_hands_to_bounded_search_after_reread(self):

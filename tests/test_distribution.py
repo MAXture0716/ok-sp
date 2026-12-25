@@ -16,7 +16,7 @@ class DistributionTests(TestCase):
     def test_fresh_start_registers_all_tasks_even_if_templates_are_missing(self):
         from main import register_tasks
         activities = ['CoffeeTask', 'CoffeeIdleTask', 'VineTask']
-        manual = ['DailyUnifiedTask', 'CombatTask', 'TrainingTask', *activities, 'HotelTask', 'BountyTask', 'StreetHuntTask', 'GachaTask']
+        manual = ['DailyUnifiedTask', 'CombatTask', 'WeeklyReviewTask', 'TrainingTask', *activities, 'HotelTask', 'BountyTask', 'StreetHuntTask', 'GachaTask']
         for flags, names in [({}, manual), ({'activities':True}, [*activities, 'GachaTask']), ({'combat':True}, ['CombatTask', 'GachaTask'])]:
             config = build_config('test.exe')
             with patch.object(Path, 'glob', return_value=iter(())):
@@ -38,8 +38,10 @@ class DistributionTests(TestCase):
     def test_task_names_on_the_page(self):
         import src.config
         MANUAL_TASKS = getattr(src.config, 'MANUAL_TASKS', ())
-        self.assertEqual(len(MANUAL_TASKS), 9)
-        self.assertEqual(len(set(MANUAL_TASKS)), 9)
+        self.assertEqual(len(MANUAL_TASKS), 10)
+        self.assertEqual(len(set(MANUAL_TASKS)), 10)
+        self.assertIn(('src.tasks.WeeklyReviewTask', 'WeeklyReviewTask'), MANUAL_TASKS)
+        self.assertIn(('src.tasks.ActivityTask', 'CoffeeIdleTask'), MANUAL_TASKS)
 
     def test_retired_riding_shortcuts_do_not_start_other_tasks(self):
         from main import resolve_task_args

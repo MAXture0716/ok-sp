@@ -62,3 +62,48 @@ class BattleModeTest(unittest.TestCase):
         with patch('src.daily_flow.battle_mode.monotonic',side_effect=lambda:now[0]), self.assertRaises(RuntimeError):
             switch_mode(lambda:next(screens,None),send,lambda t:now.__setitem__(0,now[0]+t))
         send.assert_called_once_with('pick_simple',(1630,708))
+
+    def test_world_esc_lost_once_is_retried_only_while_still_in_world(self):
+        now = [0.]
+        state = {'page': 'world', 'presses': 0}
+
+        def read():
+            return (state['page'], None)
+
+        def send(key, _):
+            if key == 'world':
+                state['presses'] += 1
+                if state['presses'] == 2:  # 第一下在启动瞬间丢失，第二下才真正打开菜单
+                    state['page'] = 'menu'
+            elif key == 'menu':
+                state['page'] = 'simple'  # 已开启自动模式的菜单：只需复核
+            elif key == 'simple':
+                state['page'] = 'menu'
+
+        def sleep(t):
+            now[0] += max(t, .25)
+
+        with patch('src.daily_flow.battle_mode.monotonic', side_effect=lambda: now[0]):
+            self.assertEqual(switch_mode(read, send, sleep), '已是简化模式')
+        self.assertEqual(state['presses'], 2)
+
+    def test_world_esc_result_not_known_as_world_is_never_pressed_again(self):
+        now = [0.]
+        state = {'read': 0, 'presses': 0}
+
+        def read():
+            state['read'] += 1
+            if state['read'] < 8:
+                return ('world', None)
+            return None  # 动画中/识别不稳定：不能当作 Esc 丢失而补按
+
+        def send(key, _):
+            state['presses'] += 1
+
+        def sleep(t):
+            now[0] += max(t, .5)
+
+        with patch('src.daily_flow.battle_mode.monotonic', side_effect=lambda: now[0]), \
+                self.assertRaises(RuntimeError):
+            switch_mode(read, send, sleep)
+        self.assertEqual(state['presses'], 1)

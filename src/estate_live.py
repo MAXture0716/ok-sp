@@ -9,6 +9,7 @@ import time
 import psutil
 import pywintypes
 import win32api
+import win32con
 import win32gui
 import win32process
 import win32security
@@ -25,6 +26,92 @@ from src.resolution import client_point, scale_point, supported_size, unsupporte
 # 失焦时仍按着这些键或鼠标，视为用户主动操作（如 Alt+Tab、点别处），不自动继续。
 # 不含骑术、咖啡自己按住的 W/A/D/Shift/空格。
 MANUAL_KEYS = (1, 2, 4, 17, 18, 27, 91, 92)
+
+# 周本战后白光扫描：一次按住右键连续走完整圈。旧实机 helper 已证明 1 单位
+# 的小步、按时钟配速 1166.67 单位/秒能让识别线程并行取帧而画面仍连续平滑；
+# 不能拆成“转一段、停下等识别、再转下一段”。鼠标到右边界前微松回中，是同一
+# 连续转动里的回中动作，不等待识别。
+WEEKLY_SCAN_SPEED = 1166.67
+WEEKLY_SCAN_MAX_UNITS = 18000
+WEEKLY_SCAN_START_X = 40
+WEEKLY_SCAN_RECENTER_X = 1880
+
+# 历练星芒对中：无右键，只发相对水平移动；由独立鼠标线程按真实时间均匀配速，
+# 识别线程并行取帧，不能在每次观察时停下镜头等待截图/识别。鼠标每次到边前
+# 回中后继续同一方向，单次事件很小，不产生逐次点转的顿挫。
+# 第一轮引路搜索：实机 2000/秒、1600/秒都偏快，再降到 1200/秒。
+TRAINING_AIM_SPEED = 1200.0
+TRAINING_AIM_FINE_SPEED = 200.0
+TRAINING_AIM_STEP_MAX = 20
+
+
+def _weekly_scan_rotate(*, guard, max_units, start_pos, recenter_x, stop_event,
+                        state, emit, cursor_pos, move_cursor, clock=time.perf_counter,
+                        yield_thread=time.sleep):
+    """连续右键扫描的纯输入循环；由 LiveInput 的鼠标线程调用，便于单测。"""
+    down = False
+    try:
+        emit(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+        down = True
+        last_emit = clock()
+        while state['moved'] < max_units and not stop_event.is_set():
+            now = clock()
+            due = int((now - last_emit) * WEEKLY_SCAN_SPEED)
+            if due < 1:
+                # 不固定 sleep；让识别线程取得 GIL，下一轮按真实流逝时间补齐。
+                yield_thread(0)
+                continue
+            guard()
+            step = min(due, 20, max_units - state['moved'])
+            emit(win32con.MOUSEEVENTF_MOVE, step, 0, 0, 0)
+            state['moved'] += step
+            last_emit += step / WEEKLY_SCAN_SPEED
+            if cursor_pos()[0] >= recenter_x:
+                # 与旧实机 helper 相同：回中不等待，识别线程仍在并行取帧。
+                emit(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+                down = False
+                move_cursor(start_pos)
+                if tuple(cursor_pos()) != tuple(start_pos):
+                    raise RuntimeError('周本连续扫描鼠标回中失败，已停止转动')
+                guard()
+                if stop_event.is_set():
+                    break
+                emit(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+                down = True
+    finally:
+        if down:
+            emit(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+
+
+def _training_aim_rotate(*, guard, sign, speed, max_units, start_pos, recenter_x,
+                         stop_event, state, emit, cursor_pos, move_cursor,
+                         clock=time.perf_counter, yield_thread=time.sleep):
+    """连续无右键瞄准的纯输入循环；由 LiveInput 的鼠标线程调用，便于单测。
+
+    只发送 MOUSEEVENTF_MOVE 的小步水平相对位移，不按下/释放任何鼠标键。
+    到达该方向的回中指定位后，把鼠标瞬移回起点（不产生相对位移）再继续，
+    镜头不会因为回中而改变方向。每个事件前执行 guard。
+    """
+    if sign not in (-1, 1) or speed <= 0 or max_units <= 0:
+        raise RuntimeError('历练连续对中循环参数无效')
+    last_emit = clock()
+    while state['moved'] < max_units and not stop_event.is_set():
+        now = clock()
+        due = int((now - last_emit) * speed)
+        if due < 1:
+            yield_thread(0)
+            continue
+        guard()
+        step = min(due, TRAINING_AIM_STEP_MAX, max_units - state['moved'])
+        emit(win32con.MOUSEEVENTF_MOVE, sign * step, 0, 0, 0)
+        state['moved'] += step
+        last_emit += step / speed
+        x = cursor_pos()[0]
+        if (sign > 0 and x >= recenter_x) or (sign < 0 and x <= recenter_x):
+            move_cursor(start_pos)
+            if tuple(cursor_pos()) != tuple(start_pos):
+                raise RuntimeError('历练连续对中鼠标回中失败，已停止转动')
+            guard()
 
 
 class _PostDevice:
@@ -588,6 +675,231 @@ class LiveInput(PynputInteraction):
         if win32gui.WindowFromPoint(win32gui.ClientToScreen(self.target, (x+units, y))) != self.target:
             raise RuntimeError('转向落点被其他窗口遮挡，未调整视角')
 
+    def training_aim_sweep(self, direction, guard, observe, *, max_seconds=8.0, speed=None):
+        """战后同方向连续修正到白光：无右键，鼠标线程与识别线程并行。
+
+        输入线程按真实时间均匀发送小步水平相对位移；调用线程持续重读白光位置。
+        观察者返回真值即刻停止；到时间或位移上限仍为 None 则返回最后观察结果。
+        镜头连续移动，不在每次识别时停顿；不能把图标或背景亮斑当作白光来冲刺。
+        ``speed`` 可让调用方在接近中线时切换到较慢的末段速度，减少取样延迟造成的过冲。
+        """
+        sign = {'left': -1, 'right': 1}.get(direction)
+        if speed is not None and (isinstance(speed, bool) or not isinstance(speed, (int, float))
+                                  or not 0 < speed <= 4000):
+            raise RuntimeError('历练连续对中速度无效')
+        if (sign is None or not callable(guard) or not callable(observe)
+                or isinstance(max_seconds, bool)
+                or not isinstance(max_seconds, (int, float))
+                or not 0 < max_seconds <= 15 or not supported_size(self.size)):
+            raise RuntimeError('历练连续对中参数或画面尺寸不明')
+        w, h = self.size
+        if w < 120:
+            raise RuntimeError('历练画面过窄，未连续调整视角')
+        self.point = None
+        row = h // 2
+        margin = max(1, round(40 * w / 1920))
+        start_x = margin if sign > 0 else w - margin
+        recenter_x = w - margin if sign > 0 else margin
+        start = (start_x, row)
+        start_screen = win32gui.ClientToScreen(self.target, start)
+        recenter_screen_x = win32gui.ClientToScreen(self.target, (recenter_x, row))[0]
+        guard()
+        self._wait_keys_clear(guard)
+        self.move(*start)
+        time.sleep(.05)
+        if (self.capture.hwnd_window is not self.hwnd_window
+                or win32gui.WindowFromPoint(start_screen) != self.target):
+            raise RuntimeError('历练连续对中起点被遮挡，未调整视角')
+        if tuple(win32gui.GetCursorPos()) != tuple(start_screen):
+            raise RuntimeError('历练连续对中鼠标未到起点，未调整视角')
+        guard()
+        speed = TRAINING_AIM_SPEED if speed is None else float(speed)
+        max_units = max(1, int(round(speed * float(max_seconds))))
+        stop_event = threading.Event()
+        state = {'moved': 0}
+        worker_error = [None]
+
+        def rotate():
+            try:
+                _training_aim_rotate(
+                    guard=guard, sign=sign, speed=speed, max_units=max_units,
+                    start_pos=start_screen, recenter_x=recenter_screen_x,
+                    stop_event=stop_event, state=state,
+                    emit=win32api.mouse_event, cursor_pos=win32gui.GetCursorPos,
+                    move_cursor=win32api.SetCursorPos)
+            except BaseException as exc:
+                worker_error[0] = exc
+                stop_event.set()
+
+        rotator = threading.Thread(target=rotate, name='ok-sp-training-smooth-aim', daemon=True)
+        rotator.start()
+        answer = None
+        observer_error = None
+        try:
+            while rotator.is_alive() and not stop_event.is_set():
+                answer = observe()
+                if answer is not None:
+                    stop_event.set()
+                    break
+        except BaseException as exc:
+            observer_error = exc
+        finally:
+            stop_event.set()
+            rotator.join(timeout=1.0)
+        if rotator.is_alive():
+            rotator.join(timeout=.5)
+            raise RuntimeError('历练连续转向线程未按时停止，已停止输入')
+        if worker_error[0] is not None:
+            raise worker_error[0]
+        if observer_error is not None:
+            raise observer_error
+        if answer is not None:
+            return answer
+        return observe()
+
+    def weekly_scan_turn(self, guard, units=600):
+        """周本战后转动视角：真正连续按住右键，每 6ms 发 20 单位。
+
+        用户手动验证过的连续转动手感来自旧调试脚本：RightDown 后持续发相对
+        位移，而不是 ``hotel_turn_step`` 那样拆成分片。这里复用同样的输入，
+        但每次发事件前都调用 guard，并在 finally 中确保右键松开。默认 600
+        单位是扫视一段；找光球偏轴时也按实测偏差传入更短的同向连续位移，
+        让镜头一次平滑滑到位，而非按固定档位分段跳转。
+        """
+        if not supported_size(self.size):
+            raise RuntimeError('周本平滑转向尺寸不明')
+        if not isinstance(units, int) or not units or abs(units) > 900 or units % 20:
+            raise RuntimeError('周本平滑转向步长无效')
+        import win32api
+        import win32con
+        import win32gui
+        w, h = self.size
+        center = (w // 2, h // 2)
+        self.point = None
+        guard()
+        self._wait_keys_clear(guard)
+        self.move(*center)
+        time.sleep(.05)
+        dest = win32gui.ClientToScreen(self.target, center)
+        if (self.capture.hwnd_window is not self.hwnd_window
+                or win32gui.WindowFromPoint(dest) != self.target):
+            raise RuntimeError('周本平滑转向起点被遮挡，未调整视角')
+        if win32gui.GetCursorPos() != dest:
+            raise RuntimeError('周本平滑转向鼠标未回中，未调整视角')
+        guard()
+        win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+        try:
+            for _ in range(abs(units) // 20):
+                guard()
+                win32api.mouse_event(win32con.MOUSEEVENTF_MOVE,
+                                     20 if units > 0 else -20, 0, 0, 0)
+                time.sleep(.006)
+        finally:
+            win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+        guard()
+        time.sleep(.12)
+        return 'turned'
+
+    def weekly_scan_for_glow(self, guard, observe, *, max_units=WEEKLY_SCAN_MAX_UNITS):
+        """原地连续转一整圈找白光；取帧/识别在调用线程，鼠标在独立线程同步连续走。
+
+        旧实机 helper 的做法：一次 RIGHTDOWN 后按时钟配速连续发相对位移，直到
+        ``observe`` 返回非 None 或走满 ``max_units``；不能每转 600 单位就松手、
+        等待识别再转下一段。每个事件前仍执行生产 guard，异常或完成都在 finally
+        释放右键，鼠标线程的错误原样抛给调用方。回中只发生在鼠标抵达右边界时。
+        """
+        if not supported_size(self.size):
+            raise RuntimeError('周本连续扫描尺寸不明')
+        if (not callable(observe) or not isinstance(max_units, int)
+                or not 0 < max_units <= WEEKLY_SCAN_MAX_UNITS):
+            raise RuntimeError('周本连续扫描参数无效')
+        w, h = self.size
+        row = h // 2
+        start = (round(WEEKLY_SCAN_START_X * w / 1920), row)
+        right = round(WEEKLY_SCAN_RECENTER_X * w / 1920)
+        start_screen = win32gui.ClientToScreen(self.target, start)
+        recenter_screen_x = win32gui.ClientToScreen(self.target, (right, row))[0]
+        self.point = None
+        guard()
+        self._wait_keys_clear(guard)
+        self.move(*start)
+        time.sleep(.05)
+        if (self.capture.hwnd_window is not self.hwnd_window
+                or win32gui.WindowFromPoint(start_screen) != self.target):
+            raise RuntimeError('周本连续扫描起点被遮挡，未调整视角')
+        if win32gui.GetCursorPos() != start_screen:
+            raise RuntimeError('周本连续扫描鼠标未到起点，未调整视角')
+        guard()
+        stop_event = threading.Event()
+        state = {'moved': 0}
+        worker_error = [None]
+
+        def rotate():
+            try:
+                _weekly_scan_rotate(
+                    guard=guard, max_units=max_units, start_pos=start_screen,
+                    recenter_x=recenter_screen_x, stop_event=stop_event, state=state,
+                    emit=win32api.mouse_event, cursor_pos=win32gui.GetCursorPos,
+                    move_cursor=win32api.SetCursorPos)
+            except BaseException as exc:  # 原样交回调用线程，含 F10/失焦/输入错误
+                worker_error[0] = exc
+                stop_event.set()
+
+        rotator = threading.Thread(target=rotate, name='ok-sp-weekly-smooth-scan', daemon=True)
+        rotator.start()
+        point = None
+        observer_error = None
+        try:
+            while rotator.is_alive() and not stop_event.is_set():
+                point = observe()
+                if point is not None:
+                    stop_event.set()
+                    break
+        except BaseException as exc:
+            observer_error = exc
+        finally:
+            stop_event.set()
+            rotator.join(timeout=1.0)
+        if rotator.is_alive():
+            # stop_event 已置位，再等待一个短窗口；仍不退出则强制松开并报告错误。
+            rotator.join(timeout=.5)
+            win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+            raise RuntimeError('周本连续扫描线程未按时停止，已松开右键')
+        if worker_error[0] is not None:
+            raise worker_error[0]
+        if observer_error is not None:
+            raise observer_error
+        return point
+
+    def weekly_look_up(self, guard):
+        """周本战后稍抬视角：两次共约 1400 像素；仍能看见地板和屋顶缺口，不把镜头抬到只见天花板。"""
+        if not supported_size(self.size):
+            raise RuntimeError('周本抬头尺寸不明')
+        import win32api
+        import win32con
+        w, h = self.size
+        step = round(700 * h / 1080)
+        tol = max(5, round(10 * w / 1920))
+        self.point = None
+        for _ in range(2):
+            guard()
+            self._wait_keys_clear(guard)
+            launch = (w // 2, round(h * .68))
+            dest = win32gui.ClientToScreen(self.target, launch)
+            if (self.capture.hwnd_window is not self.hwnd_window
+                    or tuple(self.capture.get_abs_cords(*launch)) != dest
+                    or win32gui.WindowFromPoint(dest) != self.target):
+                raise RuntimeError('周本抬头回中坐标核对失败或被遮挡，未调整视角')
+            self.move(*launch)
+            time.sleep(.05)
+            actual = win32gui.GetCursorPos()
+            if any(abs(a - b) > tol for a, b in zip(actual, dest)):
+                raise RuntimeError('周本抬头鼠标回中未确认，未调整视角')
+            win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, 0, -step, 0, 0)
+            guard()
+            time.sleep(.1)
+        return 'looked_up'
+
     def hotel_turn_step(self, step, guard):
         """按相对步长分片平滑转动旅馆视角；每片<=60且间隔20ms落入引擎线性区，撞边先安全回位再续发。"""
         if type(step) is not int or step == 0 or abs(step) > 1600 or not supported_size(self.size):
@@ -761,8 +1073,10 @@ class LiveInput(PynputInteraction):
             allowed = seconds == .12 and release_when is None
         elif keys == ('s',):
             allowed = 0 < seconds <= 1.2 and (release_when is None or callable(release_when))
-        elif keys in (('w',), ('w', 'a'), ('w', 'd')) and release_when is not None:
-            allowed = callable(release_when) and 0 < seconds <= 6.
+        elif keys in (('w',), ('w', 'a'), ('w', 'd'), ('w', 'shift')) and release_when is not None:
+            # 周本领奖需要一次持续按住 Shift+W 走到光球（上限 12 秒）；
+            # 方向键本身仍由释放条件/超时兜底，不会无限按住。
+            allowed = callable(release_when) and 0 < seconds <= 12.
         else:
             allowed = keys in (('w',), ('w', 'a'), ('w', 'd'), ('w', 'shift')) and 0 < seconds <= .12
         if not allowed:
@@ -779,6 +1093,20 @@ class LiveInput(PynputInteraction):
             raise RuntimeError('检测到手动按键，停止活动输入')
         from src.daily_flow.key_runtime import hold_keys
         hold_keys(self._key_controller, keys, seconds, guard, release_when)
+
+    def activity_tap_during_hold(self, key, guard, *, down_time=.06):
+        """在本模块自己用 activity_keys 长按期间点按一个独立键。
+
+        普通 activity_keys(('f',)) 会先走 _wait_keys_clear；它会把本模块仍按着的
+        W/Shift 当成人为输入拒绝。实机手动操作（2026-12-22 21:39:43）确认：
+        持续按住 W+Shift 时连续点 F 可以先出现领奖面板。这里使用同一套带回收的
+        hold_keys，仍逐次执行 guard，但不要求先松开正在用于冲刺的 W/Shift。
+        """
+        if key not in ('f', '1', '2', '3') or down_time != .06:
+            raise RuntimeError('不支持的并发活动点按')
+        from src.daily_flow.key_runtime import hold_keys
+        guard()
+        hold_keys(self._key_controller, (key,), down_time, guard)
 
     def _guarded_activity_keys(self, keys, seconds, guard, release_when):
         self.point = None

@@ -8,9 +8,13 @@ from src.daily_flow.modules import training_nav, training_run, training_targets
 from src.daily_flow.template_match import Feature, unique_hit
 
 NEEDS = ('training_return_cancel', 'training_return_enemy', 'training_return_preview')
-_END = {'menu', 'world'}
+# 退出结算页后，游戏可能短暂停在已到机关的按键提示或自动寻路途中。这两页都没有待确认
+# 的操作，可以像入口页一样只退一次；其余未知画面仍不发送输入。
+_END = {'menu', 'world', 'open_prompt', 'gate_walk'}
 _AFTER = {'pin': _END | {'map', 'list'}, 'map': _END | {'list'},
-          'detail': _END | {'map', 'list'}, 'list': _END, 'menu': {'world'}}
+          'detail': _END | {'map', 'list'}, 'list': _END | {'roam'},
+          'open_prompt': {'menu', 'world'}, 'gate_walk': {'menu', 'world'},
+          'menu': {'world'}}
 
 
 def _title_score(frame, template):

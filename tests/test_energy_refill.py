@@ -99,5 +99,24 @@ class RefillTest(unittest.TestCase):
         self.assertEqual(clicks, ['energy_plus'])
 
 
+    def test_mixed_rate_plan_counts_exact_charge_sequence(self):
+        """次数消耗自动倍率如 60,30：按整段扣费序列算药瓶，不能被 max(charges) 低估。"""
+        for args, expected in (((0, (60, 30), 0, 3), 2), ((0, (60, 30), 0, 1), 1), ((90, (60, 30), 0, 3), 0),
+                               ((0, (30, 30, 30), 0, 2), 2), ((0, (60, 60, 30), 0, 5), 3),
+                               ((0, (60, 30), 30, 3), 2), ((220, (60, 30), 0, 3), 0)):
+            self.assertEqual(er.bottles_for_costs(*args), expected, args)
+
+    def test_before_training_uses_charge_sequence_when_given(self):
+        policy = SimpleNamespace(cost=60, budget=90, runs=2, reserve=0)
+        native = SimpleNamespace(size=(1920, 1080), hwnd_window=SimpleNamespace(hwnd=7), target=7)
+        now = [0.]
+        task = SimpleNamespace(config={er.LIMIT: 3}, info_set=Mock(), sleep=lambda s: now.__setitem__(0, now[0]+s))
+        with patch.object(er, 'refill') as refill, patch.object(er, 'monotonic', lambda: now[0]):
+            er.before_training(task, native, Mock(), lambda: SimpleNamespace(page='list', energy=0), Mock(), policy,
+                               costs=(60, 30))
+        self.assertEqual(refill.call_args.args[-2], 2)
+        self.assertIn('计划 2 场，准备用 2 瓶', task.info_set.call_args.args[1])
+
+
 if __name__ == '__main__':
     unittest.main()
