@@ -4,25 +4,19 @@ from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
 from ok.ui.qt.tasks.tasks_page import display_name, task_active
+from src import task_registry as registry
 from src.look import glass
 from src.look.controls import LEFT, SWITCH, blend, draw_switch, font, press, ripple, short, solid, symbol, tile, tone, tr, wide
 from src.look.motion import LEAD, LIGHT, PAGE, POP, TRAIL, Spring, clock, cut, mix
 
-ICONS = {
-    'DailyUnifiedTask': 'check', 'TrainingTask': 'sword', 'HotelTask': 'key', 'CoffeeTask': 'cup',
-    'CoffeeIdleTask': 'fast', 'VineTask': 'cards', 'StreetHuntTask': 'wolf', 'BountyTask': 'poster',
-    'CombatTask': 'bolt', 'CombatAssist': 'bolt', 'AxisTask': 'bars', 'AxisAssist': 'bars', 'StoryAssist': 'chat', 'TravelAssist': 'pin'}
-# 组名、里面的手动任务
-GROUPS = (('日常', ('DailyUnifiedTask',)), ('角色培养', ('TrainingTask', 'HotelTask')),
-          ('古董币获取', ('CoffeeTask', 'CoffeeIdleTask', 'VineTask', 'StreetHuntTask', 'BountyTask')))
-LIVE, REST, TRIAL = '实时辅助', '其他任务', '（实验）'
-NEAR = ('CombatTask',)                       # 点一下只管当前这一场，和实时辅助放在一起
+TRIAL = '（实验）'
 WIDE, SIDE, TOP = 270, 12, 14
 LOOSE, TIGHT = (44, 38, 28), (39, 30, 24)    # 行高、组名高、第一个组名高：放得下时，和最挤的时候
 
 
 def symbol_of(task):
-    return ICONS.get(type(task).__name__, 'dots')
+    item = registry.definition(task)
+    return item.icon if item and item.icon else 'dots'
 
 
 def title_of(task):
@@ -79,16 +73,8 @@ class TaskList(QWidget):
 
     def rebuild(self, onetime, triggers):
         old = {row.task: row for row in self.rows}
-        kinds = {name: title for title, names in GROUPS for name in names}
-        bags = {title: [] for title, _ in GROUPS}
-        near, rest = [], []
-        for task in onetime:
-            name = type(task).__name__
-            (near if name in NEAR else bags[kinds[name]] if name in kinds else rest).append((task, False))
-        for title, names in GROUPS:
-            bags[title].sort(key=lambda item: names.index(type(item[0]).__name__))
         self.parts = [(title, [old.get(task) or Row(self, task, live) for task, live in items])
-                      for title, items in (*bags.items(), (REST, rest), (LIVE, near + [(task, True) for task in triggers])) if items]
+                      for title, items in registry.grouped(onetime, triggers)]
         self.rows = [row for _, rows in self.parts for row in rows]
         self.over = self.down = None
         self._lay()

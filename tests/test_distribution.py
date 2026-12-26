@@ -56,10 +56,10 @@ class DistributionTests(TestCase):
                      ['-t', '自动地产收益领取（独立窗口）']):
             with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, '独立地产入口已移除'):
                 resolve_task_args(['main.py', *args])
-        for flags in ({'combat': True}, {'activities': True}):  # 这两种模式的 2 号仍是原任务
+        for flags, expected in [({'combat': True}, ['-t', '2']), ({'activities': True}, ['--task', 'VineTask'])]:
             argv = ['main.py', '-t', '2']
             self.assertTrue(resolve_task_args(argv, **flags))
-            self.assertEqual(argv, ['main.py', '-t', '2'])
+            self.assertEqual(argv[1:], expected)
 
     def test_legacy_task_numbers_keep_their_meaning(self):
         from main import resolve_task_args
@@ -76,15 +76,16 @@ class DistributionTests(TestCase):
             argv = ['main.py', '-t', value]
             self.assertTrue(resolve_task_args(argv))
             self.assertEqual(argv, ['main.py', '-t', value])
-        for flags in ({}, {'combat': True}, {'activities': True}):
+        for flags in ({}, {'combat': True}):
             argv = ['main.py', '-t', '1']
             self.assertTrue(resolve_task_args(argv, **flags))
             self.assertEqual(argv, ['main.py', '-t', '1'])
             self.assertFalse(resolve_task_args(['main.py'], **flags))
-        for n in (1, 2):  # --activities 的编号不变
+        self.assertFalse(resolve_task_args(['main.py'], activities=True))
+        for n, task in [(1, 'CoffeeTask'), (2, 'VineTask')]:
             argv = ['main.py', '-t', str(n)]
             self.assertTrue(resolve_task_args(argv, activities=True))
-            self.assertEqual(argv, ['main.py', '-t', str(n)])
+            self.assertEqual(argv, ['main.py', '--task', task])
 
     def test_legacy_names_resolve_to_one_registered_task(self):
         # 用 OK 自己的匹配规则核对：旧编号和旧名换成的类名在新列表中唯一命中原任务。

@@ -70,7 +70,7 @@ class MainCliRoutingTest(unittest.TestCase):
                 (['-h', '-t', '6', '-e'], 'game_config', ['LauncherTask', *MANUAL], ['-h', '-e', '--task', 'CombatTask']),
                 (['-t', 'VineTask'], 'game_config', ['LauncherTask', *MANUAL], ['-t', 'VineTask']),
                 (['--combat', '-t', '1'], 'game_config', [*combat, 'LauncherTask'], ['-t', '1']),
-                (['--activities', '-t', '2'], 'game_config', [*activities, 'LauncherTask'], ['-t', '2']),
+                (['--activities', '-t', '2'], 'game_config', [*activities, 'LauncherTask'], ['--task', 'VineTask']),
         ):
             # --no-child-session 目前与默认入口相同，放在哪里、出现几次都不改变结果。
             for extra in (args, ['--no-child-session', *args], ['--no-child-session', *args, '--no-child-session']):

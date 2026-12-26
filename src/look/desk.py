@@ -13,20 +13,20 @@ from PySide6.QtWidgets import QApplication, QFrame, QScrollArea, QTextBrowser, Q
 from ok import og
 from ok.ui.qt.kit import theme
 from ok.ui.qt.tasks import tasks_page as base
+from src import task_registry as registry
 from src.daily_flow import daily_order, extras
 from src.look import glass
 from src.look.controls import Field, Menu, Pill, Segments, Toggle
 from src.look.icons import icon
 from src.look.motion import (CLOSE, DROP, FLOW, LIGHT, OUT, PAGE, POP, SLIDE, WINDOW, Spring, clock, cut, mix)
 from src.look.popups import Help, Twin
-from src.look.tasklist import TaskList
+from src.look.tasklist import TaskList, symbol_of
 from src.task_settings import ADVANCED
 
 LIST, GAP = 270, 26
 TILE, TALL, SPACE_X, SPACE_Y = 242, 64, 12, 10
 TEXT = ['Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI']
 TITLE = ['Noto Serif SC', 'Source Han Serif SC', 'Microsoft YaHei UI']
-STOP_TIP = '按住 F10 停止'
 
 
 @lru_cache(maxsize=32)
@@ -91,13 +91,11 @@ def minutes(task, keys):
     return f'最长 {seconds / 60:g} 分钟' if seconds else f'{len(keys)} 项'
 
 
-SAY = {
-    'DailyUnifiedTask': f'勾上的按顺序做完 · {STOP_TIP}', 'TrainingTask': f'按目标刷材料 · {STOP_TIP}',
-    'HotelTask': f'自动登记、选卡、战斗和退房 · {STOP_TIP}', 'CoffeeTask': f'自动制作咖啡 · {STOP_TIP}',
-    'CoffeeIdleTask': f'每次消耗 20 点，领取 20000 古董币 · {STOP_TIP}', 'VineTask': f'自动出牌和购物 · {STOP_TIP}',
-    'StreetHuntTask': f'在街上寻找伪装者 · {STOP_TIP}', 'BountyTask': f'接取并完成告示板悬赏 · {STOP_TIP}',
-    'CombatAssist': '进入战斗自动接管，手动操作时暂停', 'AxisTask': '按已选的轴提示或执行，开启后关闭自动战斗',
-    'StoryAssist': '识别到剧情时自动处理', 'TravelAssist': '点击地图图标后自动快速移动'}
+def summary(task):
+    item = registry.definition(task)
+    return item.summary if item and item.summary else base._app_tr(getattr(task, 'description', '') or '')
+
+
 SYMBOL = {
     '按培养目标选副本': 'star', '历练目标': 'sword', '允许消耗精力领奖': 'bolt', '领取倍率': 'coins', '领奖倍率': 'coins',
     '体力药上限': 'plus', '旅馆层级': 'key', '旅馆难度': 'bars', '旅馆自动选人': 'star', '旅馆选牌策略': 'cards',
@@ -108,17 +106,27 @@ SYMBOL = {
     '不送这些人': 'minus', '不喜欢的也送': 'gift', '礼物不够就去买': 'coins', '先买哪种': 'cards', '古董币至少留多少': 'coins',
     '最多花多少古董币': 'coins', '本轮精力预算': 'bolt', '预留精力': 'bolt', '保存执行报告': 'log', '模式': 'chat'}
 MORE = {
-    'TrainingTask': [('连续挑战', 'fast', ('连续挑战上限', '本轮精力预算', '预留精力', '启用历练队列', '历练队列'),
+    registry.manual('TrainingTask'): [('连续挑战', 'fast', ('连续挑战上限', '本轮精力预算', '预留精力', '启用历练队列', '历练队列'),
                       lambda t, k: f'最多打 {t.config[k[0]]} 场' if t.config[k[0]] > 1 else '只打 1 场')],
-    'HotelTask': [('领奖', 'gift', ('刷取次数', '领取旅馆免费奖励', '自动领取宝箱奖励', '领奖倍率', '四层速刷'),
+    registry.manual('HotelTask'): [('领奖', 'gift', ('刷取次数', '领取旅馆免费奖励', '自动领取宝箱奖励', '领奖倍率', '四层速刷'),
                    lambda t, k: f'刷 {t.config[k[0]]} 次 · {"领宝箱" if t.config[k[2]] else "不领宝箱"}'),
                   ('选人和选卡', 'cards', ('旅馆目标阵容', '旅馆偏好属性', '旅馆流派偏好', '选人后自动登记', '旅馆智能选卡',
                                     '催化剂流派', '优先牌名'), None)],
-    'VineTask': [('出牌', 'cards', ('红藤出牌策略', '使用秘密线索升级牌型', 'E_s 自动出售知情者换卡'),
+    registry.manual('VineTask'): [('出牌', 'cards', ('红藤出牌策略', '使用秘密线索升级牌型', 'E_s 自动出售知情者换卡'),
                   lambda t, k: str(t.config[k[0]])),
-                 ('换关和换人', 'fast', ('通关后切换下一位已解锁角色', '胜利领奖后继续下一关', '通关后进入下一关', '当前关为末关',
-                                  '末关额外次数'),
+                 ('换关和换人', 'fast', ('通关后切换下一位已解锁角色', '胜利领奖后继续下一关', '通关后进入下一关', '当前关为末关'),
                   lambda t, k: '打完自动换下一位' if t.config[k[0]] else '只打当前角色')]}
+
+
+def setting_keys(task, names, keys):
+    """按展示简称找到任务自己的完整设置键，不能漏项或把两项当成一项。"""
+    out = []
+    for name in names:
+        matches = [key for key in keys if short(key) == name]
+        if len(matches) != 1 or matches[0] in out:
+            raise ValueError(f'{type(task).__name__} 的设置「{name}」不存在或重复')
+        out.append(matches[0])
+    return out
 
 
 def groups(task):
@@ -131,8 +139,8 @@ def groups(task):
             out.append((name, symbol, keys, text or (lambda t, k: f'{len(k)} 项设置')))
             rest[:] = [k for k in rest if k not in keys]
 
-    for name, symbol, names, text in MORE.get(type(task).__name__, ()):
-        take(name, symbol, [k for want in names for k in rest if short(k) == want], text)
+    for name, symbol, names, text in MORE.get(registry.definition(task), ()):
+        take(name, symbol, setting_keys(task, names, rest), text)
     take('战斗', 'shield', [k for k in fighting() if k in rest], fight_text)
     take('其他' if len(rest) > 1 else '时间限制', 'clock', list(rest), minutes)
     order = ['领奖', '出牌', '连续挑战', '选人和选卡', '换关和换人', '战斗', '其他', '时间限制']
@@ -144,26 +152,27 @@ def times(task, keys, unit='领'):
     return f'{unit} {count} 次' if count else '不领奖'
 
 
-# 接着跑的任务：图标、一行小结、小窗里先放哪几样。其余设置在「全部设置」里，和它自己那一页是同一份。
+# 接着跑的任务：一行小结、小窗里先放哪几样。其余设置在「全部设置」里，和它自己那一页是同一份。
 AFTER = {
-    '希尔伯特旅馆': ('key', lambda t, k: ' · '.join(str(t.config[x]).split('（')[0] if short(x) != '刷取次数' else f'刷 {t.config[x]} 次'
+    '希尔伯特旅馆': (lambda t, k: ' · '.join(str(t.config[x]).split('（')[0] if short(x) != '刷取次数' else f'刷 {t.config[x]} 次'
                                               for x in k if short(x) in ('旅馆层级', '旅馆难度', '刷取次数')),
                    ('旅馆层级', '旅馆难度', '刷取次数', '旅馆自动选人')),
-    '咖啡工坊': ('cup', times, ('领取次数', '通关后进入下一关')),
-    '速清空闲行程': ('fast', lambda t, k: '用完全部行程' if t.config[k[0]] == '全部' else times(t, k[1:]), ('消耗模式', '部分领取次数')),
-    '红藤秘弈': ('cards', times, ('领取次数', '红藤出牌策略')),
-    '自动刷狼人': ('wolf', lambda t, k: f'抓 {t.config[k[0]]} 个就停' if t.config[k[0]] else '走完全部巡逻点', ('抓几个就停', '领取次数')),
-    '自动悬赏': ('poster', lambda t, k: f'最多 {t.config[k[0]]} 个' if t.config[k[0]] else '做完告示板上的', ('最多做几个悬赏', '等告示板补新悬赏'))}
+    '咖啡工坊': (times, ('领取次数', '通关后进入下一关')),
+    '速清空闲行程': (lambda t, k: '用完全部行程' if t.config[k[0]] == '全部' else times(t, k[1:]), ('消耗模式', '部分领取次数')),
+    '红藤秘弈': (times, ('领取次数', '红藤出牌策略')),
+    '自动刷狼人': (lambda t, k: f'抓 {t.config[k[0]]} 个就停' if t.config[k[0]] else '走完全部巡逻点', ('抓几个就停', '领取次数')),
+    '自动悬赏': (lambda t, k: f'最多 {t.config[k[0]]} 个' if t.config[k[0]] else '做完告示板上的', ('最多做几个悬赏', '等告示板补新悬赏'))}
 
 
 def after_items(task):
     """日常做完后可以接着跑的任务，设置就是它们自己的。"""
     out = []
-    for key, (symbol, text, names) in AFTER.items():
+    for key in extras.TASKS:
+        text, names = AFTER[key]
         other = extras.task_of(task, key)
         if other is not None:
-            keys = [k for want in names for k in other.config if short(k) == want]
-            out.append((key, key, symbol, text, keys, common(other), other))
+            keys = setting_keys(other, names, other.default_config)
+            out.append((key, key, symbol_of(other), text, keys, common(other), other))
     return out
 
 
@@ -1376,10 +1385,10 @@ class Desk(QWidget):
                 view.deleteLater()
         self.board = self.cards = self.info = None
         self.busy = bool(base.task_active(self.task))
-        task, trigger, name = self.task, self.trigger, type(self.task).__name__
+        task = self.task
         daily = bool(getattr(task, 'manual_daily', False))
         self.title.say(base.display_name(task).replace('（实验）', ''))
-        self.sub.say(SAY.get(name) or base._app_tr(getattr(task, 'description', '') or ''))
+        self.sub.say(summary(task))
         self.words = ['全部', '已选', '本次进度'] if daily else ['设置', '本次进度']
         if daily:
             self.board = Board(self, task, self.right)
@@ -1490,7 +1499,7 @@ class Desk(QWidget):
             self.undo.hide()
             return
         board = self.board
-        rest = (f'做完一项打一个勾，{STOP_TIP}' if board.running else '点一下加进日常，点箭头改设置' if not board.only
+        rest = (f'做完一项打一个勾，{registry.STOP_TIP}' if board.running else '点一下加进日常，点箭头改设置' if not board.only
                 else '按编号的顺序做，按住可以拖动' if any(board.picked(t) for t in board.tiles)
                 else '还没有选，到「全部」里点一下就能加进来')
         self.said += 1
@@ -1669,7 +1678,7 @@ class Desk(QWidget):
         self.back.hide()
         self.board.words()
         self.title.say(base.display_name(self.task), -1)
-        self.sub.say(SAY['DailyUnifiedTask'], -1)
+        self.sub.say(summary(self.task), -1)
         self.hint()
         self.refresh()
         self.arrange()
