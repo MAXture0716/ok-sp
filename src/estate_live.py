@@ -16,11 +16,12 @@ from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMet
 from ok.device.interaction_methods.pynput import PynputInteraction
 
 from src.config import GAME_CLASS, GAME_EXE, host_input_ready
+from src.daily_flow import click_policy
 from src.daily_flow.camera_turn import check_run, check_view_turn, training_units, turn
 from src.daily_flow.key_runtime import one_action
 from src.daily_flow.window_retry import INTERRUPTIONS, blocked, hard_stop
 from src.daily_flow.journal import LEGACY_ESTATE_PENDING_PATH as LOCK
-from src.resolution import client_point, scale_point, supported_size, unsupported_reason
+from src.resolution import client_point, supported_size, unsupported_reason
 
 
 # 失焦时仍按着这些键或鼠标，视为用户主动操作（如 Alt+Tab、点别处），不自动继续。
@@ -567,52 +568,21 @@ class LiveInput(PynputInteraction):
 
     def send_reward_point(self, action, point, guard):
         # Caller has validated a same-frame target and reserved its journal entry.
-        reward_areas = {
-            'training_tab': (547, 200, 775, 276),
-            'settings_menu': (1519, 281, 1600, 359),
-            'settings_settings': (1194, 31, 1256, 96),
-            'settings_classic': (1544, 510, 1715, 587),
-            'settings_fold': (1544, 510, 1715, 587),
-            'settings_pick_simple': (1550, 680, 1715, 737),
-            'settings_simple': (1793, 15, 1896, 111),
-            'roam_entry': (501, 445, 619, 515), 'roam_tab': (279, 201, 484, 277),
-            'roam_claim': (1470, 342, 1601, 781), 'footprint_claim': (291, 308, 365, 722),
-            'pass_entry': (1395, 392, 1535, 516),
-            'pass_tasks_tab': (850, 27, 931, 103), 'pass_track_tab': (760, 25, 836, 102),
-            'pass_track_claim': (1314, 950, 1498, 1025), 'pass_tasks_claim': (1314, 950, 1498, 1025),
-        }
-        if action in reward_areas:
-            l, t, r, b = reward_areas[action]
-            if not (l <= point[0] < r and t <= point[1] < b):
-                raise RuntimeError('日常目标超出允许区域')
-        elif action not in {'events_entry', 'sign_entry', 'calendar_entry', 'mail_entry',
-                            'signin_claim', 'mail_claim', 'reward_close_overlay',
-                            'calendar_claim', 'mail_all'}:
-            raise RuntimeError('不支持的日常输入')
-        self.click_client(action, point, guard)
+        self.click_client(action, click_policy.check_reward(action, point), guard)
 
     @one_action
     def click_client(self, action, point, guard):
-        x, y = point
-        if not (0 <= x < 1920 and 0 <= y < 1080):
-            raise RuntimeError('目标超出客户区')
+        target = click_policy.check_point(point)
         # guard 通过 point 判断是否已悬停。不得把上次的光标位置当作本次落位。
         self.point = None
         guard()
         self._wait_keys_clear(guard)
-        w, h = self.size
-        client = scale_point(point, self.size)
-        if not (0 <= client[0] < w and 0 <= client[1] < h):
-            raise RuntimeError('目标超出实际客户区')
-        hover_wait = .045 if action == 'activity_hand' and y in (780, 938, 965) else .09
-        down_time, retry_wait = .06, .35
-        if action.startswith(('story_', 'map_')):
-            # 剧情和地图按钮无悬停动画，缩短落位等待、按下时长和光标被晃动后的重试间隔，归位与按键检查照旧。
-            hover_wait, down_time, retry_wait = .02, .04, .1
-        self._settle_cursor(client, hover_wait, guard, retry_wait=retry_wait)
+        client = click_policy.to_client(target, self.size)
+        timing = click_policy.timing(action, target[1], fast_ui=True)
+        self._settle_cursor(client, timing.hover, guard, retry_wait=timing.retry)
         self._click_tol = self._cursor_tol()
         try:
-            self.click(name=action, down_time=down_time)
+            self.click(name=action, down_time=timing.hold)
         finally:
             self._click_tol = 0
 

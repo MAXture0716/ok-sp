@@ -1291,7 +1291,7 @@ class KnownTextTests(unittest.TestCase):
     # (文件, 哪些函数的返回文字会成为任务结果)。raise、stop()、skip() 和 reason= 一律核对。
     REACHABLE = {
         'daily_flow/activities.py': ('_play',), 'daily_flow/battle_mode.py': (), 'daily_flow/frame_gate.py': (),
-        'daily_flow/mode_prompt.py': (),
+        'daily_flow/mode_prompt.py': (), 'daily_flow/click_policy.py': (),
         'daily_flow/key_runtime.py': (), 'daily_flow/actions.py': (), 'resolution.py': (), 'config.py': (), 'estate_live.py': (),
         'daily_flow/modules/activity_nav.py': ('navigate',), 'daily_flow/modules/coffee_nav.py': ('check',),
         'daily_flow/modules/combat.py': ('run_combat',), 'daily_flow/modules/hotel_fight.py': ('handoff',),
