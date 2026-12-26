@@ -431,6 +431,8 @@ class DailyReport:
     pending: bool = False
     returned_home: bool | None = None
     returned_menu: bool = False
+    # 记录本轮明确停手的决定。单项失败与是否允许继续是两件事。
+    round_stopped: bool = field(default=False, kw_only=True)
     notes: list[str] = field(default_factory=list)
     locks: dict[str, str] = field(default_factory=dict)
     lock_note: str = ''

@@ -72,7 +72,8 @@ def run_one(daily, key):
 
 def stopped(report):
     """日常已经停手（F10、手动操作、窗口没恢复、结果不明、没开始）时，后面的不再做。"""
-    return bool(INTERRUPTIONS.hard_stop or report.pending or report.overall_status in ('busy', 'not_authorized')
+    return bool(report.round_stopped or INTERRUPTIONS.hard_stop or report.pending
+                or report.overall_status in ('busy', 'not_authorized', 'not_returned', 'timed_out')
                 or any(module.status in (ModuleStatus.PENDING, ModuleStatus.NOT_RETURNED, ModuleStatus.UNCERTAIN)
                        for module in report.modules))
 

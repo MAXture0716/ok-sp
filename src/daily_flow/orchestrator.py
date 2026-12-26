@@ -463,6 +463,8 @@ class DailyOrchestrator:
                     if result.returned_home is not None or result.returned_menu]
             report.returned_home = ends[-1][0] if ends else None
             report.returned_menu = bool(ends and ends[-1][1])
+            # 末项停止时没有后续 PENDING 行。把停手决定交给追加任务，交接时再核对整轮时限。
+            report.round_stopped = stopped or self.actions.expired()
             return report.finish(status)
         finally:
             self.actions.journal = root
