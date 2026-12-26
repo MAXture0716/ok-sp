@@ -241,14 +241,17 @@ _ROUND = re.compile(r'第 \d+ 场(?:未入场)?：')
 
 def _training_claim(chain, rounds, name=''):
     """领奖或续战是否可能已发出。回执在点击前就登记，只有点击函数已返回、正在等结果画面才算已点击。"""
-    from src.daily_flow.modules.training_run import execute
+    from src.daily_flow.modules.training_run import _confirm_reward, execute
     prefix = f'{name} ' if name else ''
     for local, calling in _frames(chain, execute):
         receipt = local.get('receipt')
         if local.get('retry_token') and not getattr(receipt, 'restarted', False):
             return Claim(name or '续战', any(call == 'wait' for _, call in _frames(chain, execute)), '续战')
+    # Reward waiting now lives in _confirm_reward; only wait proves the click returned.
+    for local, calling in _frames(chain, _confirm_reward):
+        receipt = local.get('receipt')
         if local.get('token') and not getattr(receipt, 'verified', False):
-            sent = any(call == 'wait' for _, call in _frames(chain, execute))
+            sent = any(call == 'wait' for _, call in _frames(chain, _confirm_reward))
             return Claim(name or _round_step(rounds, '领奖'), sent)
     for index, receipt in enumerate(rounds, 1):
         if receipt.submitted and not receipt.verified:

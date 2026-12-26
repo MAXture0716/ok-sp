@@ -730,6 +730,24 @@ class TrainingSingleTests(Training):
         self.assertEqual(self.shown[0].record, 'daily-pending-training.json')
         self.assertTrue(self.journal.for_module('training').has_pending())
 
+    def test_claim_guard_refusal_after_record_before_click_is_unclear(self):
+        def before(task):
+            original_begin = ActionJournal.begin
+
+            def begin(journal, plan):
+                token = original_begin(journal, plan)
+                if plan.action_id == 'training_reward':
+                    task.config[tr.ALLOW] = False
+                return token
+
+            self.enterContext(patch.object(ActionJournal, 'begin', begin))
+
+        line = self.enter(self.play(), RuntimeError, before=before)
+        self.assertIn('提交结果不明', line)
+        self.assertNotIn('已提交', line)
+        self.assertEqual(self.game.claims, {})
+        self.assertTrue(self.journal.for_module('training').has_pending())
+
     def test_claim_interrupted_during_the_click_is_unclear(self):
         def hook(game, name):
             if name == 'training_confirm':

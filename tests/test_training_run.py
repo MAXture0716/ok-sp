@@ -54,7 +54,7 @@ class TrainingRunTest(unittest.TestCase):
                 self.assertNotIn('training_enter', self.moves)
 
     def play(self, start, outcome=None, *, initial='single', energy=240, policy=None, receipt=None,
-             direct_only=True, guard=lambda: None, measure_turn=None):
+             direct_only=True, guard=lambda: None, measure_turn=None, result_sample=None):
         state = [start]
         regen = {'regen': 1, 'regen_big': 3, 'drop': -1}.get(outcome, 0)
         def one():
@@ -199,6 +199,8 @@ class TrainingRunTest(unittest.TestCase):
                 if page == 'reward_walk':
                     state[0] = tr.Scene('reward_prompt')
                     return tr.Scene()  # 模拟 F 尚未完全出现
+            if state[0].page == 'result' and result_sample is not None:
+                return result_sample(state[0])
             if state[0].page == 'battle':
                 self.assertFalse(reward)
             if state[0].page.startswith('reward_'):
@@ -214,7 +216,7 @@ class TrainingRunTest(unittest.TestCase):
             if policy is not None:
                 return tr.run_rounds(policy,self.task,driver,Mock(),self.journal,sample,guard,
                                      target=tr.EXERCISE,direct_only=direct_only,receipt=receipt)
-            return tr.execute(self.task,driver,Mock(),self.journal,sample,lambda: None,receipt=receipt,
+            return tr.execute(self.task,driver,Mock(),self.journal,sample,guard,receipt=receipt,
                               measure_turn=changed if isinstance(measure_turn, tr.Scene) else measure_turn)
 
     def test_daily_chain_only_travels_once_and_obeys_verified_budget(self):
@@ -664,6 +666,52 @@ class TrainingRunTest(unittest.TestCase):
         self.play(self.first, 'switch_rate')
         self.assertNotIn('training_confirm', self.moves)
 
+    def test_settlement_flicker_requires_two_new_result_frames_before_exit(self):
+        receipt = tr.TrainingReceipt()
+        frames = iter(('result', 'unknown', 'result', 'result'))
+        observed = []
+
+        def sample(view):
+            if receipt.verified:  # the existing exit guard rechecks the page after confirmation
+                self.assertFalse(self.journal.has_pending())
+                return view
+            self.assertTrue(receipt.submitted and self.journal.has_pending())
+            page = next(frames)
+            observed.append(page)
+            return view if page == 'result' else tr.Scene()
+
+        self.play(self.first, initial='double', receipt=receipt, result_sample=sample)
+        self.assertEqual(observed, ['result', 'unknown', 'result', 'result'])
+        self.assertEqual(self.moves[-2:], ['training_confirm', 'training_result'])
+        self.assertTrue(receipt.verified and receipt.exited)
+
+    def test_settlement_guard_stops_before_click_with_record_intact(self):
+        receipt = tr.TrainingReceipt()
+
+        def guard():
+            if self.journal.has_pending():
+                raise RuntimeError('guard stopped after recording intent')
+
+        with self.assertRaisesRegex(RuntimeError, 'guard stopped after recording intent'):
+            self.play(self.first, initial='double', receipt=receipt, guard=guard)
+        self.assertTrue(self.journal.has_pending())
+        self.assertFalse(receipt.submitted or receipt.verified or receipt.exited)
+        self.assertNotIn('training_confirm', self.moves)
+
+    def test_settlement_guard_stops_after_click_without_accepting_or_retrying(self):
+        receipt = tr.TrainingReceipt()
+
+        def guard():
+            if 'training_confirm' in self.moves:
+                raise RuntimeError('guard stopped during result wait')
+
+        with self.assertRaisesRegex(RuntimeError, 'guard stopped during result wait'):
+            self.play(self.first, initial='single', receipt=receipt, guard=guard)
+        self.assertTrue(receipt.submitted and self.journal.has_pending())
+        self.assertFalse(receipt.verified or receipt.exited)
+        self.assertEqual(self.moves[-2:], ['training_single', 'training_confirm'])
+        self.assertEqual(self.moves.count('training_confirm'), 1)
+
     def test_single_refuses_conflicting_double_receipt(self):
         self.task.config[tr.RATE] = tr.SINGLE
         with self.assertRaisesRegex(RuntimeError, '双倍标记'):
@@ -699,8 +747,20 @@ class TrainingRunTest(unittest.TestCase):
     def test_double_requires_positive_badge(self):
         clock = [0.]
         self.task.sleep = lambda dt: clock.__setitem__(0, clock[0]+dt)
+        first_result = []
+        receipt = tr.TrainingReceipt()
+
+        def sample(view):
+            if not first_result:
+                first_result.append(clock[0])
+            return view
+
         with patch.object(tr, 'monotonic', side_effect=lambda: clock[0]), self.assertRaises(RuntimeError):
-            self.play(self.first, 'no_badge', initial='double')
+            self.play(self.first, 'no_badge', initial='double', receipt=receipt, result_sample=sample)
+        elapsed = clock[0] - first_result[0]
+        self.assertGreaterEqual(elapsed, 14)
+        self.assertLess(elapsed, 14.081)  # the deadline is polled every 0.08 s
+        self.assertTrue(receipt.submitted and not receipt.verified)
         self.assertTrue(self.journal.has_pending())
         self.assertEqual(self.moves.count('training_confirm'), 1)
         self.assertNotIn('training_double', self.moves)

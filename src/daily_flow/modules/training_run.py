@@ -563,6 +563,24 @@ def wait_for_clock(hit):
         return '计时仍在，已松键等候战斗提示恢复'
 
 
+def _confirm_reward(journal, receipt, plan, label, *, check_budget, submit, wait):
+    """Submit one already validated choice; an unknown result keeps the pending record."""
+    token = journal.begin(plan)
+    if not token:
+        raise RuntimeError('未取得领取记录')
+    try:
+        check_budget()
+        receipt.submitted = True
+        submit()
+        result = wait({'result'}, 14)
+        journal.confirm(token, f'{label}提交后连续两帧历练成功、获得和退出按钮，未核对库存或剩余精力')
+        receipt.verified = True
+    except Exception:
+        journal.mark_uncertain(token, f'{label}领取结果未明，不重试')
+        raise
+    return result
+
+
 def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, receipt=None,
             direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None, from_restart=False,
             retry_next=False, reserve=0, on_entry=None):
@@ -1317,19 +1335,10 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     check_budget()
     plan = ActionPlan('training','training_reward',desired,'training_confirm',
                       f'{target}，入场前精力 {baseline}，{label}标价 {limit}，核对历练成功及获得页面',mutating=True)
-    token = journal.begin(plan)
-    if not token:
-        raise RuntimeError('未取得领取记录')
-    try:
-        check_budget()
-        receipt.submitted = True
-        native.click_client('training_confirm', view.point, check_budget)
-        result = wait({'result'}, 14)
-        journal.confirm(token, f'{label}提交后连续两帧历练成功、获得和退出按钮，未核对库存或剩余精力')
-        receipt.verified = True
-    except Exception:
-        journal.mark_uncertain(token, f'{label}领取结果未明，不重试')
-        raise
+    result = _confirm_reward(
+        journal, receipt, plan, label, check_budget=check_budget, wait=wait,
+        submit=lambda: native.click_client('training_confirm', view.point, check_budget),
+    )
     # 结算页读不到余额：预留生效或一键日常时不凭预计值原地续战，退回入口核实后再进。
     if retry_next and not reserve and baseline-limit >= limit and result.retry_point and result.retry_label_cost == 30:
         check_budget()
