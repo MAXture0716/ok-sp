@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from src.daily_flow.modules import combat, training_combat_nav as nav
+from src.daily_flow.modules import combat, hotel_fight, training_combat_nav as nav
 from src.daily_flow.modules.training_combat_nav import (
     BATTLE_OVER, HAND_BACK, MIRROR_ACTION, MOVES, REOBSERVE, STEP, STOP, TURN_LEFT, TURN_RIGHT,
     YIELD, Limits, Observation, Seeker, mirror, replay)
@@ -397,7 +397,7 @@ class CombatWiringTests(unittest.TestCase):
         return result, events, keys
 
     def test_hotel_standalone_and_default_training_never_create_seeker(self):
-        cases = (({nav.OPTION: True}, dict(hotel=True)),
+        cases = (({nav.OPTION: True}, dict(player=hotel_fight.RoomPlayer())),
                  ({nav.OPTION: True}, {}),
                  ({}, dict(training=True)),
                  ({nav.OPTION: False}, dict(training=True)),

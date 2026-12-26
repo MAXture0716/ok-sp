@@ -34,7 +34,7 @@ class HotelFlowTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.object(hotel.fight_icon, 'visible', return_value=False))
-        self.enterContext(patch.object(hotel.combat, 'Player', return_value=SimpleNamespace(step=lambda *a: {'page': 'unknown'})))
+        self.enterContext(patch.object(hotel.hotel_fight, 'RoomPlayer', return_value=SimpleNamespace(step=lambda *a: {'page': 'unknown'})))
 
     def simulate(self, scenes, *, count=5, lose_on_move=False, config=None, battle_result="返回观察", courtesy_slot=2, screenshot=None,
                  evidence=lambda f, *a: f[1:], on_battle=lambda *a, **kw: None, on_check=lambda now: None,
@@ -189,7 +189,7 @@ class HotelFlowTests(unittest.TestCase):
                          hotel.hotel_special.SOUVENIR_STOP if f[0].startswith('souvenir') else None),
             patch.object(hotel.hotel_special, 'free_souvenir', side_effect=lambda f,*a,**kw:
                          {'souvenir':('选择纪念品',(516,580)), 'souvenir_ok':('确认纪念品',(1638,989))}.get(f[0])),
-            patch.object(hotel.combat, 'Player', return_value=SimpleNamespace(step=lambda f,*a:
+            patch.object(hotel.hotel_fight, 'RoomPlayer', return_value=SimpleNamespace(step=lambda f,*a:
                          {'page':'combat' if f[0]=='battle' else 'unknown'})),
             patch.object(hotel.combat, 'run_combat', battle),
             patch.object(hotel.fight_icon, 'visible', side_effect=lambda f: f[0] == 'soon'),
@@ -204,7 +204,7 @@ class HotelFlowTests(unittest.TestCase):
                 item.stop()
         if battle.called:
             self.assertTrue(all(not c.kwargs['allow_manual_skills'] for c in battle.call_args_list))
-            self.assertTrue(all(c.kwargs['hotel'] for c in battle.call_args_list))
+            self.assertTrue(all(c.kwargs['player'] for c in battle.call_args_list))
         return message, actions
 
     @staticmethod
@@ -483,7 +483,7 @@ class HotelFlowTests(unittest.TestCase):
             self.assertEqual(actions, ['esc'])
             self.assertIn('请先开启简化模式', message)
         with self.subTest('战斗画面丢了，只再接一次'):
-            _, actions = self.simulate([pause]+[fight, scene('unknown')]*4, battle_result=hotel.combat.HOTEL_HUD_TIMEOUT)
+            _, actions = self.simulate([pause]+[fight, scene('unknown')]*4, battle_result=hotel.hotel_fight.HUD_TIMEOUT)
             self.assertEqual(actions, ['esc']+['combat']*2)
 
     def test_a_fight_after_a_hotel_page_is_taken_over_at_once(self):
@@ -813,10 +813,10 @@ class HotelFlowTests(unittest.TestCase):
         start = [scene('start',(3,10),'I')]*5 + [scene('battle')]*2
         recovered = [scene('unknown'), scene('battle'), scene('battle')]
         _, actions = self.simulate(start + recovered*3, count=1,
-                                   battle_result=hotel.combat.HOTEL_HUD_TIMEOUT)
+                                   battle_result=hotel.hotel_fight.HUD_TIMEOUT)
         self.assertEqual(actions, ['f','combat','combat'])
         _, actions = self.simulate(start + [scene('unknown'), scene('battle'), scene('paid')], count=1,
-                                   battle_result=hotel.combat.HOTEL_HUD_TIMEOUT)
+                                   battle_result=hotel.hotel_fight.HUD_TIMEOUT)
         self.assertEqual(actions, ['f','combat'])
 
     def test_shop_escape_once_then_wait_for_exit_prompt(self):

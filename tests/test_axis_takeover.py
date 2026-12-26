@@ -168,7 +168,7 @@ class Fight(Sim):
                     (assist, 'acquire_window_lease', lambda: nullcontext(SimpleNamespace(assert_valid=lambda: None))),
                     (assist.qte, 'unfinished', lambda _: False), (combat.qte, 'find', lambda _: None),
                     (combat, 'AttackHold', lambda: hold(timer_factory=self.timer)), (combat, 'frame_hit', lambda *_: None),
-                    (combat, 'Player', lambda *_, **__: SimpleNamespace(step=self.state, clock=True)),
+                    (combat.Player, 'step', lambda *_: self.state()),
                     (combat.fight_icon, 'simple_mode', lambda _: True), (module, 'chosen', lambda: (found, '')),
                     (module, 'ActionJournal', lambda: SimpleNamespace(assert_clear=lambda: None)),
                     (module.axis_overlay, 'show', lambda _: None), (module.axis_overlay, 'hide', lambda: None),

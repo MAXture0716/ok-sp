@@ -353,7 +353,7 @@ class FlowTests(unittest.TestCase):
               patch.object(hotel, 'monotonic', side_effect=lambda: now[0]),
               patch.object(roster, 'monotonic', side_effect=lambda: now[0]),
               patch.object(hotel, 'check_key_runtime'),
-              patch.object(hotel.combat, 'Player', return_value=SimpleNamespace(step=lambda *a: {'page': 'unknown'})),
+              patch.object(hotel.hotel_fight, 'RoomPlayer', return_value=SimpleNamespace(step=lambda *a: {'page': 'unknown'})),
               patch.object(hotel, 'CharacterRecognizer', return_value=recognizer),
               patch.object(roster, '_read', side_effect=lambda *a: page.text(*a) if where[0] != 'room' else ()),
               patch.object(roster, 'is_roster_page', side_effect=lambda *a: where[0] == 'roster'),

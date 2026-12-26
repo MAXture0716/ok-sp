@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from src.daily_flow.journal import ActionJournal, PendingOperationError
-from src.daily_flow.modules import combat, hotel, hotel_reward as reward, hotel_special as special
+from src.daily_flow.modules import hotel, hotel_fight, hotel_reward as reward, hotel_special as special
 from src.daily_flow.modules.hotel_progress import HotelRound
 from tests import test_hotel_flow as flows
 
@@ -318,7 +318,7 @@ class RoundTests(TestCase):
         self.assertEqual((receipt.won, receipt.claimed, receipt.complete), ({room}, {room: 60}, True))
 
     def test_battle_timeout_is_not_a_win(self):
-        message, actions = self.play([('battle', None)]*4 + [('unknown', 1)]*60, battle=combat.HOTEL_HUD_TIMEOUT)
+        message, actions = self.play([('battle', None)]*4 + [('unknown', 1)]*60, battle=hotel_fight.HUD_TIMEOUT)
         self.assertIn('停止', message)
         self.assertNotIn('hotel_退出战斗', actions)
         self.assertEqual((self.receipt.won, self.receipt.complete), (set(), False))

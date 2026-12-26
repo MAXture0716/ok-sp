@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from src.daily_flow.modules import combat, hotel, reward_ui
+from src.daily_flow.modules import combat, hotel, hotel_fight, reward_ui
 from tests.test_combat_entries import combat_clock
 
 
@@ -68,15 +68,15 @@ class HotelCombatTests(unittest.TestCase):
               patch.object(combat, 'AttackHold', return_value=hold),
               patch.object(combat, '_controller', return_value=lambda k: (device, k)),
               patch('src.daily_flow.template_match.unique_hit', new=hit),
-              patch('src.daily_flow.ocr.read_region_words', new=read)):
+              patch.object(hotel_fight, '_read', new=read)):
             return combat.run_combat(self.task, self.native, SimpleNamespace(assert_valid=Mock()),
-                                     SimpleNamespace(assert_clear=Mock()), hotel=True)
+                                     SimpleNamespace(assert_clear=Mock()), player=hotel_fight.RoomPlayer(task=self.task))
 
     def prepare_defense(self):
         self.task.executor.feature_set.feature_exists.side_effect = (
             lambda key: key != 'sp_auto_combat_dodge_prompt' and key not in {
                 'sp_auto_' + part for part in (*combat.PARRY_PARTS, *combat.DODGE_PARTS)})
-        self.task.config.update({combat.HOTEL_DODGE: True, combat.OPTIONAL['parry']: True})
+        self.task.config.update({hotel_fight.DODGE: True, combat.OPTIONAL['parry']: True})
         self.image[:] = 15
         self.image[694:716,940:980:3] = 220
         self.image[727:745,944:976:3] = 220
@@ -122,13 +122,13 @@ class HotelCombatTests(unittest.TestCase):
             return ()
         self.task.ocr.side_effect = slow_read
         result = self.play([(0, 'combat'), (.05, 'combat'), (.1, 'dodge'), (25., 'dodge')])
-        self.assertEqual(result, combat.HOTEL_HUD_TIMEOUT)
+        self.assertEqual(result, hotel_fight.HUD_TIMEOUT)
         self.assertEqual(self.events, [(.05, 'down', 'left'), (.4, 'up', 'left')])
         self.task.info_set.assert_any_call('旅馆战斗帧统计', '识别过期 2 帧，连续战斗帧间隔超限 0 次')
 
     def test_isolated_combat_frames_cannot_extend_wait_indefinitely(self):
         result = self.play([(t, 'combat') for t in range(27)])
-        self.assertEqual(result, combat.HOTEL_HUD_TIMEOUT)
+        self.assertEqual(result, hotel_fight.HUD_TIMEOUT)
         self.assertEqual(self.events, [])
 
     def test_single_frame_or_stale_dodge_never_sends_shift(self):
@@ -139,21 +139,21 @@ class HotelCombatTests(unittest.TestCase):
     def test_dodge_requires_aligned_pair_and_ignores_side_hud(self):
         self.prepare_defense()
         self.scene = 'dodge'
-        self.assertTrue(combat.hotel_center_dodge(self.image, self.task))
+        self.assertTrue(hotel_fight.read_dodge(self.image, self.task))
         self.words[1].name = '化解'
-        self.assertFalse(combat.hotel_center_dodge(self.image, self.task))
+        self.assertFalse(hotel_fight.read_dodge(self.image, self.task))
         self.words[1].name = '闪避'
         self.words[1].center = lambda: (196, 144)
-        self.assertFalse(combat.hotel_center_dodge(self.image, self.task))
+        self.assertFalse(hotel_fight.read_dodge(self.image, self.task))
         self.image[:,1700:] = 245
         self.image[:,880:1040] = 0
         self.task.ocr.reset_mock()
-        self.assertFalse(combat.hotel_center_dodge(self.image, self.task))
+        self.assertFalse(hotel_fight.read_dodge(self.image, self.task))
         self.task.ocr.assert_not_called()
 
     def test_disabled_dodge_ignores_legacy_setting(self):
         self.prepare_defense()
-        self.task.config.update({combat.HOTEL_DODGE: False, combat.OPTIONAL['dodge']: True})
+        self.task.config.update({hotel_fight.DODGE: False, combat.OPTIONAL['dodge']: True})
         self.play([(0,'dodge'), (.05,'dodge'), (.1,'win')])
         self.task.ocr.assert_not_called()
         self.assertEqual([e[2] for e in self.events], ['left', 'left'])

@@ -74,8 +74,8 @@ def common(task):
 
 # ---- 每个任务的样子：一句话、卡片图标、收起来的几组 ----
 def fighting():
-    from src.daily_flow.modules import combat
-    return [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.HOTEL_DODGE, combat.FINISH,
+    from src.daily_flow.modules import combat, hotel_fight
+    return [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], hotel_fight.DODGE, combat.FINISH,
             combat.LOCK_ONCE, '大招 Q', '技能 E']
 
 

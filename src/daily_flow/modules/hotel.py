@@ -16,6 +16,7 @@ from src.daily_flow.modules import (
     hotel_difficulty,
     hotel_door,
     hotel_entry,
+    hotel_fight,
     hotel_free,
     hotel_reward,
     hotel_roster,
@@ -146,7 +147,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
     gate = FrameGate()
     features = task.executor.feature_set
     boss = BossObjective(task)
-    detector = combat.Player(extra_objective=boss, timed_only=True)
+    detector = hotel_fight.RoomPlayer(boss)
 
     def alive():
         lease.assert_valid()
@@ -1258,11 +1259,11 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 retries.clear()
                 last_sent.clear()
             # 子循环还会自行重新核对战斗 HUD，再开始按键。
-            result = combat.run_combat(task, native, lease, journal, extra_objective=boss,
-                                       allow_manual_skills=False, hotel=True)
+            result = combat.run_combat(task, native, lease, journal, allow_manual_skills=False,
+                                       player=hotel_fight.RoomPlayer(boss, task))
             task.info_set('战斗结果', result)
             # 子循环超时不等于战斗已结束。仅允许本房重新核实两帧 HUD 后接回一次。
-            if result == combat.HOTEL_HUD_TIMEOUT and not retries.get('恢复旅馆战斗'):
+            if result == hotel_fight.HUD_TIMEOUT and not retries.get('恢复旅馆战斗'):
                 retries['恢复旅馆战斗'] = 1
                 changed = monotonic()
                 task.info_set('旅馆复核', '战斗画面超时，等待重新核实战斗或战后页面')

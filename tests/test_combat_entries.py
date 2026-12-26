@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 try:
     import numpy as np
-    from src.daily_flow.modules import combat
+    from src.daily_flow.modules import combat, hotel_fight
     from src.daily_flow.window_retry import RetryExhausted, WindowTemporarilyBlocked
     from tests.test_combat_parry_timing import DT, Sim, frames
 except ModuleNotFoundError as error:
@@ -50,7 +50,7 @@ STREET = {'untimed': 'True', 'lost_after': 'FIGHT_LOST'}
 CALLS = {'src/tasks/CombatTask.py': (['self', *COMMON], {}),
          'src/daily_flow/modules/training_run.py': (['task', *COMMON], {'training': 'True'}),
          'src/daily_flow/modules/hotel.py': (['task', *COMMON], {
-             'extra_objective': 'boss', 'allow_manual_skills': 'False', 'hotel': 'True'}),
+             'allow_manual_skills': 'False', 'player': 'hotel_fight.RoomPlayer(boss, task)'}),
          'src/tasks/AssistTask.py': (['self', *COMMON], {**STREET, 'person': 'player'}),
          'src/daily_flow/modules/bounty.py': (MEMBERS, STREET),
          'src/daily_flow/modules/street_hunt.py': (MEMBERS, {**STREET, 'person': 'self.person'})}
@@ -76,9 +76,9 @@ def call_options(path, task, person):
     names = {'player': person, 'self.person': person}
     if 'FIGHT_LOST' in options.values():
         names['FIGHT_LOST'] = importlib.import_module(path[:-3].replace('/', '.')).FIGHT_LOST
-    if 'boss' in options.values():
+    if 'player' in options:
         from src.daily_flow.modules.hotel import BossObjective
-        names['boss'] = BossObjective(task)
+        names[options['player']] = hotel_fight.RoomPlayer(BossObjective(task), task)
     return {k: names[v] if v in names else ast.literal_eval(v) for k, v in options.items()}
 
 
@@ -95,7 +95,7 @@ def settings(entry, **switches):
     """该入口任务类的默认设置；只改用例明确给出的开关。"""
     config = dict(defaults(ENTRIES[entry][0]))
     keys = {'attack': combat.ATTACK, 'parry': combat.OPTIONAL['parry'],
-            'dodge': combat.HOTEL_DODGE if entry == '旅馆' else combat.OPTIONAL['dodge']}
+            'dodge': hotel_fight.DODGE if entry == '旅馆' else combat.OPTIONAL['dodge']}
     assert all(config.get(key) is True for key in keys.values()), f'{entry} 的默认开关已变化'
     config.update({keys[name]: value for name, value in switches.items()})
     return config
@@ -169,11 +169,11 @@ def picture_buffers():
 
 
 def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at=None, event=None,
-         covers=(), fail_release=0):
+         covers=(), fail_release=0, player=None):
     """返回 (sim, 结束信息或异常, 信息栏)。
 
     event 自 at 秒起发生：focus/f10/takeover/manual/identity/pause/window/error。covers：[(起, 止)] 光标处被其他窗口遮挡。
-    fail_release：前几次松键抛出异常。
+    fail_release：前几次松键抛出异常。player：替身玩法交来的 Player 子类实例。
     """
     sim = Sim()
     sim.pictures = sim.readings = 0
@@ -292,7 +292,7 @@ def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at
     task = SimpleNamespace(executor=executor, config=config, sleep=sleep, next_frame=next_frame,
                            ocr=ocr, info_set=shown.show)
     person = SimpleNamespace(acting=lambda: happened('manual'), take_click=lambda: False)
-    options = call_options(ENTRIES[entry][1], task, person)
+    options = {'player': player} if player else call_options(ENTRIES[entry][1], task, person)
     hold = combat.AttackHold(timer_factory=sim.timer)
     # 画面没有圆盘、亮起的技能或简化模式标志，省去逐帧搜索。只在贴了交叉剑的画面上跑图标匹配。
     visible = combat.fight_icon.visible
@@ -456,15 +456,15 @@ class BaselineTests(unittest.TestCase):
                 config = settings(entry)
                 config[nav.OPTION] = enabled
                 checks = []
-                handoff = combat._hotel_handoff
+                handoff = hotel_fight.RoomPlayer.handoff
 
-                def check(frame, task):
+                def check(*args):
                     checks.append(True)
-                    return handoff(frame, task)
+                    return handoff(*args)
 
                 with (self.subTest(entry=entry, enabled=enabled),
                       patch.object(nav, 'ShadowRecorder', wraps=nav.ShadowRecorder) as recorder,
-                      patch.object(combat, '_hotel_handoff', new=check)):
+                      patch.object(hotel_fight.RoomPlayer, 'handoff', new=check)):
                     _, result, _ = play(entry, frames('6A C W'), config=config)
                     self.assertNotIsInstance(result, Exception)
                     self.assertEqual(recorder.call_count, int(enabled and entry in ('独立历练', '一键日常历练')))
@@ -710,7 +710,7 @@ class SameSequenceTests(unittest.TestCase):
                     names.append(name)
                     point = scene.get(name)
                     return point if point and x <= point[0] < r and y <= point[1] < b else None
-                state = combat.Player(timed_only=True).step(np.zeros((1080, 1920, 3), np.uint8), SimpleNamespace(config={}), hit, 1.)
+                state = hotel_fight.RoomPlayer().step(np.zeros((1080, 1920, 3), np.uint8), SimpleNamespace(config={}), hit, 1.)
                 self.assertEqual(state['page'], page)
                 self.assertEqual(any('objective' in n for n in names), not swords)
 
@@ -723,7 +723,7 @@ class SameSequenceTests(unittest.TestCase):
                 ('交叉剑也没了', True, False, False, 'unknown'), ('数字到齐了', True, True, True, 'unknown')):
             with self.subTest(name), patch.object(fight_icon, 'visible', side_effect=lambda frame: icon[0]), \
                     patch.object(fight_icon, 'cleared', return_value=cleared):
-                scene, icon, player = dict(SCENES['P']), [True], combat.Player(timed_only=True)
+                scene, icon, player = dict(SCENES['P']), [True], hotel_fight.RoomPlayer()
 
                 def hit(name, x, y, r, b, threshold=.90, scale=1.0):
                     point = scene.get(name) if scale == 1.0 else None
@@ -1080,6 +1080,32 @@ class SlowCaptureTests(unittest.TestCase):
                 self.assertNotIn('取帧过慢', shown)
 
 
+@unittest.skipUnless(HAS_OK, '需要 NumPy 与 ok-script')
+class NewModeTests(unittest.TestCase):
+    def test_a_new_mode_only_brings_its_own_player(self):
+        """替身玩法：开关、识别补充、战后页面和说明都在自己的 Player 子类里，公共循环不用改。"""
+        class Arena(combat.Player):
+            place, gave_up = '竞技场', '竞技场画面没有恢复'
+
+            def options(self, task):
+                return {**super().options(task), combat.OPTIONAL['parry']: False}
+
+            def extra(self, name, frame, task, find):
+                return (1768, 897) if name == 'e_key' else None
+
+            def handoff(self, frame, task):
+                return '看到竞技场结算' if frame[29:87, 1345:1479].all() else None
+
+        with patch.dict(SCENES, A={k: v for k, v in HUD.items() if k != 'combat_e_key'}):
+            for after, expected, ends in (('4C', '看到竞技场结算', .56), ('330U', '竞技场画面没有恢复', 12.56)):
+                with self.subTest(expected):
+                    sim, result, shown = play('独立战斗', frames('6A 4P 4A '+after), player=Arena())
+                    self.assertEqual((result, sim.down), (expected, set()))
+                    self.assertAlmostEqual(sim.now-1, ends, delta=2*DT)
+                    self.assertEqual({key for _, _, key in sim.events}, {'left'})
+                    self.assertIn('竞技场战斗帧统计', shown)
+
+
 class CallReadingTests(unittest.TestCase):
     @unittest.skipIf(combat is None, '需要 NumPy')
     def test_every_entry_call_is_exactly_as_expected(self):
@@ -1089,8 +1115,8 @@ class CallReadingTests(unittest.TestCase):
 
     @unittest.skipIf(combat is None, '需要 NumPy')
     def test_non_literal_and_expanded_arguments_are_not_dropped(self):
-        self.assertEqual(read_call('run_combat(task, hotel=flag, **extra)'),
-                         (['task'], {'hotel': 'flag', None: 'extra'}))
+        self.assertEqual(read_call('run_combat(task, training=flag, **extra)'),
+                         (['task'], {'training': 'flag', None: 'extra'}))
 
 
 if __name__ == '__main__':
