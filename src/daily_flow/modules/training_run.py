@@ -248,15 +248,6 @@ def migrate_daily(raw, config):
     return notes
 
 
-def _new_lists_blank(config):
-    from src.daily_flow import consumption_plan as consumption
-    for key in (consumption.TRAIN_COUNT_PLAN_KEY, consumption.TRAIN_ALL_PLAN_KEY):
-        raw = consumption._read_list(config.get(key, '[]'))
-        if raw is None or raw:
-            return False
-    return True
-
-
 def new_plan_active(config):
     """新消耗计划（次数消耗 / 全部消耗）只在「自动历练」已开启时生效。
 
@@ -265,15 +256,7 @@ def new_plan_active(config):
     兼容旧式普通设置（尚未迁移的内存配置或旧版本保存的配置）：自动历练开启、
     仍选了具体的旧目标、而两种新清单都还是空的，就继续按旧倍率/预算/预留/授权执行。"""
     from src.daily_flow import consumption_plan as consumption
-    if config.get(training_options.AUTO) is not True or consumption.TRAIN_MODE_KEY not in config:
-        return False
-    mode = config.get(consumption.TRAIN_MODE_KEY)
-    if mode not in (consumption.MODE_COUNT, consumption.MODE_ALL, consumption.MODE_NONE):
-        return False
-    if (mode == consumption.MODE_ALL and _new_lists_blank(config)
-            and training_options.selected(config, daily=True) in TARGETS):
-        return False
-    return True
+    return consumption.new_plan_active(config)
 
 
 @dataclass(frozen=True)

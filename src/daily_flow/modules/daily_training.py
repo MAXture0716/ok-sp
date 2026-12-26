@@ -31,6 +31,30 @@ def _back_in_world(task, native, lease, gateway):
     return False
 
 
+def _plan_back_guard(task, *, mode, entries=None, targets=None):
+    """新消耗计划（次数/全部）未入场后的返回核对。
+
+    新计划不再使用官方「历练目标 → 分类 / 副本」联动下拉框，``training_return.back``
+    默认的旧目标核对会让返回直接以「历练目标或授权已变化」失败而无法核实现场。
+    这里改为核对新计划本身：消耗方式、有效授权（含清单有效与「允许消耗精力领奖」）
+    以及模块持有的清单快照均未变化，才允许继续发送返回输入。
+    """
+    from src.daily_flow import consumption_plan as consumption
+
+    def guard():
+        if task.config.get(consumption.TRAIN_MODE_KEY) != mode or not training_run.authorized(task):
+            raise RuntimeError('历练消耗计划或授权已变化')
+        if mode == consumption.MODE_COUNT:
+            current = tuple(consumption.training_count_entries_from_config(task.config) or ())
+            if current != tuple(entries or ()):
+                raise RuntimeError('历练次数消耗清单已变化')
+        else:
+            current = tuple(consumption.training_all_targets_from_config(task.config) or ())
+            if current != tuple(targets or ()):
+                raise RuntimeError('历练全部消耗清单已变化')
+    return guard
+
+
 @dataclass
 class TrainingResult(ModuleResult):
     """历练结果，另带本模块实例至今全部回执的身份（`TrainingReceipt.serial`）。
@@ -178,6 +202,7 @@ class DailyTrainingAll:
         native = task.executor.interaction.foreground_input()
         task._training_gateway = gateway
         messages = []
+        back_guard = _plan_back_guard(task, mode=consumption.MODE_ALL, targets=self.targets)
         try:
             # 操作模式整套任务只确认一次；后续同副本连战和换副本都不再检查设置。
             from src.daily_flow import battle_mode
@@ -234,16 +259,18 @@ class DailyTrainingAll:
                         potions=self.potions if first_allocation else None)
                 except training_run.TrainingSkip as error:
                     task.info_set('历练停止', str(error))
+                    # 不论第几组、第几个副本，未入场都要先核实现场并沿已知页面退回：
+                    # 上一场结束时的页面不能被沿用来声称此次已回到大世界。
+                    page = training_return.back(task, native, lease, gateway, target,
+                                                keep_menu=keep_menu, home_only=False, settings=back_guard)
+                    if page not in ('world', 'menu'):
+                        return result(ModuleStatus.NOT_RETURNED, f'{error}，未确认返回，停止后续日常')
                     if group_index == 0:
-                        page = training_return.back(task, native, lease, gateway, target,
-                                                    keep_menu=keep_menu, home_only=False)
-                        if page not in ('world', 'menu'):
-                            return result(ModuleStatus.NOT_RETURNED, f'{error}，未确认返回，停止后续日常')
                         return result(ModuleStatus.COMPLETED, f'本次历练未执行：{error}',
                                       home=page == 'world', menu=page == 'menu')
-                    # 组间没有回大世界，不能沿用旧结果声称已交回；停下并让编排器按
-                    # 当前页面单独确认，未确认时不再输入后续日常。
-                    return result(ModuleStatus.PARTIAL, f'完成前 {group_index} 组后停止：{target}本轮未入场：{error}')
+                    return result(ModuleStatus.PARTIAL,
+                                  f'完成前 {group_index} 组后停止：{target}本轮未入场：{error}',
+                                  home=page == 'world', menu=page == 'menu')
                 if groups is None:
                     groups = tuple(getattr(task, '_daily_all_battles', None) or ())
                 rounds = [receipt, *receipt.later_rounds]
@@ -328,6 +355,7 @@ class DailyTrainingCount:
         native = task.executor.interaction.foreground_input()
         task._training_gateway = gateway
         messages = []
+        back_guard = _plan_back_guard(task, mode=consumption.MODE_COUNT, entries=self.entries)
         try:
             for index, (target, budget) in enumerate(self.entries):
                 if self.rate == consumption.SINGLE:
@@ -347,14 +375,18 @@ class DailyTrainingCount:
                         charge_limits=charges, potions=self.potions)
                 except training_run.TrainingSkip as error:
                     task.info_set('历练停止', str(error))
+                    # 第一场与后续副本一视同仁：先按新计划核对设置并核实现场/退回，
+                    # 只有真正确认回到大世界或主菜单时才在结果里报对应交接；否则停止后续日常。
+                    page = training_return.back(task, native, lease, gateway, target,
+                                                keep_menu=keep_menu, home_only=False, settings=back_guard)
+                    if page not in ('world', 'menu'):
+                        return result(ModuleStatus.NOT_RETURNED, f'{error}，未确认返回，停止后续日常')
                     if len(self.receipts) == 1:
-                        page = training_return.back(task, native, lease, gateway, target,
-                                                    keep_menu=keep_menu, home_only=False)
-                        if page not in ('world', 'menu'):
-                            return result(ModuleStatus.NOT_RETURNED, f'{error}，未确认返回，停止后续日常')
                         return result(ModuleStatus.COMPLETED, f'本次历练未执行：{error}',
                                       home=page == 'world', menu=page == 'menu')
-                    return result(ModuleStatus.PARTIAL, f'完成前 {len(self.receipts) - 1} 个副本后停止：{target}未入场：{error}', True)
+                    return result(ModuleStatus.PARTIAL,
+                                  f'完成前 {len(self.receipts) - 1} 个副本后停止：{target}未入场：{error}',
+                                  home=page == 'world', menu=page == 'menu')
                 rounds = [receipt, *receipt.later_rounds]
                 if gateway.journal.has_pending() or any(r.submitted and not r.verified for r in rounds):
                     return result(ModuleStatus.UNCERTAIN, '历练领取结果不明，未重试')

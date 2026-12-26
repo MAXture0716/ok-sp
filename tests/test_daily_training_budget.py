@@ -253,8 +253,12 @@ class DailyPlanExecutorTests(TestCase):
         # 合规约束：官方「允许消耗精力领奖」仍是所有历练路径（含新清单）的必需授权。
         self.task.config[tr.ALLOW] = True
 
-    def play(self, game=None, *, entries=None, targets=None, balance=150, outcomes=None, rate=cp.SINGLE):
+    def play(self, game=None, *, entries=None, targets=None, balance=150, outcomes=None, rate=cp.SINGLE,
+             skip_target=None, back_page=None, on_back=None):
+        """skip_target：该副本模拟 prepare 后入场前抛 TrainingSkip；back_page：返回核实的现场页。"""
+        from src.daily_flow.modules import training_return
         seen = []
+        self.back_calls = []
 
         def train(task, native, lease, journal, *, prepare=None, target=tr.EXERCISE, receipt=None,
                   direct_only=False, auto_rate=False, planned_runs=None, all_plan_targets=None,
@@ -263,6 +267,8 @@ class DailyPlanExecutorTests(TestCase):
                          'direct_only': direct_only, 'planned_runs': planned_runs,
                          'all_plan_targets': all_plan_targets, 'single_last': single_last,
                          'potions': potions})
+            if target == skip_target:
+                raise tr.TrainingSkip('当前实际精力不足以支付单场，未入场')
             if all_plan_targets is not None:
                 # 与真实 run_training 一样：真正进入历练后按当时精力分配分组。
                 allocations = cp.split_training_runs(tuple(all_plan_targets), game.balance)
@@ -288,7 +294,17 @@ class DailyPlanExecutorTests(TestCase):
                                      auto_rate=auto_rate, charge_limits=charges, single_only=single_only,
                                      single_last=single_last)
 
+        def back(task, native, lease, gateway, target, **kwargs):
+            self.back_calls.append(dict(target=target, **kwargs))
+            settings = kwargs.get('settings')
+            if on_back is not None:
+                on_back(task.config)
+            if settings is not None:
+                settings()  # 新计划守卫必须能接受新配置（即使官方联动下拉框仍是未选择）
+            return back_page
+
         with patch.object(tr, 'run_training', side_effect=train), \
+                patch.object(training_return, 'back', side_effect=back), \
                 patch.object(self.task, 'in_world', return_value=True), \
                 acquire_window_lease() as lease:
             if entries is not None:
@@ -370,3 +386,100 @@ class DailyPlanExecutorTests(TestCase):
         self.assertEqual(len(module.receipts), 1)
         self.assertEqual(len(module.receipts[0].rounds), 2)
         self.assertTrue(result.returned_home)
+
+
+@skipIf(tr is None, '需要 NumPy')
+class DailyPlanSkipReturnTests(TestCase):
+    """后续副本/分组未入场（TrainingSkip）时，不得沿用上一场的 home=True，必须核实返回现场。"""
+
+    setUp = DailyPlanExecutorTests.setUp
+    play = DailyPlanExecutorTests.play
+
+    def test_count_later_entry_skip_verifies_world_return(self):
+        entries = (('凶手的执意', 60), ('资金筹集', 30))
+        module, game, seen, result = self.play(PlanGame(90), entries=entries,
+                                                 skip_target='资金筹集', back_page='world')
+        self.assertEqual([item['target'] for item in seen], ['凶手的执意', '资金筹集'])
+        self.assertEqual(game.fees, [30, 30])
+        self.assertEqual(len(self.back_calls), 1)
+        call = self.back_calls[0]
+        self.assertEqual(call['target'], '资金筹集')
+        self.assertIn('settings', call)
+        self.assertIsNotNone(call['settings'])
+        # 官方「历练目标 → 分类/副本」联动下拉框仍是未选择：新计划不能因为它而拒绝核对现场。
+        self.assertIsNone(tr.training_options.selected(self.task.config, daily=True))
+        self.assertEqual((result.status, result.verified_actions, result.actions),
+                         (ModuleStatus.PARTIAL, 2, 2))
+        self.assertTrue(result.returned_home)
+        self.assertFalse(result.returned_menu)
+        self.assertIn('未入场', result.note)
+
+    def test_count_later_entry_skip_without_confirmed_return_is_not_home(self):
+        entries = (('凶手的执意', 60), ('资金筹集', 30))
+        module, game, seen, result = self.play(PlanGame(90), entries=entries,
+                                                 skip_target='资金筹集', back_page=None)
+        self.assertEqual(len(self.back_calls), 1)
+        self.assertEqual(result.status, ModuleStatus.NOT_RETURNED)
+        self.assertFalse(result.returned_home)
+        self.assertFalse(result.returned_menu)
+        self.assertIn('未确认返回', result.note)
+        self.assertEqual(result.verified_actions, 2)  # 已核验的第一副本仍然计入
+
+    def test_all_later_group_skip_verifies_world_return(self):
+        targets = ('资金筹集', '凶手的执意')
+        module, game, seen, result = self.play(PlanGame(170), targets=targets,
+                                                 skip_target='凶手的执意', back_page='world')
+        self.assertEqual([item['target'] for item in seen], ['资金筹集', '凶手的执意'])
+        self.assertEqual(game.fees, [60, 30])
+        self.assertEqual(len(self.back_calls), 1)
+        self.assertEqual(self.back_calls[0]['target'], '凶手的执意')
+        self.assertIsNotNone(self.back_calls[0]['settings'])
+        self.assertEqual((result.status, result.verified_actions, result.actions),
+                         (ModuleStatus.PARTIAL, 2, 2))
+        self.assertTrue(result.returned_home)
+        self.assertIn('未入场', result.note)
+
+    def test_all_later_group_skip_without_confirmed_return_is_not_home(self):
+        targets = ('资金筹集', '凶手的执意')
+        module, game, seen, result = self.play(PlanGame(170), targets=targets,
+                                                 skip_target='凶手的执意', back_page=None)
+        self.assertEqual(result.status, ModuleStatus.NOT_RETURNED)
+        self.assertFalse(result.returned_home)
+        self.assertIn('未确认返回', result.note)
+
+    def test_all_first_group_skip_goes_through_verified_return(self):
+        targets = ('资金筹集', '凶手的执意')
+        module, game, seen, result = self.play(PlanGame(170), targets=targets,
+                                                 skip_target='资金筹集', back_page='world')
+        self.assertEqual([item['target'] for item in seen], ['资金筹集'])
+        self.assertEqual(len(self.back_calls), 1)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertTrue(result.returned_home)
+        self.assertIn('未执行', result.note)
+
+    def test_all_first_group_skip_unconfirmed_return_is_not_returned(self):
+        targets = ('资金筹集', '凶手的执意')
+        module, game, seen, result = self.play(PlanGame(170), targets=targets,
+                                                 skip_target='资金筹集', back_page=None)
+        self.assertEqual(result.status, ModuleStatus.NOT_RETURNED)
+        self.assertFalse(result.returned_home)
+        self.assertIn('未确认返回', result.note)
+
+    def test_count_guard_rejects_changed_entries_during_return_check(self):
+        entries = (('凶手的执意', 60), ('资金筹集', 30))
+        changed = cp.training_count_to_config((('凶手的执意', 90), ('资金筹集', 30)))
+        module, game, seen, result = self.play(
+            PlanGame(90), entries=entries, skip_target='资金筹集', back_page='world',
+            on_back=lambda config: config.update({cp.TRAIN_COUNT_PLAN_KEY: changed}))
+        self.assertEqual(result.status, ModuleStatus.FAILED)
+        self.assertIn('历练次数消耗清单已变化', result.note)
+        self.assertFalse(result.returned_home)
+
+    def test_all_guard_rejects_revoked_authorization_during_return_check(self):
+        targets = ('资金筹集', '凶手的执意')
+        module, game, seen, result = self.play(
+            PlanGame(170), targets=targets, skip_target='凶手的执意', back_page='world',
+            on_back=lambda config: config.update({tr.ALLOW: False}))
+        self.assertEqual(result.status, ModuleStatus.FAILED)
+        self.assertIn('历练消耗计划或授权已变化', result.note)
+        self.assertFalse(result.returned_home)

@@ -241,6 +241,36 @@ def grouped_training_runs(targets, energy: int) -> tuple[str, ...]:
     return tuple(schedule)
 
 
+def _lists_blank(config) -> bool:
+    """两种新清单都能解析且为空；畸形清单不算空，避免误回退旧路径。"""
+    for key in (TRAIN_COUNT_PLAN_KEY, TRAIN_ALL_PLAN_KEY):
+        raw = _read_list(config.get(key, '[]'))
+        if raw is None or raw:
+            return False
+    return True
+
+
+def new_plan_active(config) -> bool:
+    """「一键日常」当前是否由新的消耗计划（次数消耗 / 全部消耗）接管历练。
+
+    与执行端 `training_run.new_plan_active` 共用这一判定，断点摘要等纯逻辑也按它取证：
+    - 「自动历练」未开启、或配置里没有「历练精力消耗」键：仍走旧路径；
+    - 「未选择」「旧版预算」及未知值：不是新计划（旧版预算继续按原预算/倍率/预留/授权）；
+    - 兼容尚未迁移的旧式普通设置（或旧版本保存的配置）：选择「全部消耗」(新默认)但两种
+      新清单都为空、仍选中旧单一目标时，继续按旧倍率/预算/预留/授权执行。"""
+    from src.daily_flow.modules import training_options
+    from src.daily_flow.modules.training_targets import TARGETS
+    if config.get(training_options.AUTO) is not True or TRAIN_MODE_KEY not in config:
+        return False
+    mode = config.get(TRAIN_MODE_KEY)
+    if mode not in (MODE_COUNT, MODE_ALL, MODE_NONE):
+        return False
+    if (mode == MODE_ALL and _lists_blank(config)
+            and training_options.selected(config, daily=True) in TARGETS):
+        return False
+    return True
+
+
 def training_plan(config, energy: int | None = None) -> Plan:
     """预览或按已知实际精力计算。全部消耗只在提供 energy 时给出具体场数。"""
     mode = config.get(TRAIN_MODE_KEY, MODE_NONE)
