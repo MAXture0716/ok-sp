@@ -3,7 +3,7 @@ import sys
 import unittest
 from types import ModuleType, SimpleNamespace
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from src.daily_flow import consumption_plan as cp
 from src.daily_flow.modules import weekly_review, weekly_review_runner
@@ -266,19 +266,25 @@ class ActivityTapUnificationTests(unittest.TestCase):
     def test_estate_and_child_drivers_share_tap_path_and_release_key(self):
         from contextlib import nullcontext
         from src.child_session_runtime import ChildInputBase
+        import src.estate_live as live_module
         from src.estate_live import LiveInput
 
-        # 实机驱动：通过共享控制器按下/松开并执行 guard。
+        # 实机驱动：通过共享控制器按下/松开并执行 guard，且按下前仍核对手动按键与前台。
         live_calls = []
         live_device = SimpleNamespace(press=lambda code: live_calls.append(('press', code)),
                                       release=lambda code: live_calls.append(('release', code)))
         live = object.__new__(LiveInput)
         live.acting = False
+        live.is_background = False
+        live._post = None
         live._key_controller = lambda key: (live_device, key)
+        live.check = lambda: live_calls.append(('check', None))
         guard = lambda: live_calls.append(('guard',))
-        LiveInput.activity_tap_during_hold(live, 'f', guard)
-        self.assertEqual([x for x in live_calls if x[0] != 'guard'],
+        with patch.object(live_module.win32api, 'GetAsyncKeyState', return_value=0):
+            LiveInput.activity_tap_during_hold(live, 'f', guard)
+        self.assertEqual([x for x in live_calls if x[0] in ('press', 'release')],
                          [('press', 'f'), ('release', 'f')])
+        self.assertIn(('check', None), live_calls)
         self.assertGreaterEqual(sum(1 for x in live_calls if x == ('guard',)), 2)
 
         # 子会话驱动：保留前台/光标/重复按下检查，并由同一共用路径回收。
@@ -299,6 +305,30 @@ class ActivityTapUnificationTests(unittest.TestCase):
         self.assertIn(('release', 'f'), child_calls)
         self.assertEqual(held, set())
         self.assertLess(child_calls.index(('key_down', 'f')), child_calls.index(('release', 'f')))
+
+    def test_live_tap_refuses_manual_f_down_or_mouse_button_before_any_press(self):
+        from src.estate_live import LiveInput
+        import src.estate_live as live_module
+
+        for held_vk, key in ((70, 'f'), (49, '1'), (50, '2'), (51, '3'),
+                             (1, 'f'), (2, 'f'), (4, 'f')):
+            with self.subTest(held_vk=held_vk, key=key):
+                calls = []
+                live = object.__new__(LiveInput)
+                live.acting = False
+                live.is_background = False
+                live._post = None
+                live._key_controller = lambda key: (
+                    SimpleNamespace(press=lambda code: calls.append(('press', code)),
+                                    release=lambda code: calls.append(('release', code))), key)
+                live.check = lambda: calls.append(('check', None))
+                with patch.object(live_module.win32api, 'GetAsyncKeyState',
+                                  side_effect=lambda vk: 0x8000 if vk == held_vk else 0):
+                    with self.assertRaisesRegex(RuntimeError, '手动按键'):
+                        LiveInput.activity_tap_during_hold(
+                            live, key, lambda: calls.append(('guard',)))
+                self.assertEqual([x for x in calls if x[0] in ('press', 'release')], [])
+                self.assertNotIn(('check', None), calls)
 
 
 class WeeklyFailureClassificationTests(unittest.TestCase):

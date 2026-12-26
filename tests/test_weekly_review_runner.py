@@ -1208,6 +1208,17 @@ class WeeklySharedBudgetTests(_FakeGameCase):
         self.assertEqual(self.shared.spent, 0)
         self.assertIsNone(self.shared.balance)
 
+    def test_unreadable_panel_cost_writes_no_pending_and_never_clicks(self):
+        self.game.cost = None
+        result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('精力消耗读数为 None', result.note)
+        self.assertEqual(self.game.claim_clicks, 0)
+        self.assertFalse(self.journal.has_pending())
+        self.assertIsNone(self.shared.pending)
+        self.assertEqual(self.shared.spent, 0)
+        self.assertIsNone(self.shared.balance)
+
     def test_unreadable_world_energy_after_claim_keeps_pending_without_retry(self):
         self.game.energy = 240
         result = self._run_with_world_energy_after_claim(None)

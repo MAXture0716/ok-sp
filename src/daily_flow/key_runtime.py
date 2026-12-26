@@ -28,10 +28,16 @@ def check_activity_tap(key, down_time=.06):
         raise RuntimeError("不支持的并发活动点按")
 
 
-def activity_tap_during_hold(controller, key, guard, *, down_time=.06):
-    """自己在长按期间点按一个独立键：共用按键许可并逐次 guard，按下后必定回收。"""
+def activity_tap_during_hold(controller, key, guard, *, down_time=.06, before_press=None):
+    """自己在长按期间点按一个独立键：共用按键许可并逐次 guard，按下后必定回收。
+
+    before_press 由驱动在第一次 guard 之后、接触输入设备之前执行，用于仍按
+    平台约定核对物理按键/前台窗口；拒绝时不能登记按下，也不能发送任何输入。
+    """
     check_activity_tap(key, down_time)
     guard()
+    if before_press is not None:
+        before_press()
     hold_keys(controller, (key,), down_time, guard)
 
 

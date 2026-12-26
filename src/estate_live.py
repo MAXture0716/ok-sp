@@ -990,10 +990,23 @@ class LiveInput(PynputInteraction):
         普通 activity_keys(('f',)) 会先走 _wait_keys_clear；它会把本模块仍按着的
         W/Shift 当成人为输入拒绝。实机手动操作（2026-12-22 21:39:43）确认：
         持续按住 W+Shift 时连续点 F 可以先出现领奖面板。这里使用同一套带回收的
-        hold_keys，仍逐次执行 guard，但不要求先松开正在用于冲刺的 W/Shift。
+        hold_keys，仍逐次执行 guard；但按下前仍核对物理按键与前台窗口，玩家
+        自己按住 F、1/2/3、鼠标键或窗口变化时必须在发送输入前拒绝。
         """
-        from src.daily_flow.key_runtime import activity_tap_during_hold
-        activity_tap_during_hold(self._key_controller, key, guard, down_time=down_time)
+        from src.daily_flow.key_runtime import activity_tap_during_hold, check_activity_tap
+        check_activity_tap(key, down_time)
+
+        def before_press():
+            if self.is_background and self._post is not None:
+                return
+            vk = {'f': 70, '1': 49, '2': 50, '3': 51}[key]
+            if (win32api.GetAsyncKeyState(vk) & 0x8000
+                    or any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (1, 2, 4))):
+                raise RuntimeError('检测到手动按键，停止活动输入')
+            self.check()
+
+        activity_tap_during_hold(self._key_controller, key, guard, down_time=down_time,
+                                 before_press=before_press)
 
     @one_action
     def run(self, keys, seconds, guard, release_when):
