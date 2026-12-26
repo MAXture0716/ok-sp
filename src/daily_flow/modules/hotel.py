@@ -926,6 +926,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 continue
 
         if reenter_state is not None:
+            diagnose('保留进度重进', raw, tier=tier)
             if monotonic() > reenter_deadline:
                 return stop('保留进度重进超时，已停止输入。')
             now = monotonic()
@@ -958,6 +959,8 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 if renew and now - reenter_last_action >= .6:
                     native.click_client('hotel_续订客房', renew[1], guard)
                     reenter_state = 'renew_sent'
+                    # 暂停前可能已过门。还没确认下一间时，交给 observe 核对一次。
+                    run.door_walked = run.room == reenter_room
                     reenter_button, reenter_retries, reenter_misses = renew, 0, 0
                     reenter_deadline = now + LOAD_SECONDS
                     reenter_last_action = monotonic()
@@ -971,9 +974,13 @@ def run_hotel(task, native, lease, journal, receipt=None):
                     task.sleep(.45)
                     continue
             elif reenter_state == 'renew_sent':
-                if raw == reenter_room and (hotel_door.room_prompt(frame, task) or hotel_entry.room_start(frame, task)
-                                            or hotel_entry.start_waiting(frame, task, True)
-                                            or hotel_special.event_waiting(frame, task)):
+                if raw and run.conflict:
+                    current, total = reenter_room
+                    return stop(f'续订后应在 {current}/{total} 或 {current+1}/{total}，实际房号为 {raw[0]}/{raw[1]}，已停止输入。')
+                if raw == run.room and (hotel_door.room_prompt(frame, task, progress=raw)
+                                        or hotel_entry.room_start(frame, task)
+                                        or hotel_entry.start_waiting(frame, task, True)
+                                        or hotel_special.event_waiting(frame, task)):
                     walked_in = False
                     reenter_state = None
                     reenter_room = None
