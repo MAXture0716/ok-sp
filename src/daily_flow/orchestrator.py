@@ -22,10 +22,8 @@ from src.daily_flow import daily_order
 from src.daily_flow.journal import ActionJournal, PendingOperationError, affects, list_pending_records
 from src.daily_flow.journal_parse import BLOCKER, DAILY, LEGACY_ESTATE
 from src.daily_flow.report import DailyReport
-from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT
+from src.daily_flow.window_retry import INTERRUPTIONS, MAX_RESUMES, UNCLEAR_INPUT
 
-# 同一步骤因弹窗或失焦被打断后，最多在窗口恢复后重新进入的次数。
-MAX_RESUMES = 2
 _MISSING = object()
 _AUTH = '自动执行授权'
 _TIMEOUT = '总超时（秒）'

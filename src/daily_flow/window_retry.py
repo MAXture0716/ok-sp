@@ -1,4 +1,9 @@
 """对可恢复的窗口遮挡做有限复核，不切换焦点或重发未知操作。"""
+
+# 同一步骤被打断后，窗口恢复时最多重进两次。步骤内的窗口复核另由 WindowRetry 计数。
+MAX_RESUMES = 2
+
+
 class WindowTemporarilyBlocked(RuntimeError):
     """同一个已绑定窗口暂时被遮挡或不在前台。"""
 

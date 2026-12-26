@@ -2,8 +2,9 @@
 import re
 from unicodedata import normalize
 
+from src.daily_flow.daily_catalog import WEEKLY_FULL
+
 WEEKLY_LIMIT = 12000
-WEEKLY_FULL = '已达本周经验上限，下周刷新后再领'
 
 
 def read_pass_xp(frame, task, is_record):
