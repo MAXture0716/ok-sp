@@ -30,7 +30,12 @@ _DOING = {'城市地产': '正在收取地产收益', '地产协助': '正在查
 
 def arranged(config):
     """完整的先后：用户排过的在前，漏掉的按默认位置补回，不认识的和重复的不算。"""
-    saved = config.get(KEY) if config and shown else None
+    return stored_order(config) if shown else list(DEFAULT)
+
+
+def stored_order(config):
+    """读取保存的顺序，供方案编辑使用。原版界面的执行顺序仍由 arranged 决定。"""
+    saved = config.get(KEY) if config else None
     order = []
     for key in saved if isinstance(saved, (list, tuple)) else ():
         if isinstance(key, str) and key in DEFAULT and key not in order:

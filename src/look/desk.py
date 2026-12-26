@@ -1274,6 +1274,10 @@ class Desk(QWidget):
         self.tabs.picked.connect(self.tab)
         self.back = Pill('glass', '一键日常', 'back', self.right)
         self.help = Pill('round', symbol='info', parent=self.right)
+        self.presets = Pill('glass', '日常方案', parent=self.right)
+        self.presets.setToolTip('保存当前清单，或预览并切换日常方案')
+        self.presets.hide()
+        self.presets.clicked.connect(self.open_presets)
         self.hold = Pill('round', symbol='pause', parent=self.right)
         self.go = Pill('go', '运行', 'play', self.right)
         self.power = Toggle(parent=self.right)
@@ -1307,7 +1311,7 @@ class Desk(QWidget):
     def arrange(self):
         w = self.right.width()
         x = w - 14
-        for widget in (self.go, self.hold, self.help, self.back):
+        for widget in (self.go, self.hold, self.help, self.presets, self.back):
             if not widget.isHidden():
                 x -= widget.width()
                 widget.move(int(x), 14 + (44 - widget.height()) // 2)
@@ -1551,6 +1555,11 @@ class Desk(QWidget):
             self.undone()
         self.hint()
 
+    def open_presets(self):
+        if self.board and self.came is None and self.task is self.board.task:
+            from src.daily_preset_dialog import show_presets
+            show_presets(self)
+
     def restore(self):
         task = self.task
         if task is None or base.task_active(task):
@@ -1617,6 +1626,7 @@ class Desk(QWidget):
         board = self.board
         sheet.close_now()
         self.came = tile
+        self.presets.hide()
         board.hide()
         self.tabs.hide()
         self.reset.hide()
@@ -1776,6 +1786,7 @@ class Desk(QWidget):
             self.go.set('停止' if active else '继续' if task.enabled and task.paused else '运行',
                         'stop' if active else 'play', 'stop' if active else 'go')
         self.reset.setVisible(bool(task.default_config) and not (active and not self.trigger) and (self.came is None or self.board is None))
+        self.presets.setVisible(self.board is not None and self.came is None and not active)
         if self.came is None:
             tabs = self.counted() or self.board is not None
             if self.tabs.isHidden() == tabs:
