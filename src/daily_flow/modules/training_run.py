@@ -11,10 +11,11 @@ from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.modules import combat, energy_refill, training_combat_nav, training_targets, training_options
+from src.daily_flow.modules.training_reward_walk import walk_reward
 from src.daily_flow.modules.training_targets import EXERCISE, OFF, TARGET, TARGETS
 from src.daily_flow.modules.training_vision import Scene, _balance, _read
 from src.daily_flow.modules.training_reward_vision import (
-    GLOW_SHAPES, glow_marker, key_inside, mark_shape, observe_reward_marker, prompt_key)
+    GLOW_SHAPES, glow_marker, key_inside, mark_shape, observe_reward_marker, prompt_key, take_label)
 from src.daily_flow.modules.training_reward_search import (
     REREAD_SECONDS, SECONDS_CAP, STILL_CAP, TURN_CAP, SearchBudget, conflicting, steady)
 from src.daily_flow.ocr import read_region_words
@@ -542,6 +543,8 @@ def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None,
                 words = read_region_words(frame, task, x-40, y+14, x+40, y+54)
                 distance = re.fullmatch(r'([0-9]{1,3})m', ''.join(words), re.IGNORECASE)
                 if distance:
+                    if int(distance[1]) >= 100:  # 同屏的远处任务也标着米数
+                        return Scene()
                     view = replace(view, reward_distance=int(distance[1]))
             except (RuntimeError, AttributeError):
                 pass  # 无距离读数时仍复核标记，不将未知判定为近点。
@@ -686,15 +689,14 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             raise RuntimeError('没有可执行的历练动作')
         task.sleep(.06)
 
-    turn_checked = measure_turn is None
+    calibrated = turn_rate.TURN.known if measure_turn is None else None
 
     def check_turn(check):
         """本场头一次要转视角前，站着核对转角。刚核对过返回 True：过了几秒，手上的画面旧了，要重新看过再决定转不转。"""
-        nonlocal turn_checked
-        if turn_checked:
+        nonlocal calibrated
+        if calibrated is not None:
             return False
-        turn_checked = True
-        measure_turn(check)
+        calibrated = bool(measure_turn(check))
         return True
 
     def search_limit(last, why=None):
@@ -1313,7 +1315,20 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         # 每次重新看画面；方向只在稳定找到奖励提示后才交给接近流程。
         search.open_round('战后未见奖励标记')
         view = search_reward(view, reward_routes, 'right', initial=True)
-    view = approach(view, 'reward_walk', 'reward_prompt')
+
+    def check_walk():
+        check_budget()
+        journal.assert_clear()
+
+    marker = view.reward_marker or view.reward_edge
+    if marker:
+        check_walk()
+        check_turn(check_walk)
+    if marker and calibrated:
+        view = walk_reward(task, native, sample, check_walk, measure_turn, search, monotonic, marker)
+    else:
+        # 没量到转角时仍按原来的小步和上限逐次核对。
+        view = approach(view, 'reward_walk', 'reward_prompt')
     send(view, True)
     view = wait({'single','double'})
     if view.energy != baseline and regenerated(baseline, view.energy):
@@ -1403,7 +1418,7 @@ def open_session(task, native, lease, *, target, settings, navigable=False):
         def picture():
             view, frame = sample(True, with_frame=True)
             return frame if view.page in (*TURNS, 'reward_world', 'reward_search_world', 'reward_walk', 'reward_adjacent') else None
-        turn_rate.ready(native, picture, check, task.sleep)
+        return turn_rate.ready(native, picture, check, task.sleep)
 
     def sample(reward=False, *, leaving=False, with_frame=False):
         nonlocal checked, turn_last, turn_pending, marker_last, near_hint
@@ -1421,7 +1436,10 @@ def open_session(task, native, lease, *, target, settings, navigable=False):
             checked = True
 
         def hit(name,x,y,r,b,threshold=.90):
-            return unique_hit(frame,features,Feature('sp_auto_'+name, (x/1920,y/1080,r/1920,b/1080)),threshold)
+            point = unique_hit(frame,features,Feature('sp_auto_'+name, (x/1920,y/1080,r/1920,b/1080)),threshold)
+            if not point and reward and name == 'training_take' and plain_key():
+                return take_label(frame, features.feature_dict['sp_auto_training_take'].mat)
+            return point
 
         def edge_hit(name,x,y,r,b,threshold):
             return unique_hit(frame,features,Feature('sp_auto_'+name, (x/1920,y/1080,r/1920,b/1080)),
@@ -1479,6 +1497,8 @@ def open_session(task, native, lease, *, target, settings, navigable=False):
             except Exception as exc:
                 turn_last = turn_pending = None
                 task.info_set('历练转向诊断', f'画面比对不可用（{type(exc).__name__}）')
+        if reward and (view.reward_marker or view.reward_edge):
+            view = replace(view, picture=frame)
         return (view, frame) if with_frame else view
 
     return SimpleNamespace(sample=sample, guard=guard, turn_probe=arm_turn_probe, measure_turn=measure_turn)

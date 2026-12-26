@@ -96,6 +96,30 @@ def mark_shape(frame, template, box):
 MARK_SHAPE = .90
 
 
+def take_label(frame, template):
+    """亮光下字边发虚。只在 F 键已确认时用，整行和四个字都要对上。"""
+    import cv2
+
+    def smooth(image):
+        gray = cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2GRAY)
+        return cv2.GaussianBlur(gray, (0, 0), 1.6)
+
+    area, text = smooth(frame[505:630, 1021:1223]), smooth(template)
+    scores = cv2.matchTemplate(area, text, cv2.TM_CCOEFF_NORMED)
+    _, best, _, (x, y) = cv2.minMaxLoc(scores)
+    if best < .94:
+        return None
+    scores[max(0, y-5):y+6, max(0, x-5):x+6] = 0
+    if scores.max() >= .90:
+        return None
+    # 模板左右留白，四个字各宽 20 像素。
+    found = area[y:y+text.shape[0], x:x+text.shape[1]]
+    for i in (7, 27, 47, 67):
+        if cv2.matchTemplate(found[:, i:i+20], text[:, i:i+20], cv2.TM_CCOEFF_NORMED)[0, 0] < .92:
+            return None
+    return 1021+x+text.shape[1]//2, 505+y+text.shape[0]//2
+
+
 def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint=None, glow=None, bright_key=None,
                           shape=None):
     def observed(source, point):

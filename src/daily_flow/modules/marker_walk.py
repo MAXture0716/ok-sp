@@ -340,12 +340,18 @@ def walk_to(native, see, guard, walker=None, arrived=None):
         if arrived is not None:
             sight = replace(sight, arrived=bool(arrived(sight)))
         return walker.decide(sight, walking)
+    return follow(native, look, guard, lambda step, check: native.hotel_turn_step(step, check),
+                  lambda step, check: native.hotel_steer(step, check))
+
+
+def follow(native, look, guard, turn, steer):
+    """执行每张新画面的决定。原地转向和持键纠偏由各入口按自己的步长发送。"""
     intent = look()
     while intent.action not in (ARRIVED, STOP):
         guard()
         following = None
         if intent.action == TURN:
-            native.hotel_turn_step(intent.step, guard)
+            turn(intent.step, guard)
         elif intent.action == STEP:
             native.activity_keys(('w',), intent.seconds, guard, release_when=lambda: False)
         elif intent.action == SIDE:
@@ -356,7 +362,7 @@ def walk_to(native, see, guard, walker=None, arrived=None):
                 nonlocal following
                 following = look(walking=True)
                 if following.action == WALK and following.step:
-                    native.hotel_steer(following.step, guard)
+                    steer(following.step, guard)
                 return following.release
             native.activity_keys(('w',), intent.seconds, guard, release_when=release)
         # 走动中已经看过新画面并决定松键时，直接执行那个决定。

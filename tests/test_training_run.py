@@ -390,11 +390,11 @@ class TrainingRunTest(unittest.TestCase):
         """核对转角要几秒。三处要转视角的地方，核对完都照新画面走，不再照旧画面转。"""
         now = [0.]
         self.task.sleep = lambda dt: now.__setitem__(0, now[0]+dt)
-        for outcome, before in (('sweep', []), ('turn', []), ('cross', ['d'])):
+        for outcome in ('sweep', 'turn', 'cross'):
             with self.subTest(outcome), patch.object(tr, 'monotonic', side_effect=lambda: now[0]):
                 self.moves.clear()
                 self.play(self.first, outcome, measure_turn=tr.Scene('reward_walk', reward_marker=(930, 330)))
-                self.assertEqual(self.moves[:5+len(before)], ['training_enter', 'combat', *before, 'check', 'w', 'f'])
+                self.assertEqual(self.moves[:5], ['training_enter', 'combat', 'check', 'w', 'f'])
 
     def test_checking_the_turn_does_not_use_up_the_search_time(self):
         now, checks = [0.], []
