@@ -111,3 +111,77 @@ class SharedActivityTests(unittest.TestCase):
         self.assertEqual(result.reason, 'amount_unread')
         self.assertEqual(self.shared.spent, 10)
         self.journal.confirm.assert_called_once()
+
+
+class ActivityTapPhysicalKeyTests(unittest.TestCase):
+    """前台并发点按只查自己的键会漏掉交叉组合；后台 PostMessage 约定保持不变。"""
+
+    TAP_VKS = {'f': 70, '1': 49, '2': 50, '3': 51}
+    HELD_VKS = (70, 49, 50, 51, 1, 2, 4)
+
+    def live(self, *, background=False, calls=None):
+        import src.estate_live as live_module
+        from src.estate_live import LiveInput
+
+        calls = [] if calls is None else calls
+        device = SimpleNamespace(press=lambda code: calls.append(('press', code)),
+                                 release=lambda code: calls.append(('release', code)))
+        driver = object.__new__(LiveInput)
+        driver.acting = False
+        driver.is_background = background
+        driver._post = object() if background else None
+        driver._key_controller = lambda key: (device, key)
+        driver.check = lambda: calls.append(('check', None))
+        return live_module, LiveInput, driver, calls
+
+    def test_live_tap_refuses_every_held_auto_or_mouse_key_before_press(self):
+        # 自动点 f/1/2/3 时，物理按住 F/1/2/3 或鼠标左/右/中键的任意一个都必须拒绝。
+        for key in self.TAP_VKS:
+            for held_vk in self.HELD_VKS:
+                with self.subTest(key=key, held_vk=held_vk):
+                    live_module, LiveInput, driver, calls = self.live()
+                    with patch.object(live_module.win32api, 'GetAsyncKeyState',
+                                      side_effect=lambda vk: 0x8000 if vk == held_vk else 0):
+                        with self.assertRaisesRegex(RuntimeError, '手动按键'):
+                            LiveInput.activity_tap_during_hold(
+                                driver, key, lambda: calls.append(('guard',)))
+                    self.assertEqual(calls.count(('guard',)), 1)
+                    self.assertEqual([x for x in calls if x[0] in ('press', 'release')], [])
+                    self.assertNotIn(('check', None), calls)
+
+    def test_live_tap_does_not_self_trigger_on_own_auto_key_or_held_w_shift(self):
+        for key, tap_vk in self.TAP_VKS.items():
+            with self.subTest(key=key):
+                calls = []
+                # 本模块长按的 W+Shift 不算人工输入；按下后自己的自动键也会被系统报告。
+                active = {87, 16}
+                live_module, LiveInput, driver, calls = self.live(calls=calls)
+                device = SimpleNamespace(
+                    press=lambda code: (calls.append(('press', code)), active.add(tap_vk)),
+                    release=lambda code: (active.discard(tap_vk), calls.append(('release', code))))
+                driver._key_controller = lambda code: (device, code)
+
+                def key_state(vk):
+                    calls.append(('key_state', vk))
+                    return 0x8000 if vk in active else 0
+
+                with patch.object(live_module.win32api, 'GetAsyncKeyState', side_effect=key_state):
+                    LiveInput.activity_tap_during_hold(
+                        driver, key, lambda: calls.append(('guard',)))
+                self.assertEqual([x for x in calls if x[0] in ('press', 'release')],
+                                 [('press', key), ('release', key)])
+                self.assertIn(('check', None), calls)
+                queried = [i for i, x in enumerate(calls) if x[0] == 'key_state']
+                self.assertTrue(queried)
+                self.assertLess(max(queried), calls.index(('press', key)))
+
+    def test_background_post_tap_keeps_existing_contract_without_physical_check(self):
+        live_module, LiveInput, driver, calls = self.live(background=True)
+        with patch.object(live_module.win32api, 'GetAsyncKeyState',
+                          side_effect=AssertionError('后台 PostMessage 点按不应读取物理按键')) as key_state:
+            LiveInput.activity_tap_during_hold(
+                driver, 'f', lambda: calls.append(('guard',)))
+        key_state.assert_not_called()
+        self.assertEqual([x for x in calls if x[0] in ('press', 'release')],
+                         [('press', 'f'), ('release', 'f')])
+        self.assertNotIn(('check', None), calls)

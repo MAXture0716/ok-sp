@@ -19,6 +19,9 @@ def one_action(method):
 
 
 TAP_DURING_HOLD_KEYS = ("f", "1", "2", "3")
+# 并发点按会用到的全部按键（F/1/2/3）及鼠标左/右/中键。前台点按前只要其中
+# 任意一个被玩家物理按住就必须拒绝，不能只查本次要点的那个键。
+ACTIVITY_TAP_VKS = (70, 49, 50, 51, 1, 2, 4)
 TAP_DURING_HOLD_SECONDS = .06
 
 
