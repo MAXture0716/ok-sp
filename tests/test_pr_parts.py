@@ -8,10 +8,25 @@ import unittest
 
 TESTS = Path(__file__).resolve().parent
 WORKFLOW = (TESTS.parent / '.github/workflows/pr-tests.yml').read_text(encoding='utf-8')
+ARCHITECTURE = 'python -S -m unittest tests.test_architecture tests.test_import_cycles tests.test_architecture_entries -v'
 
 
 class PrPartsTests(unittest.TestCase):
+    def test_first_group_checks_architecture_before_install(self):
+        parts = WORKFLOW.split('\n  offline:\n')[0]
+        steps = re.split(r'^      - ', parts, flags=re.M)[1:]
+        checks = [i for i, step in enumerate(steps) if f'        run: {ARCHITECTURE}' in step.splitlines()]
+        self.assertEqual(len(checks), 1, '需要一个独立的无依赖架构检查步骤')
+        check = checks[0]
+        self.assertIn('        if: matrix.part == 1', steps[check].splitlines())
+        self.assertNotIn('continue-on-error:', steps[check])
+        self.assertTrue(any(step.startswith('uses: actions/setup-python@') for step in steps[:check]))
+        installs = [i for i, step in enumerate(steps) if 'python -m pip install' in step]
+        self.assertTrue(installs)
+        self.assertLess(check, installs[0])
+
     def test_each_file_runs_in_exactly_one_group(self):
+        self.assertEqual(re.findall(r'^ +- part: (\d+)$', WORKFLOW, re.M), ['1', '2', '3', '4'])
         patterns = re.findall(r"^ +pattern: '([^']+)'$", WORKFLOW, re.M)
         self.assertEqual(len(patterns), 4)
         self.assertIn("python -m unittest discover -s tests -p '${{ matrix.pattern }}' -v", WORKFLOW)

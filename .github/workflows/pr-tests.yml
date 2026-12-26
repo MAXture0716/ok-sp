@@ -129,6 +129,9 @@ jobs:
       - name: Check core logic without dependencies
         if: matrix.part == 1
         run: python -S -m unittest tests.test_resolution tests.test_daily_plan -v
+      - name: Check architecture without dependencies
+        if: matrix.part == 1
+        run: python -S -m unittest tests.test_architecture tests.test_import_cycles tests.test_architecture_entries -v
       - name: Install locked Windows dependencies
         run: |
           python -m pip install --only-binary=:all: --require-hashes -r requirements.txt
