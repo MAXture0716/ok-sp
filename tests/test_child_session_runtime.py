@@ -591,7 +591,7 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             # observe leftover files from another run in the real checkout.
             source = Path(__file__).resolve().parents[1]
             (project / 'src' / '__init__.py').write_text('', encoding='utf8')
-            for name in ('child_session_agent.py', 'child_session_paths.py'):
+            for name in ('child_session_agent.py', 'child_session_paths.py', 'launcher_readonly.py'):
                 (project / 'src' / name).write_bytes((source / 'src' / name).read_bytes())
             override = Path(tmp) / 'custom state dir'
             env = dict(os.environ)

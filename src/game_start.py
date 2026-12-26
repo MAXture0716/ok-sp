@@ -7,7 +7,9 @@ import re
 import subprocess
 import time
 
-from src.child_session_agent import LAUNCHER_EXES, LAUNCHER_TITLE
+from src.launcher_readonly import (
+    LAUNCHER_EXES, LAUNCHER_TITLE, launcher_button_center, launcher_button_status,
+)
 from src.config import GAME_EXE
 
 logger = logging.getLogger(__name__)
@@ -1186,7 +1188,7 @@ class LauncherPlay:
 
     def _global_button(self, root, automation, api, target, stop):
         """国际服 Qt 暴露自定义状态控件，沿用国服的 UIA 标签读取和受保护点击。"""
-        from src.child_session_agent import _click_launcher_button, _launcher_button_center, _launcher_button_status
+        from src.child_session_agent import _click_launcher_button
 
         def position():
             controls = play_controls(root, automation, api)
@@ -1196,10 +1198,10 @@ class LauncherPlay:
             button = buttons[0]
             if not self._ready(root, button, automation, api, target, custom=True):
                 return None
-            status, rect = _launcher_button_status(button, automation, api)
+            status, rect = launcher_button_status(button, automation, api)
             if status != PLAY_LABEL:
                 return self._wait('no_button')
-            return _launcher_button_center(rect)
+            return launcher_button_center(rect)
 
         point = position()
         if not point or not self._in_front(target) or stop():

@@ -18,12 +18,24 @@ import sys
 import threading
 import time
 
+# Host imports this as src.child_session_agent; the child also executes it by path.
+if __package__:
+    from .launcher_readonly import (
+        LAUNCHER_EXES, LAUNCHER_TITLE,
+        launcher_button_status as _launcher_button_status,
+        launcher_button_center as _launcher_button_center,
+    )
+else:
+    from launcher_readonly import (
+        LAUNCHER_EXES, LAUNCHER_TITLE,
+        launcher_button_status as _launcher_button_status,
+        launcher_button_center as _launcher_button_center,
+    )
+
 _SCRIPT = os.path.realpath(os.path.abspath(__file__))
 _PATCHED = False
 F10_VK = 0x79
-LAUNCHER_TITLE = "白银之城"
 LAUNCHER_CLASS = "Qt693QWindowOwnDCIcon"
-LAUNCHER_EXES = {"silverpalacelaunchercn.exe", "launcher.exe"}
 LAUNCHER_START_LABELS = {"开始游戏", "start game"}
 # 与 src.config.GAME_TITLE_RE 相同；agent 不导入 src.config（会加载宿主的识图依赖）。
 GAME_TITLE_RE = re.compile(r"^\s*SilverPalace\s*\Z")
@@ -365,26 +377,6 @@ def _visible_launcher_windows(win32gui=None, win32process=None, psutil_module=No
             launchers.append((int(hwnd), exe, title))
     win32gui.EnumWindows(collect, None)
     return launchers
-
-
-def _launcher_button_status(button, uia, api):
-    """Qt GameStatusButton 的文字在直接子控件上，矩形为屏幕坐标。"""
-    children = button.FindAll(api.TreeScope_Children, uia.CreateTrueCondition())
-    labels = []
-    for index in range(children.Length):
-        try:
-            name = (children.GetElement(index).CurrentName or "").strip()
-            if name:
-                labels.append(name)
-        except Exception:
-            pass
-    rect = button.CurrentBoundingRectangle
-    return " ".join(labels), rect
-
-
-def _launcher_button_center(rect):
-    return ((int(rect.left) + int(rect.right)) // 2,
-            (int(rect.top) + int(rect.bottom)) // 2)
 
 
 def _click_launcher_button(hwnd, point, *, before_down=None):

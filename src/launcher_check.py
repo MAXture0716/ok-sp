@@ -14,7 +14,7 @@ from pathlib import Path
 import time
 
 from src import game_start
-from src.child_session_agent import LAUNCHER_EXES, LAUNCHER_TITLE
+from src.launcher_readonly import LAUNCHER_EXES, LAUNCHER_TITLE
 
 WAIT_SECONDS = 8
 CONTROL_TYPES = {50000: '按钮', 50006: '图片', 50020: '文字', 50025: '自定义', 50026: '分组',
