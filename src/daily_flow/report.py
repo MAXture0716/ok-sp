@@ -13,6 +13,7 @@ from src.daily_flow.failure import (NO_RECORD_DAILY, PENDING_ACTION, PENDING_KIN
                                     TOTAL_TIMEOUT, UNCLEAR_ACTION, Failure, Kind, ResultView, note_cause, redact,
                                     safe_note, stop_cause, with_claims)
 from src.daily_flow.journal import BLOCKED, classify_block
+from src.daily_flow.modules.pass_xp import WEEKLY_FULL
 
 # 原生任务页逐项展示。只换说法，不改模块状态或核验口径。
 DONE_GROUP, SKIPPED, NOT_STARTED, TO_VERIFY, UNFINISHED = '已完成', '已跳过', '未开始', '待核验', '未完成'
@@ -150,15 +151,20 @@ def _view(report: 'DailyReport') -> tuple[str | None, list[tuple[ModuleResult, s
     return blocked, view
 
 
+def show_reason(module: ModuleResult) -> bool:
+    """行录领到了也要说明纪事已到上限。接着跑的任务要写明怎么结束的。"""
+    return (module.status is not ModuleStatus.COMPLETED or module.module_id in EXTRAS
+            or (module.module_id == 'detective' and WEEKLY_FULL in module.note))
+
+
 def result_rows(report: 'DailyReport') -> list[tuple[str, str]]:
-    """任务页逐项展示的 (键, 值)。完成项只写状态，其余写具体原因。"""
+    """任务页逐项展示的 (键, 值)。"""
     blocked, view = _view(report)
     counts = {group: 0 for group in GROUPS}
     rows = [(PENDING_ROW, blocked)] if blocked else []
     for module, group, label, reason in view:
         counts[group] += 1
-        plain = module.status is ModuleStatus.COMPLETED and module.module_id not in EXTRAS  # 接着跑的任务要写明怎么结束的
-        value = label if not reason or plain else f'{label}：{reason}'
+        value = f'{label}：{reason}' if reason and show_reason(module) else label
         rows.append((RESULT_PREFIX + module.display_name(), value))
     total = ' · '.join(f'{group} {counts[group]}' for group in GROUPS) if view else '本轮没有项目结果'
     if blocked:

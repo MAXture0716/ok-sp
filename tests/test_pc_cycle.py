@@ -197,7 +197,7 @@ class PcCycleTests(unittest.TestCase):
             targets = (Target(other+'_tab',(797,64)),)
             if ready:
                 targets += (Target(kind+'_claim',(1404,989)),)
-            return page(kind,targets,('ready' if ready else 'done',17,200,12000,False,False,
+            return page(kind,targets,('ready' if ready else 'done',17,200,11200,False,False,
                                       'active_bulk' if ready else 'inactive_bulk'))
         track = screen(TRACK,True)
         result = self.run_screens(DetectiveModule,menu,track,screen(TASKS,True),screen(TASKS,False),

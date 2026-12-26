@@ -5,7 +5,8 @@ from src.daily_flow.modules.reward_ui import HOME, MENU, SIGN, EVENTS, MAIL, ROA
 from src.daily_flow.modules.reward_cycle import FlowError, PRESEND_REJECTED, UnstableEvidence
 from src.daily_flow.window_retry import INTERRUPTIONS
 from src.daily_flow.modules.pc_ui import ENTRY, TODO_TRAINING
-from src.daily_flow.modules.detective import TRACK, TASKS, verified as pass_verified
+from src.daily_flow.modules.detective import TRACK, TASKS, verified as pass_verified, weekly_refused
+from src.daily_flow.modules.pass_xp import WEEKLY_FULL, WEEKLY_LIMIT
 from src.daily_flow.modules import roam_paging
 from src.daily_flow.modules.roam import Arrival, ReceiptWatch, recheck_reason, receipt_same
 from src.daily_flow.modules.signin import READY, DONE, readable, recheck, template_loaded, unread_note
@@ -225,6 +226,7 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
             raise FlowError('领取记录缺失')
         def is_result(v):
             return ((overlay and v.page == OVERLAY and v.target(CLOSE) is not None)
+                    or (key == 'pass_tasks_claim' and weekly_refused(view, v))
                     or confirmed(v))
         wait_result, wait_confirmed = is_result, confirmed
         equal, last_pair = None, []
@@ -259,6 +261,9 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
             task.info_set('漫游复核', reason)
             raise FlowError(reason) from error
         check()
+        if key == 'pass_tasks_claim' and weekly_refused(view, result):
+            gateway.journal.confirm(receipt.token, '游戏提示已达上限，连续新帧数字未变')
+            return result
         gateway.journal.confirm(receipt.token, '提交前后状态变化，连续新帧确认')
         counts.verified += 1
         task.info_set('已核验领取', counts.verified)
@@ -368,16 +373,22 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
                 if any(a is not None and b is not None and a != b for a,b in zip(xp,current.payload[1:4])):
                     raise FlowError('行令切页后等级或经验不一致，未提交行录领取')
             state = current.payload[0]
-            if state == 'done':
+            if kind == TASKS and current.payload[3] == WEEKLY_LIMIT:
+                notes.append(label+WEEKLY_FULL)
+            elif state == 'done':
                 notes.append(label+'当前无待领')
             elif state == 'ready' and current.target(kind+'_claim'):
                 before = current
                 current = claim(current, kind+'_claim', lambda v: pass_verified(before, v))
-                if kind == TASKS:
+                if weekly_refused(before, current):
+                    notes.append('纪事'+WEEKLY_FULL)
+                elif kind == TASKS:
                     old_weekly, new_weekly = before.payload[3], current.payload[3]
                     notes.append(f'纪事经验 +{new_weekly-old_weekly}' if
                                  old_weekly is not None and new_weekly is not None and new_weekly > old_weekly
                                  else '纪事一键收取已核验')
+                    if new_weekly == WEEKLY_LIMIT:
+                        notes.append(WEEKLY_FULL)
                 else:
                     notes.append('行录一键收取已核验')
             else:

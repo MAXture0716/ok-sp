@@ -558,6 +558,15 @@ class RealRecordTests(Fixture):
         self.journal.reserve_overlay_close(token, 'mail')
         self.assertTrue(self.only_record().archivable)
 
+    def test_old_detective_record_explains_when_to_archive(self):
+        journal = self.journal.for_module('detective')
+        journal.begin(ActionPlan('detective', 'detective-3', 'pass_tasks', 'pass_tasks_claim',
+                                 '等待界面回执', mutating=True))
+        hint = self.only_record().check_hint()
+        for phrase in ('纪事', '12000/12000', '经验没变', '归档', '下周刷新后再领', '行录', '不能确认时保留记录'):
+            self.assertIn(phrase, hint)
+        self.assertTrue(journal.has_pending())
+
     def test_hints_follow_the_action_not_just_the_module(self):
         hints = {}
         for name in self.PLANS:
