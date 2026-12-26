@@ -1,8 +1,8 @@
 """独立活动任务。付费领奖均需用户开启并设置行程上限。"""
-from contextlib import ExitStack
-from time import monotonic, sleep
+from time import monotonic
 
 from src.daily_flow.actions import check_task_runtime
+from src.daily_flow.activity_catalog import ACTIVITIES
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.key_vision import hud_key
@@ -27,7 +27,6 @@ AREAS = {
              'loss_summary': [(936,986,985,1022)],
              'hand': [(576,672,621,711),(1099,672,1143,711)],
              'shop': [(1175,942,1248,996)]},
-    'riding': {'setup': [(1421,905,1605,1001)], 'score': [(935,1001,990,1040)]},
 }
 
 # 红藤出牌或弃牌后的新手牌等待阶段（#78）。只记阶段名和复核次数，不记 OCR 或牌面。
@@ -131,7 +130,7 @@ def point_allowed(mode, page, point):
     if mode == 'vine' and page == 'hand' and y in (780, 938, 965):
         from src.daily_flow.modules.vine_recog import card_center_x
         return any(x == card_center_x(n,i) for n in vine_rules.LIVE_HAND_COUNTS for i in range(n))
-    return any(l <= x < r and t <= y < b for l,t,r,b in AREAS[mode].get(page, ()))
+    return any(l <= x < r and t <= y < b for l,t,r,b in AREAS.get(mode, {}).get(page, ()))
 
 
 def continuation(result, advance, repeats, marked_last):
@@ -164,8 +163,7 @@ def result_route(state, mode, hit, advance, repeats, marked_last):
 
 def run_activity(task, native, lease, journal, mode, player_cls, templates):
     try:
-        with ExitStack() as controls:
-            return _play(task, native, lease, journal, mode, player_cls, templates, controls)
+        return _play(task, native, lease, journal, mode, player_cls, templates)
     except VineStop as stop:
         # 只接住这两种停止，此时按键已释放。提交结果不明等其他异常照常抛出。
         if stop.unsettled:
@@ -178,8 +176,8 @@ def run_activity(task, native, lease, journal, mode, player_cls, templates):
         return str(stop)
 
 
-def _play(task, native, lease, journal, mode, player_cls, templates, controls):
-    from src.daily_flow.modules import activity_nav
+def _play(task, native, lease, journal, mode, player_cls, templates):
+    activity = ACTIVITIES[mode]
     idle_clear = mode == 'coffee' and getattr(task, 'idle_clear', False) is True
     started = monotonic()
     time_limit = int(task.config['总超时（秒）'])
@@ -220,8 +218,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             return f'领取次数须为 0 到 {max_count} 的整数'
         return '领取次数须为 0 到 10 的整数'
     if count:
-        from src.daily_flow.modules import coffee_reward, vine_reward, riding_reward
-        reward = {'coffee': coffee_reward, 'vine': vine_reward, 'riding': riding_reward}[mode]
+        reward = activity.load_reward()
         task.info_set('本轮行程上限', count * reward.COST)
     reward_checked = False
     entered_coffee = False
@@ -231,9 +228,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             return '旧版其他营业模式的领奖设置未迁移；请先把领取次数设为 0'
         if not idle_clear and (type(task.config['末关额外次数']) is not int or not 0 <= repeats <= 30):
             return '末关额外次数须为 0 到 30 的整数'
-    race = None
-    accelerating = False
-    raced = False
     result_before = None
     spent = completed = unread_claims = 0
 
@@ -342,7 +336,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             from src.daily_flow.modules.vine import continue_paid, skip_to_next
             if not (continue_paid(task) if count else skip_to_next(task)):
                 raise RuntimeError('红藤通关设置已变更，已停止切关')
-        if holding or race is not None:
+        if holding:
             check_key_runtime(task)
         else:
             check_task_runtime(task)
@@ -405,19 +399,11 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             return found
         return hit
 
-    if mode == 'riding':
-        from src.daily_flow.modules.riding_input import RaceKeys
-        race = controls.enter_context(RaceKeys(native, lambda: guard(holding=True)))
-        if count and task.config.get('仅测试首圈') is not False:
-            return '自动领奖需要关闭「仅测试首圈」'
     while True:
         try:
             frame = read_frame()
         except WindowTemporarilyBlocked as blocked:
             blocked_at = monotonic()
-            if race is not None:
-                race.release()
-                accelerating = False
             previous = result_before = None
             try:
                 window_retry.pause(blocked)
@@ -617,9 +603,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 previous = None
                 task.sleep(.25)
                 continue
-        if race is not None and (page != 'race' or not state.get('keys')):
-            race.release()
-            accelerating = False
         gap = state.get('unconfirmed') if mode == 'vine' and page == 'unknown' else None
         where = state.get('where')
         if (gap and pending_hand is None
@@ -650,6 +633,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             task.sleep(.3)
             continue
         if starting and page == 'unknown' and not state.get('reason') and not state.get('gap'):
+            from src.daily_flow.modules import activity_nav
             first = activity_nav.observe(mode, frame, task, nav_matcher(frame))
             if first:
                 status = activity_nav.navigate(mode, first, task, native, journal, guard, read_frame, nav_matcher)
@@ -916,8 +900,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 task.sleep(.15)
                 continue
             if count and not reward_checked and not old_loss:
-                if mode == 'riding' and not (raced and state.get('skip')):
-                    return '未确认本轮骑术完赛可领奖，已停止'
                 if result_before != state:
                     result_before = state
                     task.sleep(.45 if mode == 'vine' else .18)
@@ -1032,7 +1014,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 if not route:
                     return '到达结算页，未领取。本轮核验消耗 0 点空闲行程'
                 label, point = route
-        if page in ('race','hand','beans','extras','brew','foam','round','round_win','shop','finish','score'):
+        if page in ('hand','beans','extras','brew','foam','round','round_win','shop'):
             played = True
         signature = (page, label, point, state.get('cards'), state.get('selected'),
                      state.get('plays'), state.get('discards'))
@@ -1254,9 +1236,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     native.click_client('activity_'+page, point, guard)
             except WindowTemporarilyBlocked as blocked:
                 blocked_at = monotonic()
-                if race is not None:
-                    race.release()
-                    accelerating = False
                 previous = result_before = None
                 try:
                     window_retry.pause(blocked)
@@ -1384,7 +1363,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     player.chapter = same_role      # 重新挑战还是同一位角色，打赢后才认得出下一关
                 shop_checked = False
                 played = False
-                raced = False
                 entered_coffee = False
                 reward_checked = False
                 result_before = None
@@ -1403,18 +1381,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                     mode, page, state.get('next_key')) == ('coffee', 'extras', True):
                 if state['keys'] != ('space',):
                     return '咖啡按键与制作阶段不匹配'
-            elif race is not None and page == 'race':
-                journal.assert_clear()
-                race.update(state['keys'], state['seconds'])
-                raced = True
-                boost = 'shift' in state['keys']
-                if boost != accelerating:
-                    task.info_set('骑术加速指令', '按住 Shift' if boost else '松开 Shift')
-                    accelerating = boost
-                last_click = previous = None
-                changed = now
-                sleep(.015)
-                continue
             else:
                 return '按键与活动不匹配'
             journal.assert_clear()
@@ -1428,9 +1394,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 else:
                     native.activity_keys(state['keys'], state['seconds'], lambda: guard(holding=True))
             except WindowTemporarilyBlocked as blocked:
-                if race is not None:
-                    race.release()
-                    accelerating = False
                 if mode == 'coffee':
                     if page == 'enter':
                         entered_coffee = False

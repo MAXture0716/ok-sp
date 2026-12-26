@@ -28,7 +28,7 @@ class ActivityCases(unittest.TestCase):
             for point in ((1315,988),(740,947)):
                 self.assertFalse(point_allowed('vine',page,point))
         self.assertFalse(point_allowed('coffee','beans',(1295,989)))
-        self.assertFalse(point_allowed('riding','setup',(1220,989)))
+        self.assertFalse(point_allowed('riding', 'setup', (1500, 960)))  # 旧按钮中心也不能点
         self.assertTrue(point_allowed('vine', 'hand', (1353, 965)))  # 第九张
         self.assertTrue(point_allowed('vine', 'hand', (569, 938)))
         self.assertFalse(point_allowed('vine', 'hand', (1353, 692)))

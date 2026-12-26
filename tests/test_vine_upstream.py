@@ -213,7 +213,7 @@ class UpstreamVineTest(unittest.TestCase):
 
     def test_new_style_reward_never_pays_more_than_one_unit(self):
         import numpy as np
-        from src.daily_flow.modules import vine_reward, vine_skip, riding_reward
+        from src.daily_flow.modules import vine_reward, vine_skip
         frame=np.zeros((1080,1920,3),np.uint8)
         slot=(899,574,1026,628)
         count=['1/3']

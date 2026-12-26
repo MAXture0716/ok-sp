@@ -25,7 +25,7 @@ from src.resolution import client_point, supported_size, unsupported_reason
 
 
 # 失焦时仍按着这些键或鼠标，视为用户主动操作（如 Alt+Tab、点别处），不自动继续。
-# 不含骑术、咖啡自己按住的 W/A/D/Shift/空格。
+# 不含任务自身可能按住的 W/A/D/Shift/空格。
 MANUAL_KEYS = (1, 2, 4, 17, 18, 27, 91, 92)
 # 能按住的鼠标键、功能键、字母和数字，程序会按的都在里面。不含日文键盘上松开后仍显示按着的切换键。
 HOLDABLE = (1, 2, 4, 5, 6, 8, 9, 13, 16, 17, 18, 27, *range(32, 93))

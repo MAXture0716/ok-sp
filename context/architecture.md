@@ -10,7 +10,7 @@
 - `src/child_start.py`：子会话里的游戏启动与启动后的自动进入；启动器命令只经 `StartRequest.send` 发送。从点「开始」到任务可以运行，F10 只由这里的 `F10Watch` 记录：每个环节先 `hold()`，前一环节再 `release()`，新增环节也要这样接上。`RunHandover` 接着记到任务第一次取得子会话输入驱动，任务结束时一定关闭。
 - `src/child_title.py`：子会话任务开始前的标题进入，由 `_wrap_prepare_task_for_run` 调用。标题识别和 `_task_start_page` 与本机 `src/launcher.py` 共用，改动时两边一起复核。
 - `src/windows.py`：自动绑定游戏窗口；只在自动任务运行时创建带窗口校验的键鼠实例。升级 ok-script 时复核其中替换的窗口元数据查询。
-- `src/tasks/` 中的任务由 OK 注册。同一文件可以有多个入口，例如 `ActivityTask.py` 中的咖啡工坊、速清空闲行程和红藤秘弈。独立地产和骑术的旧文件不代表仍可启动。
+- `src/tasks/` 中的任务由 OK 注册。同一文件可以有多个入口，例如 `ActivityTask.py` 中的咖啡工坊、速清空闲行程和红藤秘弈。骑术已移除，旧计划仍会被拒绝，旧待核记录仍可核对和归档。
 
 ## 启动入口的协作边界
 
@@ -30,7 +30,7 @@
 - `src/daily_flow/journal.py`：领取前的待核记录（`configs/daily-pending.json`，旧版地产为 `configs/estate-pending.txt`）。结果不明时保留，任何模块都不得自动清除。
 - `src/daily_flow/journal_parse.py`：待核记录的只读解析（从已读出的字节解析字段、校验时间和格式）。纯函数，不读写文件；`journal.py` 继续导出原名。
 - `src/daily_flow/template_match.py`、`ocr.py`、`frame_gate.py`：模板匹配、OCR 与画面确认的公共实现，功能模块复用，不重复封装。
-- `src/daily_flow/modules/`：各功能模块，按前缀分组（`training_*` 历练，`coffee_*` 咖啡工坊，`riding_*` 骑术，`vine_*` 红藤秘弈，`hotel_*` 希尔伯特旅馆，以及 `signin`、`mail`、`roam`、`detective`、`estate` 等）。
+- `src/daily_flow/modules/`：各功能模块，按前缀分组（`training_*` 历练，`coffee_*` 咖啡工坊，`vine_*` 红藤秘弈，`hotel_*` 希尔伯特旅馆，以及 `signin`、`mail`、`roam`、`detective`、`estate` 等）。
 - `tests/test_architecture_interfaces.py` 检查模块间共用的接口。
 
 ## 模板与发布

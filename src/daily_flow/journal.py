@@ -390,6 +390,7 @@ ARCHIVE_DIR_NAME = 'pending-archive'
 _MAX_RECORD_BYTES = 64 * 1024
 _UNREADABLE_STATUS = '记录无法读取'
 _ENERGY = {'training', 'hotel'}
+# 旧版骑术的未决记录仍占用行程，须允许核对和归档。
 _TRIPS = {COFFEE, 'riding', 'vine', 'street'}
 _SCOPES = {
     COFFEE: '咖啡工坊领奖', VINE_SHOP: '红藤秘弈局内商店',
@@ -404,7 +405,7 @@ def affects(kind, module):
     return kind == module or any(kind in group and module in group for group in (_ENERGY, _TRIPS))
 
 
-_TRIP_TEXT = '锁定咖啡、骑术、红藤和刷狼人消耗空闲行程的领奖。免费刷关和出牌不受影响。'
+_TRIP_TEXT = '锁定咖啡、红藤和刷狼人消耗空闲行程的领奖。免费刷关和出牌不受影响。'
 _KIND_TEXT = {
     **{kind: (name + '记录', '锁定自动历练、使用稳定剂和旅馆宝箱领奖。' if kind in _ENERGY else
               _TRIP_TEXT if kind in _TRIPS else f'只锁定{name}。') for kind, name in _SCOPES.items()},

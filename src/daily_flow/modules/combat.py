@@ -998,7 +998,7 @@ def run_combat(task, native, lease, journal, *, training=False, player=None, all
                 return
             task.sleep(min(.05, left))
 
-    # 与咖啡、红藤、骑术共用的有限复核：每 2 秒看一次新画面，最多 3 次。
+    # 与咖啡、红藤共用的有限复核：每 2 秒看一次新画面，最多 3 次。
     cover_retry = WindowRetry(SimpleNamespace(info_set=task.info_set, sleep=cover_sleep))
 
     def wait_cover(error):

@@ -6,14 +6,14 @@ import unittest
 from unittest.mock import MagicMock, Mock
 
 from src.daily_flow import idle_balance, reward_result
-from src.daily_flow.modules import coffee_reward, riding_reward, vine_reward
+from src.daily_flow.modules import coffee_reward, vine_reward
 from tests.test_architecture import imports, under
 
 
 class RewardBoundaryTests(unittest.TestCase):
     def test_rewards_do_not_import_other_games_for_shared_evidence(self):
         flow = Path(__file__).resolve().parents[1] / 'src' / 'daily_flow'
-        games = ('coffee_reward', 'riding_reward', 'vine_reward')
+        games = ('coffee_reward', 'vine_reward')
         for name in ('reward_result', 'idle_balance', *('modules/' + n for n in games)):
             tree = ast.parse((flow / (name + '.py')).read_text(encoding='utf-8-sig'))
             package = 'src.daily_flow'
@@ -29,8 +29,7 @@ class RewardBoundaryTests(unittest.TestCase):
             self.assertIs(module.Claim, reward_result.Claim)
             self.assertEqual(module.NOT_SUBMITTED, '未提交')
         self.assertEqual((vine_reward.PENDING, vine_reward.VERIFIED), ('已提交待核验', '已核验'))
-        for module in (riding_reward, vine_reward):
-            self.assertIs(module._energy, idle_balance.read_idle_balance)
+        self.assertIs(vine_reward._energy, idle_balance.read_idle_balance)
 
     def test_old_claim_can_still_be_restored(self):
         # 由旧版 Claim(10, VERIFIED, None, 'ok') 生成的固定测试数据。

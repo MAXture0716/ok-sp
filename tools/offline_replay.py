@@ -373,7 +373,6 @@ def run_vine(frames, features, *, config=None, text=None):
     with acquire_window_lease() as lease, \
             patch.object(activities, 'monotonic', capture.clock.monotonic), \
             patch.object(activity_nav, 'monotonic', capture.clock.monotonic), \
-            patch.object(activities, 'sleep', capture.clock.sleep), \
             (patch.object(vine, '_text', side_effect=text) if text else nullcontext()):
         try:
             status = activities.run_activity(task, native, lease, journal, 'vine', make_player, templates)

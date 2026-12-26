@@ -106,8 +106,12 @@ class DistributionTests(TestCase):
         for filename, digest in approved.items():
             self.assertEqual(hashlib.sha256((folder/filename).read_bytes()).hexdigest(), digest)
         keys = {name.rsplit('_1920x1080_', 1)[0] for name in approved}
-        for prefix in ('coffee','vine','ride','combat','training'):
+        for prefix in ('coffee','vine','combat','training'):
             self.assertTrue(any(k.startswith('sp_auto_'+prefix+'_') for k in keys))
+        # 相邻活动标签和剧情、战斗共用的按键图保留，不再打包赛道和骑术专用按钮。
+        shared = {name for name in approved if name.startswith(('sp_auto_ride_', 'sp_auto_activity_riding_'))}
+        self.assertEqual(shared, {'sp_auto_activity_riding_1920x1080_414_759.png',
+                                  'sp_auto_ride_nav_key_1920x1080_927_546.png'})
 
     def test_bundle_follows_manifest_and_rejects_missing_extra_or_changed_files(self):
         import json

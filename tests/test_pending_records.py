@@ -1802,7 +1802,7 @@ class PendingRecordsOffscreenTests(Fixture):
         seen = self.answer_box(dialog, button=CANCEL)
         self.assertEqual(seen['buttons'], [ARCHIVE, CANCEL])  # 不是系统自带的 Yes / No
         for part in ('咖啡工坊领奖记录', 'coffee:coffee_reward', 'daily-pending-coffee.json',
-                     '归档后解除的保护', '锁定咖啡、骑术、红藤和刷狼人消耗空闲行程的领奖', ARCHIVE_DIR_NAME, '不代表到账',
+                     '归档后解除的保护', '锁定咖啡、红藤和刷狼人消耗空闲行程的领奖', ARCHIVE_DIR_NAME, '不代表到账',
                      '不会领取、重跑或计入已核验'):
             self.assertIn(part, seen['text'])
 
@@ -2113,8 +2113,6 @@ RAISE_SITES = [
     ('src/game_start.py', '未找到可核验的官方启动入口。请先从官方启动器进入游戏一次，助手会连接现有窗口。', ''),
     ('src/daily_flow/modules/coffee_reward.py', '咖啡工坊领奖记录缺失，未提交', ''),
     ('src/daily_flow/modules/coffee_reward.py', '咖啡工坊领奖结果不明，保留待核验记录，不重试', 'kept'),
-    ('src/daily_flow/modules/riding_reward.py', '骑术领奖记录缺失，未提交', ''),
-    ('src/daily_flow/modules/riding_reward.py', '骑术领奖结果不明，已保留记录，不重试', 'kept'),
     ('src/daily_flow/modules/vine_reward.py', '红藤领奖记录缺失，未提交', ''),
     ('src/daily_flow/modules/vine_shop.py', '红藤升级记录缺失，未提交', ''),
     ('src/daily_flow/modules/vine_shop.py', '红藤升级结果不明，已停止并保留记录，不重试', 'kept'),

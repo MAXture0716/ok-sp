@@ -11,7 +11,6 @@ from unittest.mock import ANY, Mock, patch
 from src.config import GAME_CLASS, GAME_EXE, build_config, child_session_config
 from src.estate_run import BONUS, ESC, INCOME
 from src import child_session_runtime as rt
-from src.daily_flow.modules.riding_input import _manual_guard
 from tests.child_agent_fakes import FakeAgentClient, WireClient
 
 
@@ -391,13 +390,6 @@ class ChildSessionRuntimeTests(unittest.TestCase):
         self.assertEqual(client.names()[-2:], ["key_down", "key_up"])
         self.assertEqual([kw["key"] for cmd, kw in client.calls[-2:]], ["esc", "esc"])
         self.assertEqual(guard.call_count, 1)
-
-    def test_child_riding_guard_uses_agent_state_not_host(self):
-        native = SimpleNamespace(is_child_session=True, manual_keys_pressed=lambda: {87, 160})
-        _manual_guard({"w": (None, "w"), "shift": (None, "shift")}, native)
-        native.manual_keys_pressed = lambda: {87, 160, 161}
-        with self.assertRaisesRegex(RuntimeError, "手动"):
-            _manual_guard({"w": (None, "w"), "shift": (None, "shift")}, native)
 
     def test_host_f10_and_agent_latch_block_actions(self):
         adapter, client, window = make_adapter()
