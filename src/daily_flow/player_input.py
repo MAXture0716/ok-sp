@@ -5,6 +5,12 @@ import time
 from collections import deque
 
 
+def f10_down():
+    """读取实时辅助的急停键，只认当前按住的状态。"""
+    import win32api
+    return bool(win32api.GetAsyncKeyState(0x79) & 0x8000)
+
+
 class _LastInput(ctypes.Structure):
     _fields_ = [('cbSize', ctypes.c_uint), ('dwTime', ctypes.c_uint)]
 

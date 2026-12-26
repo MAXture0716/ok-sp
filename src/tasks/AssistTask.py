@@ -11,7 +11,7 @@ from src.daily_flow import mode_prompt
 from src.daily_flow.actions import LeaseBusy, acquire_window_lease, check_task_runtime
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import combat, map_travel, qte, story
-from src.daily_flow.player_input import PlayerInput, last_input_tick, player_idle
+from src.daily_flow.player_input import PlayerInput, f10_down, last_input_tick, player_idle
 from src.daily_flow.window_retry import INTERRUPTIONS, RetryExhausted, WindowTemporarilyBlocked
 from src.tasks.AxisTask import AxisAssist
 from src.tasks.BaseSPTask import BaseSPTask
@@ -27,11 +27,6 @@ STORY_OVER = 2.    # 回到能操作的画面满多少秒才算剧情真的结�
 # 只让开、不算出错：玩家在操作、窗口被挡或切走、单场到时间、用户暂停。其余错误照常停止并报告。
 YIELD = ('手动', '按键或鼠标', '光标', '鼠标不在', '窗口失焦', '不在前台', '切换到前台', '允许切到前台',
          '总超时', '活动已暂停')
-
-
-def f10_down():
-    import win32api
-    return bool(win32api.GetAsyncKeyState(0x79) & 0x8000)
 
 
 class Assist(TriggerTask):

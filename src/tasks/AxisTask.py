@@ -16,6 +16,7 @@ from src.daily_flow.axis_follow import Follow
 from src.daily_flow.axis_play import Play, Seen
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import combat, fight_icon, team_wheel
+from src.daily_flow.player_input import f10_down
 
 WHO = '谁来打'
 SELF, PROGRAM = '只提醒，我自己打', '程序打'
@@ -88,7 +89,6 @@ class AxisAssist:
 
     # 看画面 ------------------------------------------------------------
     def run(self):
-        from src.tasks.AssistTask import f10_down
         if not self.on_foreground():
             self._hits = 0
             self._listen(False)  # 在别的窗口里打字不算

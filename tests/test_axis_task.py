@@ -1,5 +1,6 @@
 """「打轴」这一项：什么时候显示提示条、什么时候让程序接手、两种打法怎么共用进度，以及左下角轮盘的识别。"""
 import re
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -89,12 +90,40 @@ class ReminderTests(Case):
     def test_reminder_never_sends_input(self):
         self.task.on_foreground, self.task.picture = lambda: True, lambda: 'frame'
         self.task.engage = MagicMock()
-        with patch('src.tasks.AssistTask.f10_down', return_value=False):
+        with patch.object(win32api, 'GetAsyncKeyState', return_value=1):
             for _ in range(30):
                 self.now += .1
                 self.task.run()
         self.task.engage.assert_not_called()
+        self.task.executor.pause.assert_not_called()
         self.assertEqual(self.task.view().n, 1)
+
+    def test_reminder_stops_listening_before_pause_without_reloading_assists(self):
+        self.frames(.3)
+        self.assertIsNotNone(self.task.view())
+        events = []
+        self.task._keys.stop.side_effect = lambda: events.append('stop')
+        self.task.on_foreground = lambda: True
+        self.task.picture = lambda: self.fail('按下 F10 后不应继续读帧')
+        self.task.executor.pause.side_effect = lambda: events.append(('pause', self.task.view()))
+        with patch.dict(sys.modules, {'src.tasks.AssistTask': None}), \
+                patch.object(win32api, 'GetAsyncKeyState', return_value=-32768) as key:
+            self.assertFalse(self.task.run())
+        key.assert_called_once_with(0x79)
+        self.assertEqual(events, ['stop', ('pause', None)])
+        self.assertEqual(self.task.info['状态'], '已按 F10 停止实时辅助')
+
+    def test_program_still_checks_f10_once_before_reading_a_frame(self):
+        self.task.config[module.WHO] = module.PROGRAM
+        self.task.on_foreground = lambda: True
+        self.task.picture = lambda: self.fail('按下 F10 后不应继续读帧')
+        self.task._hits = 1
+        with patch.object(win32api, 'GetAsyncKeyState', return_value=0x8000) as key:
+            self.assertFalse(self.task.run())
+        key.assert_called_once_with(0x79)
+        self.task.executor.pause.assert_called_once_with()
+        self.assertEqual(self.task._hits, 0)
+        self.assertEqual(self.task.info['状态'], '已按 F10 停止实时辅助')
 
     def test_losing_focus_breaks_the_pair_of_combat_frames(self):
         self.task.on_foreground = lambda: False
