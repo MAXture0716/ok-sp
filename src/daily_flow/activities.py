@@ -44,6 +44,8 @@ VINE_WAIT_SECONDS = 18
 VINE_TABLE_WAIT = 30
 VINE_EXTRA_ROUNDS = 18  # 知情者满五个时，一手的计分演出实测有 31 秒；只等不点，最多等到 90 秒
 VINE_EXTRA_ROUND_SECONDS = 4.0
+# 计分完，剩下的手牌先抬回来，再发新牌或播「竞秘成功」。实测从手牌露头到胜利页认出来要 5.5 秒。
+VINE_SETTLE_SECONDS = 12.0
 VINE_WAIT_CAP = VINE_WAIT_SECONDS + VINE_EXTRA_ROUNDS * VINE_EXTRA_ROUND_SECONDS
 
 # 牌局停滞上限（#178）：这么久没有已核实的进展就停止，与任务总超时分开计。只有新手牌或回合胜利回执、
@@ -714,8 +716,9 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                 vine_wait = VINE_WAIT_CAP if pending_hand[0] == 'plays' else VINE_TABLE_WAIT
             if vine_wait == VINE_WAIT_CAP and (redeal not in (None, 'transition') or state.get('reason')
                                                or state.get('gap') or state.get('missing')):
-                # 演出后才见到牌桌，留两秒核对。切换候选、数字闪动或手牌再次消失都不续期。
-                vine_wait = min(VINE_WAIT_CAP, max(VINE_TABLE_WAIT, elapsed + VINE_SECOND_FRAME_SECONDS))
+                # 演出后才见到牌桌，剩牌抬回来的留 12 秒等发牌或胜利页，新手牌只差核对的留 2 秒。切换候选、数字闪动或手牌再次消失都不续期。
+                settle = VINE_SECOND_FRAME_SECONDS if redeal in ('counters', 'second_frame') else VINE_SETTLE_SECONDS
+                vine_wait = min(VINE_WAIT_CAP, max(VINE_TABLE_WAIT, elapsed + settle))
             if redeal == 'counters' and elapsed < vine_wait and redeal_reviews < reread_limit:
                 # 新手牌已读全、只差按钮数字：在原等待期内只对按钮数字逐档复核，
                 # 不放宽牌角、不补点、不消耗重识别次数；下一帧由 counter_pass 生效。

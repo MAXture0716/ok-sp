@@ -108,6 +108,22 @@ class LongAnimationWaitTests(unittest.TestCase):
             self.assertEqual(logged[i][1], f'计分演出还没完，已等 {times[i]:.0f} 秒，期间不点击')
             self.assertGreaterEqual(times[i]-times[i-1], 15)
 
+    def test_leftover_cards_come_back_before_the_victory_page(self):
+        # 实机：出牌后 27.3 秒计分完，剩下的手牌抬回来 2 秒，又收起，32.8 秒才出「竞秘成功」。
+        for shown in (27.3, 45.):
+            with self.subTest(shown=shown):
+                loop = Loop(lambda t, a=shown: ROUND_WIN if t >= a+5.5 else PARTIAL if a <= t < a+2 else HIDDEN)
+                self.assertEqual(loop.run(), '已继续')
+                self.assertEqual(loop.inputs, [SUBMIT, ('activity_round_win', ROUND_WIN['click'])])
+
+    def test_unreadable_table_after_the_show_stops_12_seconds_later(self):
+        loop = Loop(lambda t: PARTIAL if t >= 40 else HIDDEN)
+        result = loop.run()
+        self.assertEqual(loop.inputs, [SUBMIT])
+        self.assertIn('停止', result)
+        self.assertGreaterEqual(loop.elapsed(), 52)
+        self.assertLess(loop.elapsed(), 52.5)
+
     def test_recovers_at_25_seconds_to_round_win_or_deducted_new_hand(self):
         for name, page, key in (('round_win', ROUND_WIN, 'activity_round_win'),
                                 ('new_hand', NEW_HAND, 'activity_hand')):
