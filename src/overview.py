@@ -147,10 +147,10 @@ class PendingWatch(QObject):
         QTimer.singleShot(0, self.check)
 
     def lease_busy(self) -> bool:
-        from src.daily_flow.actions import default_lease_manager
+        from src.daily_flow.window_lease import default_lease_manager
         manager = self.lease_manager or default_lease_manager()
         # 只读查看，不去取租约，避免恰好与任务启动争抢。
-        return getattr(manager, '_owner', None) is not None
+        return manager.held
 
     def check(self):
         if self.lease_busy():

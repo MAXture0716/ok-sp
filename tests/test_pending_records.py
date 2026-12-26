@@ -1652,6 +1652,16 @@ class PendingRecordsOffscreenTests(Fixture):
                 self.assertTrue(overview._manager.archive_button.isEnabled())
                 overview._manager.close()
 
+    def test_watch_uses_the_public_lease_state(self):
+        from types import SimpleNamespace
+        from src.overview import PendingWatch
+        lease = SimpleNamespace(held=True)
+        watch = PendingWatch(None, self.journal, lease, interval_ms=3_600_000)
+        self.addCleanup(watch.deleteLater)
+        self.assertTrue(watch.lease_busy())
+        lease.held = False
+        self.assertFalse(watch.lease_busy())
+
     def test_watch_notifies_once_per_record_set_without_taking_focus_or_lease(self):
         from PySide6.QtCore import Qt
         from src.overview import PENDING_ENTRY, PendingWatch

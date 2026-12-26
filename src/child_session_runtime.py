@@ -29,6 +29,7 @@ from src.daily_flow.key_runtime import one_action
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT, hard_stop
 from src.estate_run import BONUS, ESC, INCOME, TARGETS, button
 from src.resolution import client_point, supported_size, unsupported_reason
+from src.start_queue import onetime_tasks as _onetime_tasks
 # 保留子会话和旧回放入口使用的名称。
 from src.title_readonly import (
     TITLE_BUTTON_TEXT, TITLE_ENTRY_CENTER, TITLE_LOAD_TIMEOUT, TITLE_OCR_THRESHOLD,
@@ -1703,15 +1704,6 @@ def install():
     child_session_tab.ChildSessionTab = ProjectChildSessionTab
     device_manager_module.ChildSessionInteraction = ChildSessionAdapter
     _INSTALLED = True
-
-
-def _onetime_tasks(executor):
-    """正在运行或排队的普通任务。排队中、已取出但还没设为 current_task 的都是 enabled。
-
-    常驻任务（TriggerTask）不算：模糊保持、实时辅助会一直轮转，current_task 几乎总是它们。
-    """
-    current = getattr(executor, 'current_task', None)
-    return [task for task in getattr(executor, 'onetime_tasks', ()) if task.enabled or task is current]
 
 
 class _Disconnected:
