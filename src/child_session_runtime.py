@@ -24,6 +24,13 @@ from src.daily_flow.key_runtime import one_action
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT, hard_stop
 from src.estate_run import BONUS, ESC, INCOME, TARGETS, button
 from src.resolution import client_point, supported_size, unsupported_reason
+# 保留子会话和旧回放入口使用的名称。
+from src.title_readonly import (
+    TITLE_BUTTON_TEXT, TITLE_ENTRY_CENTER, TITLE_LOAD_TIMEOUT, TITLE_OCR_THRESHOLD,
+    task_start_page as _task_start_page,
+    title_entry_snapshot as _title_entry_snapshot,
+    title_screen as _title_screen,
+)
 
 # 标题的唤醒和确认点击每个游戏进程各一次，用法见 src/child_title.py。这里列出阻止重复点击的字段：先后各个适配器读写同一份字典，不做复制，
 # 所以点击还在等应答时断开或切换，旧任务稍后写入的结果也不会丢。读写都在执行器线程，下一个任务总在写入之后。
@@ -1460,10 +1467,6 @@ def maybe_auto_start_child_game(tab, status):
     return True
 
 
-TITLE_OCR_THRESHOLD = 0.8
-TITLE_ENTRY_CENTER = (960, 660)
-TITLE_LOAD_TIMEOUT = 120.0
-TITLE_BUTTON_TEXT = ('公告', '设置', '登出', '退出', '修复', '注销')
 TITLE_ENTRY_TASKS = ('src.tasks.DailyUnifiedTask', 'src.tasks.ActivityTask',
                      'src.tasks.CombatTask', 'src.tasks.TrainingTask',
                      'src.tasks.HotelTask', 'src.tasks.BountyTask', 'src.tasks.StreetHuntTask',
@@ -1476,89 +1479,6 @@ def _task_needs_title_entry(task):
     if cls.__name__ == 'AutoEstateTask':
         return False
     return getattr(cls, '__module__', '') in TITLE_ENTRY_TASKS
-
-
-def _title_screen(frame, task):
-    """Read the title/announcement screen from pixels only: (state, OCR boxes).
-
-    state 为 title、game（已知的游戏画面）、other（其他画面）、unreadable（黑屏、尺寸不对）或 failed（模板或 OCR 出错）。
-    """
-    if frame is None or getattr(frame, 'shape', (0, 0))[:2] != (1080, 1920):
-        return 'unreadable', ()
-    import numpy as np
-    if getattr(frame, 'ndim', 0) != 3 or frame.shape[2] < 3:
-        return 'unreadable', ()
-    pixels = frame[..., :3]
-    # A black/loading/cutscene frame has no title UI; never click it.
-    if float(np.std(pixels)) < 8.0 or float(np.mean(pixels)) < 8.0:
-        return 'unreadable', ()
-    from src.daily_flow.template_match import Feature, unique_hit
-    features = getattr(getattr(task, 'executor', None), 'feature_set', None)
-    if features is not None:
-        # Any already-known gameplay page (HUD/menu/dialog) wins; never click there.
-        for key, box in (('hud_h', (310, 25, 365, 88)), ('hud_esc', (1780, 77, 1895, 135)),
-                         ('menu_anchor', (250, 255, 475, 355)),
-                         ('menu_label', (490, 568, 632, 644)),
-                         ('hud_tab', (1780, 1008, 1895, 1069)),
-                         ('obtained', (874, 182, 1046, 284)),
-                         ('close_text', (814, 932, 1106, 1030))):
-            spec = Feature('sp_auto_' + key, tuple(value / size for value, size in
-                                                     zip(box, (1920, 1080, 1920, 1080))))
-            try:
-                if unique_hit(pixels, features, spec, 0.82):
-                    return 'game', ()
-            except Exception:
-                # A broken/ambiguous gameplay guard must not fall through to a click.
-                return 'failed', ()
-    from ok.task.exceptions import FinishedException, TaskDisabledException
-    try:
-        boxes = task.ocr(frame=pixels, threshold=TITLE_OCR_THRESHOLD, log=False, screenshot=False)
-    except (FinishedException, TaskDisabledException):
-        raise
-    except Exception:
-        return 'failed', ()
-    boxes = tuple(boxes or ())
-    texts = []
-    for item in boxes:
-        name = getattr(item, 'name', None)
-        if isinstance(name, str) and name.strip():
-            texts.append(name.strip())
-    if not texts:
-        return 'other', boxes
-    diagnostics = sum(1 for text in texts if any(token in text for token in ('批准文号', '出版物号', '著作权人', '适龄提示')))
-    title = sum(1 for text in texts if '白银之城' in text)
-    right_edge = 0
-    for item in boxes:
-        name = getattr(item, 'name', '').strip() if isinstance(getattr(item, 'name', None), str) else ''
-        left = int(getattr(item, 'x', 0) or 0)
-        width = int(getattr(item, 'width', 0) or 0)
-        if any(name.startswith(label) for label in TITLE_BUTTON_TEXT):
-            if left >= 1700 or left + width >= 1750:
-                right_edge += 1
-    # Real title OCR: 5 right-edge menu labels plus 2 legal lines and the title.
-    # Requiring the right-edge menu makes a loading/splash logo insufficient.
-    if right_edge >= 2 and diagnostics >= 1 and (title >= 1 or right_edge >= 3):
-        return 'title', boxes
-    return 'other', boxes
-
-
-def _title_entry_snapshot(frame, task):
-    """本机 -t 启动使用：当前画面是否为可点击进入的标题画面。"""
-    return _title_screen(frame, task)[0] == 'title'
-
-
-def _task_start_page(frame, task):
-    """Return the page the project tasks accept as a starting point, else None."""
-    features = getattr(getattr(task, 'executor', None), 'feature_set', None)
-    if features is None:
-        return None
-    from ok.task.exceptions import FinishedException, TaskDisabledException
-    try:
-        return task.main_page(frame)
-    except (FinishedException, TaskDisabledException):
-        raise
-    except Exception:
-        return None
 
 
 def maybe_enter_title_for_executor(executor, f10):

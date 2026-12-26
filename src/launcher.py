@@ -6,7 +6,7 @@ from src import game_start
 
 def _global_title_point(boxes):
     """按简中标题和侧栏识别。区服栏只核对布局，不匹配区服名称。"""
-    from src.child_session_runtime import TITLE_ENTRY_CENTER
+    from src.title_readonly import TITLE_ENTRY_CENTER
     labels = set()
     server_labels = 0
     prompts = []
@@ -39,11 +39,11 @@ def _global_title_point(boxes):
 
 
 def enter_game(interaction, task, *, already_running):
-    from src.child_session_runtime import (
+    from src.title_readonly import (
         TITLE_ENTRY_CENTER,
         TITLE_LOAD_TIMEOUT,
-        _task_start_page,
-        _title_entry_snapshot,
+        task_start_page as _task_start_page,
+        title_entry_snapshot as _title_entry_snapshot,
     )
 
     from src.daily_flow.frame_gate import FrameGate
@@ -59,7 +59,7 @@ def enter_game(interaction, task, *, already_running):
 
     def title_target(frame):
         if international:
-            from src.child_session_runtime import _title_screen
+            from src.title_readonly import title_screen as _title_screen
             state, boxes = _title_screen(frame, task)
             return _global_title_point(boxes) if state == 'other' else None
         return TITLE_ENTRY_CENTER if _title_entry_snapshot(frame, task) else None

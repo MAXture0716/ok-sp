@@ -9,8 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from src import child_session_runtime as rt
-from src import launcher, monthly_card
+from src import launcher, monthly_card, title_readonly
 from src.daily_flow.failure import Kind, known_cause
 from src.daily_flow.modules.reward_ui import CLOSE, OVERLAY, Snapshot, Target
 from src.daily_flow.window_retry import INTERRUPTIONS, blocked
@@ -126,8 +125,8 @@ class Start:
         INTERRUPTIONS.clear()
         with patch.dict(sys.modules, {'src.estate_live': live}), \
                 patch.object(launcher, 'time', clock), patch.object(monthly_card, 'time', clock), \
-                patch.object(rt, '_title_entry_snapshot', lambda frame, task: self.scene == 'title'), \
-                patch.object(rt, '_task_start_page', lambda frame, task: 'home' if self.scene == 'home' else None), \
+                patch.object(title_readonly, 'title_entry_snapshot', lambda frame, task: self.scene == 'title'), \
+                patch.object(title_readonly, 'task_start_page', lambda frame, task: 'home' if self.scene == 'home' else None), \
                 patch.object(monthly_card, 'read_region_words', region_words(lambda: self.scene)), \
                 patch('src.daily_flow.modules.pc_ui.read_pc', read_pc(lambda: self.scene)):
             try:
@@ -144,7 +143,7 @@ class Start:
 @unittest.skipUnless(HAS_OK, '需要 ok-script')
 class HostStartTest(unittest.TestCase):
     """本机启动：标题 → 加载 → 月卡弹窗 → 大世界。"""
-    TITLE = ('title', rt.TITLE_ENTRY_CENTER)
+    TITLE = ('title', title_readonly.TITLE_ENTRY_CENTER)
 
     def test_claims_and_goes_on_whatever_follows(self):
         """点了以后可能先出「已获得」，也可能直接回到大世界。"""
@@ -215,7 +214,7 @@ class HostStartTest(unittest.TestCase):
         """加载很慢、快到时限才出现弹窗：领取以后仍有时间回到大世界。"""
         start = Start(('title', None), ('loading', 110), ('card', None), ('loading', 20), ('home', 9))
         self.assertIsNone(start.run())
-        self.assertGreater(start.now, rt.TITLE_LOAD_TIMEOUT)
+        self.assertGreater(start.now, title_readonly.TITLE_LOAD_TIMEOUT)
 
     def test_lost_focus_before_the_press_is_not_counted(self):
         start = Start(('card', None), ('home', 9), running=True)

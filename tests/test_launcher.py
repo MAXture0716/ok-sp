@@ -42,9 +42,9 @@ class LauncherTests(unittest.TestCase):
         task.next_frame.return_value = np.zeros((1440, 2560, 3), np.uint8)
         with (
             patch(
-                "src.child_session_runtime._title_entry_snapshot", return_value=False
+                "src.title_readonly.title_entry_snapshot", return_value=False
             ) as title,
-            patch("src.child_session_runtime._task_start_page") as home,
+            patch("src.title_readonly.task_start_page") as home,
         ):
             launcher.enter_game(interaction, task, already_running=True)
         self.assertEqual(title.call_args.args[0].shape[:2], (1080, 1920))
@@ -78,10 +78,10 @@ class LauncherTests(unittest.TestCase):
             patch.dict(sys.modules, {"src.estate_live": live}),
             patch.object(launcher.time, "monotonic", side_effect=elapsed),
             patch(
-                "src.child_session_runtime._title_entry_snapshot", return_value=True
+                "src.title_readonly.title_entry_snapshot", return_value=True
             ) as title,
             patch(
-                "src.child_session_runtime._task_start_page",
+                "src.title_readonly.task_start_page",
                 side_effect=lambda *_: "reward_home" if elapsed() >= 35 else None,
             ) as home,
         ):
@@ -215,10 +215,10 @@ class TitleHarness:
             patch.dict(sys.modules, {"src.estate_live": live}),
             patch.object(launcher.time, "monotonic", side_effect=self.now),
             patch(
-                "src.child_session_runtime._title_entry_snapshot", side_effect=self.title
+                "src.title_readonly.title_entry_snapshot", side_effect=self.title
             ) as title,
             patch(
-                "src.child_session_runtime._task_start_page", side_effect=self.home
+                "src.title_readonly.task_start_page", side_effect=self.home
             ) as home,
         ):
             try:
@@ -325,7 +325,7 @@ class EnterGameFocusTests(unittest.TestCase):
         self.assertGreaterEqual(len(frames), 3)
 
     def test_persistent_block_respects_original_deadline(self):
-        from src.child_session_runtime import TITLE_LOAD_TIMEOUT
+        from src.title_readonly import TITLE_LOAD_TIMEOUT
 
         for start in (0, 3):
             with self.subTest(start=start):
@@ -342,7 +342,7 @@ class EnterGameFocusTests(unittest.TestCase):
                 self.assert_clean(h)
 
     def test_repeated_blocks_do_not_reset_click_budget_or_deadline(self):
-        from src.child_session_runtime import TITLE_LOAD_TIMEOUT
+        from src.title_readonly import TITLE_LOAD_TIMEOUT
 
         h = TitleHarness(title_until=10**6, home_at=10**6)
         h.faults["after_delay"] = [WindowTemporarilyBlocked("focus")] * 3
@@ -392,7 +392,7 @@ class EnterGameFocusTests(unittest.TestCase):
         self.assertEqual(len(h.clicks), 1)
 
     def test_flapping_window_never_resumes_before_deadline(self):
-        from src.child_session_runtime import TITLE_LOAD_TIMEOUT
+        from src.title_readonly import TITLE_LOAD_TIMEOUT
 
         h = TitleHarness(title_until=10**6)
         h.faults["start"] = [WindowTemporarilyBlocked("focus")]
@@ -437,7 +437,7 @@ class EnterGameFocusTests(unittest.TestCase):
         self.assertEqual(h.driver.click_client.call_count, 2)
 
     def test_late_block_wait_ends_at_original_deadline(self):
-        from src.child_session_runtime import TITLE_LOAD_TIMEOUT
+        from src.title_readonly import TITLE_LOAD_TIMEOUT
 
         h = TitleHarness(title_until=10**6, home_at=10**6)
         h.blocked_between = (50, 10**6)
@@ -544,7 +544,7 @@ class GlobalLauncherTests(unittest.TestCase):
         prompt = self.box("CLICK TO START", 744, 742, 432, 40)
         state = ("other", self.title + [prompt])
         frames = chain([state, state, ("other", [])], repeat(state))
-        with patch("src.child_session_runtime._title_screen", side_effect=frames):
+        with patch("src.title_readonly.title_screen", side_effect=frames):
             self.assertIsNone(harness.run())
         # 第一次按下前漏识别，须重新等待 3 秒复核才允许实际点击。
         self.assertEqual(len(harness.clicks), 1)

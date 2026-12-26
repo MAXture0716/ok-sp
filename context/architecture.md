@@ -8,7 +8,7 @@
 - `src/child_session_runtime.py`：子会话适配器与驱动；`_install_switch_guards` 包装设备管理器的切换和 `do_start`，决定当前哪一方可以发送输入（状态说明见函数注释，用户说明见 `docs/child-session.md`）。
 - `src/start_queue.py`：常驻任务不算「另一个任务正在运行」：决定点「开始」时完整启动还是只排队，以及能否自动重连。它依赖 OK 私有的 `_do_start`，升级 ok-script 时由 `tests/test_start_queue.py` 提醒复核。
 - `src/child_start.py`：子会话里的游戏启动与启动后的自动进入；启动器命令只经 `StartRequest.send` 发送。从点「开始」到任务可以运行，F10 只由这里的 `F10Watch` 记录：每个环节先 `hold()`，前一环节再 `release()`，新增环节也要这样接上。`RunHandover` 接着记到任务第一次取得子会话输入驱动，任务结束时一定关闭。
-- `src/child_title.py`：子会话任务开始前的标题进入，由 `_wrap_prepare_task_for_run` 调用。标题识别和 `_task_start_page` 与本机 `src/launcher.py` 共用，改动时两边一起复核。
+- `src/title_readonly.py` 提供标题与任务起始页的只读判断。本机由 `src/launcher.py` 处理登录，子会话由 `_wrap_prepare_task_for_run` 调用 `src/child_title.py`。两端各自控制输入，调整识别时一起复核。
 - `src/windows.py`：自动绑定游戏窗口；只在自动任务运行时创建带窗口校验的键鼠实例。升级 ok-script 时复核其中替换的窗口元数据查询。
 - `src/tasks/` 中的任务由 OK 注册。同一文件可以有多个入口，例如 `ActivityTask.py` 中的咖啡工坊、速清空闲行程和红藤秘弈。骑术已移除，旧计划仍会被拒绝，旧待核记录仍可核对和归档。
 
