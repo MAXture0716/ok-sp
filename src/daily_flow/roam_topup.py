@@ -479,9 +479,10 @@ class FootprintResultAdvice:
 
 
 _TIER_NAME_RE = re.compile(r'^足迹\s*(20|40|60|80|100)\s*档$')
-_TOTAL_VALUE_RE = re.compile(r'足迹合计\s*(\d{1,3}|\?)')
+_TOTAL_VALUE_RE = re.compile(r'足迹合计\s*(\d{1,3})(?:\s*/\s*100)?')
 _PLUS_POINTS_RE = re.compile(r'足迹\s*\+(\d{1,3})')
-_DAILY_TOTAL_RE = re.compile(r'足迹\s*(\d{1,3})(?!\s*档)')
+_DAILY_TOTAL_RE = re.compile(r'足迹\s*(\d+)')
+_DAILY_TOTAL_END_RE = re.compile(r'(?:/\s*100\s*)?(?:点\s*)?(?:$|[，。；;、（）()]|,(?!\d)|足迹|距|还差|已达)')
 _DAILY_GAP_RE = re.compile(r'还差\s*(\d{1,3})\s*足迹|距\s*100\s*档还差\s*(\d{1,3})')
 _DAILY_GIFT_RE = re.compile(r'礼盒已领\s*(\d)/5')
 
@@ -568,8 +569,8 @@ def _advise_from_roam_items(observation, *, pending: bool) -> FootprintResultAdv
     ready_gifts = set()
     done_gifts = set()
     for lvl, item in tier_items:
-        val_m = _TOTAL_VALUE_RE.search(str(getattr(item, 'value', '')))
-        if not val_m or val_m.group(1) == '?':
+        val_m = _TOTAL_VALUE_RE.fullmatch(str(getattr(item, 'value', '')).strip())
+        if not val_m:
             return FootprintResultAdvice(
                 status='unconfirmed',
                 confirmed=False,
@@ -709,6 +710,21 @@ def _advise_from_roam_items(observation, *, pending: bool) -> FootprintResultAdv
     )
 
 
+def _daily_total(evidence: str) -> int | None:
+    """先取完整数字再看后缀，避免「足迹 100 档」回退成「足迹 10」。"""
+    totals = set()
+    for match in _DAILY_TOTAL_RE.finditer(evidence):
+        tail = evidence[match.end():].lstrip()
+        # DailyReport 将换行合并为分号，数字和「档」也可能分行。
+        if tail.startswith(('档', '；档')):
+            continue
+        # 实际足迹可超过 100，沿用读数器的一至三位限制，异常或截断的数字不取前缀。
+        if len(match[1]) > 3 or not _DAILY_TOTAL_END_RE.match(tail):
+            return None
+        totals.add(int(match[1]))
+    return next(iter(totals)) if len(totals) == 1 else None
+
+
 def _advise_from_daily_result(observation, *, pending: bool) -> FootprintResultAdvice:
     items = tuple(getattr(observation, 'items', ()) or ())
     if any(getattr(row, 'group', '') == '记录' and getattr(row, 'value', '') == 'uncertain' for row in items):
@@ -756,9 +772,8 @@ def _advise_from_daily_result(observation, *, pending: bool) -> FootprintResultA
             note='请重新查看城中漫游画面后再核算缺口。',
         )
 
-    total_matches = [int(m.group(1)) for m in _DAILY_TOTAL_RE.finditer(evidence)]
-    unique_totals = set(total_matches)
-    if len(unique_totals) != 1:
+    total = _daily_total(evidence)
+    if total is None:
         return FootprintResultAdvice(
             status='unconfirmed',
             confirmed=False,
@@ -768,7 +783,6 @@ def _advise_from_daily_result(observation, *, pending: bool) -> FootprintResultA
             note='仅在读出明确足迹数字时才计算缺口。',
         )
 
-    total = next(iter(unique_totals))
     deficit = max(0, TARGET_POINTS - total)
     gap_matches = [int(m.group(1) or m.group(2)) for m in _DAILY_GAP_RE.finditer(evidence)]
     if gap_matches and any(g != deficit for g in gap_matches):
