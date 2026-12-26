@@ -63,7 +63,10 @@
    ..\python\python.exe tools\map_resource.py check-route <路线.json>
    ```
 
-   - 当地图资源缺失、损坏、坐标版本不匹配、资源标识不匹配、分区缺失或分区未通过实测核对时：返回 `can_move: false` 并给出修复建议，同时 `can_view_route: true`（路线基础信息仍可查看），并立即作废旧定位，绝不沿用失效位置移动。
+   - 输出分开报告资源兼容（`compatible` / `resource_compatible`）、路线可预览（`can_view_route`）、路线结构有效（`route_valid`）、分区已核验（`region_verified`）与允许移动（`can_move`）。
+   - 仅当资源兼容、目标分区已通过实测核对（`supported: true`）且路线包含完整连续有效轨迹段时，才返回 `can_move: true`。
+   - 当地图资源缺失、损坏、坐标版本不匹配、资源标识不匹配、分区缺失或分区未通过实测核对时：完整路线仍可预览（`can_view_route: true`），但返回 `can_move: false` 并立即作废旧定位。
+   - 当输入仅含资源引用而缺少有效路线段、路线存在断口/损坏，或使用 `--allow-unverified-region` 诊断模式查看未核验分区时：均返回 `can_move: false` 且绝不沿用旧定位移动（诊断模式放宽区域限制不等于试走授权）。
 
 5. **移除已安装的地图资源**
 

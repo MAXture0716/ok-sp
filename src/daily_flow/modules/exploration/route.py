@@ -48,7 +48,10 @@ FORBIDDEN_PROGRESS_KEYS = frozenset({
 FORBIDDEN_RAW_INPUT_KEYS = frozenset({
     'raw_inputs', 'key_events', 'mouse_events', 'macro', 'key_sequence', 'inputs',
 })
-_FORBIDDEN_KEYS = FORBIDDEN_PROGRESS_KEYS | FORBIDDEN_RAW_INPUT_KEYS
+FORBIDDEN_MAP_ASSET_KEYS = frozenset({
+    'tiles', 'image_base64', 'ground_png',
+})
+_FORBIDDEN_KEYS = FORBIDDEN_PROGRESS_KEYS | FORBIDDEN_RAW_INPUT_KEYS | FORBIDDEN_MAP_ASSET_KEYS
 
 _LOCAL_PATH_PATTERNS = (
     re.compile(r'(?:^|[\s"\'])[A-Za-z]:[\\/]'),
@@ -143,6 +146,8 @@ def _check_forbidden_keys(mapping: dict, where: str):
             raise RouteError('invalid', f'{where} 不得包含个人运行进度或账号字段：{key}')
         if low in FORBIDDEN_RAW_INPUT_KEYS:
             raise RouteError('invalid', f'{where} 不得包含原始键鼠序列字段：{key}')
+        if low in FORBIDDEN_MAP_ASSET_KEYS:
+            raise RouteError('invalid', f'{where} 只允许引用地图资源标识，不得内嵌底图数据：{key}')
 
 
 @dataclass(frozen=True)
@@ -168,6 +173,37 @@ class MapResourceRef:
             if units <= 0:
                 raise RouteError('invalid', '比例 units_per_px 须为正数')
             object.__setattr__(self, 'units_per_px', units)
+
+    def to_dict(self) -> dict:
+        out = {
+            'resource_id': self.resource_id,
+            'coord_version': self.coord_version,
+            'coord_system': self.coord_system,
+            'map_id': self.map_id,
+            'region_id': self.region_id,
+            'floor': self.floor,
+        }
+        if self.units_per_px is not None:
+            out['units_per_px'] = self.units_per_px
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'MapResourceRef':
+        if not isinstance(data, dict):
+            raise RouteError('invalid', '路线文件缺少地图资源引用 resource')
+        _check_forbidden_keys(data, 'resource')
+        for required in ('resource_id', 'coord_version', 'region_id'):
+            if required not in data:
+                raise RouteError('invalid', f'resource 缺少必填字段：{required}')
+        return cls(
+            resource_id=data['resource_id'],
+            coord_version=data['coord_version'],
+            region_id=data['region_id'],
+            floor=data.get('floor', GROUND_FLOOR),
+            map_id=data.get('map_id', 'main'),
+            coord_system=data.get('coord_system', COORD_SYSTEM_MAP_PX),
+            units_per_px=data.get('units_per_px'),
+        )
 
 
 @dataclass(frozen=True)
@@ -521,6 +557,7 @@ def diagnose_route(
     expected_resource_id: str | None = None,
     expected_region_id: str | None = None,
     expected_units_per_px: float | None = None,
+    expected_map_id: str | None = None,
 ) -> tuple[RouteDiagnostic, ...]:
     """返回路线的全部格式、兼容性和连续性诊断。"""
     diags: list[RouteDiagnostic] = []
@@ -531,22 +568,16 @@ def diagnose_route(
             f'路线格式版本为 v{route.schema_version}，当前仅支持 v{ROUTE_SCHEMA_VERSION}',
         ))
 
-    if route.resource.coord_system != COORD_SYSTEM_MAP_PX:
-        diags.append(RouteDiagnostic(
-            'coord_system', 'error',
-            f'不支持的坐标系：{route.resource.coord_system}（当前仅支持 {COORD_SYSTEM_MAP_PX}）',
-        ))
-
     if route.resource.floor != GROUND_FLOOR:
         diags.append(RouteDiagnostic(
             'floor_unsupported', 'error',
             f'首版仅支持地面楼层（{GROUND_FLOOR}），当前路线楼层为 {route.resource.floor}',
         ))
 
-    if expected_coord_version is not None and route.resource.coord_version != expected_coord_version:
+    if route.resource.coord_system != COORD_SYSTEM_MAP_PX:
         diags.append(RouteDiagnostic(
-            'coord_version', 'error',
-            f'坐标版本不匹配：路线为 {route.resource.coord_version}，当前环境为 {expected_coord_version}',
+            'coord_system', 'error',
+            f'不支持的坐标系：{route.resource.coord_system}（当前仅支持 {COORD_SYSTEM_MAP_PX}）',
         ))
 
     if expected_resource_id is not None and route.resource.resource_id != expected_resource_id:
@@ -555,10 +586,16 @@ def diagnose_route(
             f'定位资源标识不匹配：路线引用 {route.resource.resource_id}，当前加载的是 {expected_resource_id}',
         ))
 
-    if expected_region_id is not None and route.resource.region_id != expected_region_id:
+    if expected_coord_version is not None and route.resource.coord_version != expected_coord_version:
         diags.append(RouteDiagnostic(
-            'region_mismatch', 'error',
-            f'区域不匹配：路线属于 {route.resource.region_id}，当前区域为 {expected_region_id}',
+            'coord_version', 'error',
+            f'坐标版本不匹配：路线为 {route.resource.coord_version}，当前环境为 {expected_coord_version}',
+        ))
+
+    if expected_map_id is not None and route.resource.map_id != expected_map_id:
+        diags.append(RouteDiagnostic(
+            'map_mismatch', 'error',
+            f'地图标识不匹配：路线属于 {route.resource.map_id}，当前地图为 {expected_map_id}',
         ))
 
     if (expected_units_per_px is not None and route.resource.units_per_px is not None
@@ -566,6 +603,12 @@ def diagnose_route(
         diags.append(RouteDiagnostic(
             'scale_mismatch', 'error',
             f'坐标比例不匹配：路线为 {route.resource.units_per_px}，当前资源为 {expected_units_per_px}',
+        ))
+
+    if expected_region_id is not None and route.resource.region_id != expected_region_id:
+        diags.append(RouteDiagnostic(
+            'region_mismatch', 'error',
+            f'区域不匹配：路线属于 {route.resource.region_id}，当前区域为 {expected_region_id}',
         ))
 
     if not route.segments:
@@ -645,6 +688,7 @@ def is_traversable(
     expected_resource_id: str | None = None,
     expected_region_id: str | None = None,
     expected_units_per_px: float | None = None,
+    expected_map_id: str | None = None,
 ) -> bool:
     """路线是否完整、连续且与当前地图资源版本兼容（不代表授权移动，仅作离线可走性门禁）。"""
     diags = diagnose_route(
@@ -653,6 +697,7 @@ def is_traversable(
         expected_resource_id=expected_resource_id,
         expected_region_id=expected_region_id,
         expected_units_per_px=expected_units_per_px,
+        expected_map_id=expected_map_id,
     )
     return not any(d.severity == 'error' for d in diags)
 
@@ -752,16 +797,7 @@ def _point_from_dict(data, what: str) -> RoutePoint:
 
 def route_to_dict(route: Route) -> dict:
     """序列化为带版本与资源引用的纯数据字典（不含个人进度和本机路径）。"""
-    resource = {
-        'resource_id': route.resource.resource_id,
-        'coord_version': route.resource.coord_version,
-        'coord_system': route.resource.coord_system,
-        'map_id': route.resource.map_id,
-        'region_id': route.resource.region_id,
-        'floor': route.resource.floor,
-    }
-    if route.resource.units_per_px is not None:
-        resource['units_per_px'] = route.resource.units_per_px
+    resource = route.resource.to_dict()
     return {
         'schema_version': route.schema_version,
         'route_id': route.route_id,
@@ -814,22 +850,7 @@ def route_from_dict(data: dict) -> Route:
             f'路线格式版本为 v{schema_version}，当前仅支持 v{ROUTE_SCHEMA_VERSION}，请更新软件或转换格式',
         )
 
-    res = data.get('resource')
-    if not isinstance(res, dict):
-        raise RouteError('invalid', '路线文件缺少地图资源引用 resource')
-    _check_forbidden_keys(res, 'resource')
-    for required in ('resource_id', 'coord_version', 'region_id'):
-        if required not in res:
-            raise RouteError('invalid', f'resource 缺少必填字段：{required}')
-    resource = MapResourceRef(
-        resource_id=res['resource_id'],
-        coord_version=res['coord_version'],
-        region_id=res['region_id'],
-        floor=res.get('floor', GROUND_FLOOR),
-        map_id=res.get('map_id', 'main'),
-        coord_system=res.get('coord_system', COORD_SYSTEM_MAP_PX),
-        units_per_px=res.get('units_per_px'),
-    )
+    resource = MapResourceRef.from_dict(data.get('resource'))
 
     start = _point_from_dict(data.get('start'), 'start')
 

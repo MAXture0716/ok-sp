@@ -96,19 +96,28 @@ def _cmd_verify(args) -> int:
 def _cmd_check_route(args) -> int:
     route_path = Path(args.route)
     try:
+        if route_path.is_symlink() or not route_path.is_file():
+            raise res.ResourceError('missing', '无法读取指定的路线文件')
         raw = route_path.read_bytes()
+    except res.ResourceError:
+        raise
     except OSError:
         raise res.ResourceError('missing', '无法读取指定的路线文件') from None
     if len(raw) > res.MAX_MANIFEST_BYTES:
         raise res.ResourceError('invalid', '路线文件超过大小上限')
     try:
-        parsed = json.loads(raw.decode('utf-8-sig'))
-    except (ValueError, UnicodeDecodeError):
+        parsed = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=res._unique_keys)
+    except res.ResourceError:
+        raise
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise res.ResourceError('invalid', '路线文件不是有效的 UTF-8 JSON') from None
     mgr = res.MapResourceManager(args.store)
     report = mgr.check_route(parsed, require_supported_region=not args.allow_unverified_region)
     return _json_out({
         'compatible': report.compatible,
+        'resource_compatible': report.resource_compatible,
+        'route_valid': report.route_valid,
+        'region_verified': report.region_verified,
         'can_move': report.can_move,
         'can_view_route': report.can_view_route,
         'code': report.code,
@@ -116,6 +125,18 @@ def _cmd_check_route(args) -> int:
         'fix_hint': report.fix_hint,
         'active_resource_id': report.active_resource_id,
         'active_coord_version': report.active_coord_version,
+    })
+
+
+def _cmd_activate(args) -> int:
+    mgr = res.MapResourceManager(args.store)
+    loaded = mgr.set_active(args.resource_id)
+    return _json_out({
+        'activated': True,
+        'resource_id': loaded.manifest.resource_id,
+        'coord_version': loaded.manifest.coord_version,
+        'supported_regions': list(loaded.manifest.supported_regions),
+        'regions': sorted(loaded.manifest.regions.keys()),
     })
 
 
@@ -159,8 +180,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_chk = sub.add_parser('check-route', help='检查路线文件与当前本机地图资源是否兼容')
     p_chk.add_argument('route', help='路线 JSON 文件路径')
-    p_chk.add_argument('--allow-unverified-region', action='store_true', help='仅做坐标与分块检查，不要求分区已标为支持')
+    p_chk.add_argument('--allow-unverified-region', action='store_true', help='仅做坐标、分块与路线结构诊断，不要求分区已标为支持（不会放行移动）')
     p_chk.set_defaults(func=_cmd_check_route)
+
+    p_act = sub.add_parser('activate', help='切换当前激活的已安装地图资源')
+    p_act.add_argument('resource_id', help='要切换激活的资源标识')
+    p_act.set_defaults(func=_cmd_activate)
 
     p_rm = sub.add_parser('remove', help='从本机移除已安装的地图资源')
     p_rm.add_argument('resource_id', help='要移除的资源标识')

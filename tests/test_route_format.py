@@ -203,17 +203,30 @@ class RouteFormatTests(unittest.TestCase):
 
     def test_compatibility_diagnostics_keep_route_readable_but_block_traversal(self):
         route = _sample_three_segment_route()
-        # 坐标版本、资源标识、区域或比例不匹配时仍可读取预览，但禁止试走
+        # 坐标版本、资源标识、地图标识、区域或比例不匹配时仍可读取预览，但禁止试走
         diags = diagnose_route(
             route,
             expected_coord_version='20270101_000000',
             expected_resource_id='pack:other_v2',
+            expected_map_id='dungeon_1',
             expected_region_id='shouguan',
             expected_units_per_px=40.0,
         )
         codes = {d.code for d in diags}
-        self.assertEqual(codes, {'coord_version', 'resource_mismatch', 'region_mismatch', 'scale_mismatch'})
+        self.assertEqual(
+            codes,
+            {'coord_version', 'resource_mismatch', 'map_mismatch', 'region_mismatch', 'scale_mismatch'},
+        )
         self.assertFalse(is_traversable(route, expected_coord_version='20270101_000000'))
+        self.assertFalse(is_traversable(route, expected_map_id='dungeon_1'))
+
+        # MapResourceRef 序列化/反序列化与禁止内嵌底图字段对齐 #389
+        ref_dict = route.resource.to_dict()
+        self.assertEqual(MapResourceRef.from_dict(ref_dict), route.resource)
+        for asset_key in ('tiles', 'image_base64', 'ground_png'):
+            with self.subTest(asset_key=asset_key), self.assertRaises(RouteError) as ctx:
+                MapResourceRef.from_dict({**ref_dict, asset_key: []})
+            self.assertEqual(ctx.exception.code, 'invalid')
 
         # 非地面楼层阻断
         upper = replace(route, resource=replace(route.resource, floor='upper_1'))
