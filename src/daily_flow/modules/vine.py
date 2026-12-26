@@ -312,7 +312,7 @@ class Player:
         # 已点过挑战：之后同页的偏移命中可能是按下状，不再接受，也就不会触发挑战重试。
         self._challenge_sent = False
         # 已提交出牌或弃牌、尚未确认新手牌时的等待阶段，只供外层诊断和有限复核：
-        # count 数量未确认，second_frame 等待第二帧，transition 过场；剩余次数未确认由原因字段区分。
+        # count 数量未确认，table 牌桌已出现，second_frame 等待第二帧，transition 过场。
         self.wait_phase = None
         self._receipt_frame = None
         # 外层写入 (原始截图, 归一化帧)：非 1080p 时归一化每次生成新数组，须按原始截图判断同帧。
@@ -797,6 +797,8 @@ class Player:
         if not data:
             why = unread_reason(frame, count, match)
             return {'page': 'unknown', 'reason': '手牌未读全', **({'unread': why} if why else {})}
+        if self._submitted:
+            self.wait_phase = 'table'  # 旧牌还在也说明牌桌已出现，不能一直等计分演出。
         cards, raised = data
         active = bool(raised)
         play_ocr = None

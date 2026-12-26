@@ -85,17 +85,28 @@ SUBMIT = ('activity_hand', (1117, 692))
 
 
 class LongAnimationWaitTests(unittest.TestCase):
-    def test_hidden_table_gets_three_four_second_rounds_then_stops(self):
+    def test_hidden_table_stops_at_90_seconds_and_logs_every_15_seconds(self):
         loop = Loop(lambda t: HIDDEN)
+        logged = []
+
+        def record(key, msg):
+            if key == '牌局状态':
+                logged.append((loop.clock.now, msg))
+
+        loop.task.info_set.side_effect = record
         result = loop.run()
         self.assertEqual(loop.inputs, [SUBMIT])
-        self.assertGreaterEqual(loop.elapsed(), 30)
-        self.assertLess(loop.elapsed(), 30.5)
+        self.assertGreaterEqual(loop.elapsed(), 90)
+        self.assertLess(loop.elapsed(), 90.5)
         self.assertIn('画面未恢复', result)
-        self.assertIn('3 轮', result)
-        rounds = '；'.join(loop.infos('牌局状态'))
-        for n in (1, 2, 3):
-            self.assertIn(f'第 {n}/3 轮', rounds)
+        self.assertIn('已等 90 秒', result)
+        self.assertNotIn('追加复核', result)
+        times = [t-loop.submitted_at for t, _ in logged]
+        self.assertEqual(len(times), 6)
+        self.assertTrue(18 <= times[1] < 18.3)
+        for i in range(1, len(times)):
+            self.assertEqual(logged[i][1], f'计分演出还没完，已等 {times[i]:.0f} 秒，期间不点击')
+            self.assertGreaterEqual(times[i]-times[i-1], 15)
 
     def test_recovers_at_25_seconds_to_round_win_or_deducted_new_hand(self):
         for name, page, key in (('round_win', ROUND_WIN, 'activity_round_win'),
@@ -123,11 +134,12 @@ class LongAnimationWaitTests(unittest.TestCase):
         self.assertEqual(loop.run(), '已继续')
         self.assertEqual(loop.inputs, [SUBMIT, ('activity_round_win', ROUND_WIN['click'])])
         self.assertEqual(loop.infos('重新识别'), [])
-        # 阶段来回切换不重置期限：从不恢复时仍在提交后约 30 秒停止。
+        # 牌桌已出现但手牌未读全，仍在提交后约 30 秒停止。
         cycle = (HIDDEN, PARTIAL, TRANSITION)
         loop = Loop(lambda t: cycle[int(t*5) % 3])
         result = loop.run()
         self.assertEqual(loop.inputs, [SUBMIT])
+        self.assertGreaterEqual(loop.elapsed(), 30)
         self.assertLess(loop.elapsed(), 30.5)
         self.assertIn('停止', result)
         self.assertEqual(loop.infos('重新识别'), [])
@@ -144,15 +156,15 @@ class LongAnimationWaitTests(unittest.TestCase):
         loop.run()
         self.assertEqual(flashes and loop.inputs, [SUBMIT])
         old = dict(PLAY, selected=(), label='选择第1张', click=(581, 965))
-        for name, views in (('old_after_hidden', lambda t: old if t >= 20 else HIDDEN),
-                            ('old_lost_near_deadline', lambda t: old if t < 17.9 else HIDDEN)):
+        for name, limit, views in (('old_after_hidden', 30, lambda t: old if t >= 20 else HIDDEN),
+                                   ('old_lost_near_deadline', 90, lambda t: old if t < 17.9 else HIDDEN)):
             with self.subTest(name):
                 loop = Loop(views)
                 result = loop.run()
                 self.assertEqual(loop.inputs, [SUBMIT])
                 self.assertIn('停止', result)
-                self.assertGreaterEqual(loop.elapsed(), 18)
-                self.assertLess(loop.elapsed(), 30.5)
+                self.assertGreaterEqual(loop.elapsed(), limit)
+                self.assertLess(loop.elapsed(), limit+.5)
 
     def test_old_hand_during_extra_rounds_waits_without_resubmitting(self):
         # 追加复核期间旧手牌（未扣次数）再现：不当成新手牌、不补点，之后的胜利页照常继续。
@@ -237,6 +249,13 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn('画面未恢复', result)
         self.assertLess(loop.elapsed(), 21)
 
+    def test_counters_seen_during_the_extension_cannot_reopen_it(self):
+        loop = Loop(lambda t: COUNTERS if 22 <= t < 23 else HIDDEN)
+        self.assertIn('画面未恢复', loop.run())
+        self.assertEqual(loop.inputs, [SUBMIT])
+        self.assertGreaterEqual(loop.elapsed(), 30)
+        self.assertLess(loop.elapsed(), 30.5)
+
     def test_real_player_blank_gap_after_counters_does_not_extend(self):
         # 审查 probe4：真实 Player，新手牌已见（只差按钮数字）后牌桌短暂收起，25 秒数字才读出。
         cases = {
@@ -265,7 +284,7 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(h.inputs, [DISCARD_CLICK, ('activity_hand', (581, 965))])
 
     def test_occlusion_recovery_keeps_remaining_budget_from_submit(self):
-        # 最坏情况：牌桌一直收起，期间 3 次遮挡各暂停一次；只顺延暂停时长，不重开 30 秒。
+        # 牌桌一直收起，期间 3 次遮挡各暂停一次，只顺延暂停时长。
         loop = Loop(lambda t: HIDDEN)
         blocks = []
 
@@ -281,8 +300,8 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(blocks, [10, 20, 27])
         self.assertEqual(loop.inputs, [SUBMIT])
         self.assertIn('画面未恢复', result)
-        # 30 秒封顶 + 3 次暂停（每次 2 秒）。
-        self.assertLess(loop.elapsed(), 30 + 3*2 + .5)
+        self.assertGreaterEqual(loop.elapsed(), 90 + 3*2)
+        self.assertLess(loop.elapsed(), 90 + 3*2 + .5)
 
     def test_counter_phase_logged_once_while_alternating(self):
         loop = Loop(lambda t: (COUNTERS if int(t*5) % 2 else HIDDEN) if t < 17 else (NEW_HAND if t >= 17 else HIDDEN))
@@ -361,6 +380,75 @@ def batches(start):
 
 
 class RoundWinBatchTests(unittest.TestCase):
+    def test_45_second_show_ends_in_round_win(self):
+        h = PlayHarness(self, batches(45))
+        h.run()
+        self.assertEqual(h.inputs, [PLAY_CLICK, WIN_CLICK, SHOP_CLICK])
+        self.assertGreaterEqual(h.win_at - h.submitted_at, 47)
+
+    def test_45_second_show_ends_in_a_confirmed_new_hand(self):
+        seen = []
+
+        def after(t):
+            if t < 45:
+                return BLANK
+            if len(h.inputs) > 1:
+                return Scene(marks={'notice': .95})
+            seen.append(t)
+            return Scene(H1, (), dict(AFTER, size=.9, p4=0, p3=.93, d3=.9), {'score': '我方1500对方8000'})
+
+        h = PlayHarness(self, after)
+        h.run()
+        self.assertEqual(h.inputs, [PLAY_CLICK, ('activity_hand', (581, 965))])
+        self.assertEqual(h.player.receipts, 1)
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertLess(seen[-1], 47)
+
+    def test_late_counter_or_second_frame_cannot_extend_the_show(self):
+        for name, marks in (('counters', AFTER_NO_D), ('second_frame', dict(AFTER, d3=.9))):
+            with self.subTest(name):
+                def after(t):
+                    if t < 45:
+                        return BLANK
+                    cards = H1 if int(t*5) % 2 else H0[3:]+('6R', '5B', '2G')
+                    return Scene(cards, (), dict(marks, size=.9, p4=0, p3=.93), {'score': '我方1500对方8000'})
+
+                h = PlayHarness(self, after)
+                result = h.run()
+                self.assertEqual(h.inputs, [PLAY_CLICK])
+                self.assertIn('停止', result)
+                self.assertGreaterEqual(h.clock.now-h.submitted_at, 47)
+                self.assertLess(h.clock.now-h.submitted_at, 47.5)
+
+    def test_late_first_read_does_not_add_two_seconds_to_the_cap(self):
+        hand = Scene(H1, (), dict(AFTER, size=.9, p4=0, p3=.93, d3=.9), {'score': '我方1500对方8000'})
+        h = PlayHarness(self, lambda t: BLANK if t < 89.8 else hand)
+        self.assertIn('超过提交后 90 秒', h.run())
+        self.assertEqual(h.inputs, [PLAY_CLICK])
+
+    def test_round_win_arriving_after_90_seconds_is_not_clicked(self):
+        loop = Loop(lambda t: ROUND_WIN if t >= 90 else HIDDEN)
+        self.assertIn('超过提交后 90 秒', loop.run())
+        self.assertEqual(loop.inputs, [SUBMIT])
+
+    def test_round_win_recheck_cannot_cross_the_deadline(self):
+        win = Scene(marks=BANNER | CLUE | BLANK_HINT)
+        for hover in (False, True):
+            with self.subTest(hover=hover):
+                h = PlayHarness(self, lambda t: BLANK if t < 45 else win)
+
+                def delay(h):
+                    if h.submitted_at is not None and h.native.point is not None:
+                        h.clock.now = h.submitted_at + 90
+
+                if hover:
+                    h.on_capture = delay
+                else:
+                    h.before_click = delay
+                with self.assertRaisesRegex(RuntimeError, '超过提交后 90 秒'):
+                    h.run()
+                self.assertEqual(h.inputs, [PLAY_CLICK])
+
     def test_batched_victory_clicks_blank_once_then_reaches_shop(self):
         for start in (3, 21):
             with self.subTest(start=start):

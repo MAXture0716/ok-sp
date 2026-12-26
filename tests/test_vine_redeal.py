@@ -193,6 +193,13 @@ def timeline(arrive, scene):
 
 
 class RedealLoopTests(unittest.TestCase):
+    def test_discard_without_a_table_keeps_its_30_second_limit(self):
+        h = Harness(self, lambda t: BLANK)
+        self.assertIn('画面未恢复', h.run())
+        self.assertEqual(h.inputs, [DISCARD_CLICK])
+        self.assertGreaterEqual(h.clock.now - h.submitted_at, 30)
+        self.assertLess(h.clock.now - h.submitted_at, 30.5)
+
     def test_late_first_full_read_confirms_on_independent_frame_without_rediscard(self):
         # 新手牌 17.65 秒出现，前两次读数弃牌数字未读出；首份有效读数已过 18 秒，由第二帧确认继续。
         # 读数不全由画面给出，不依赖数字阈值档位（与 #37 的阈值调整无关）。
@@ -245,8 +252,9 @@ class RedealLoopTests(unittest.TestCase):
                 result = h.run()
                 self.assertEqual(h.inputs, [DISCARD_CLICK])
                 self.assertIn('停止', result)
-                # #65：牌桌未见新手牌时等待追加至提交后 30 秒封顶。
-                self.assertLess(h.clock.now - h.submitted_at, 30.5)
+                # 弃牌没有计分演出，旧牌仍按原期限。只差次数时也不延长。
+                limit = 20 if name == 'button_conflict' else 30
+                self.assertLess(h.clock.now - h.submitted_at, limit+.5)
         with self.subTest('flash'):
             h = Harness(self, lambda t: Scene(H1, (), dict(AFTER, d3=.9)) if 17.6 <= t < 17.8 else BLANK)
             result = h.run()
@@ -589,10 +597,10 @@ class SizeCrossCheckTests(unittest.TestCase):
         self.assertEqual(getattr(player, 'wait_phase', None), 'count')
         self.assertEqual(self.step(Scene(H1, (), AFTER_NO_D), player).get('reason'), '出牌或弃牌剩余次数未读全')
         self.step(Scene(H0, (), AFTER | {'d3': .9}), player)
-        self.assertEqual(getattr(player, 'wait_phase', None), 'transition')
+        self.assertEqual(player.wait_phase, 'table')
         # 分数在弃牌后变化也不是新手牌。
         self.step(Scene(H1, (), AFTER | {'d3': .9}, {'score': '我方1300对方8000'}), player)
-        self.assertEqual(getattr(player, 'wait_phase', None), 'transition')
+        self.assertEqual(player.wait_phase, 'table')
 
 
 if __name__ == '__main__':

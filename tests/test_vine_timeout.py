@@ -309,7 +309,9 @@ class StallTests(StateCase):
                 line = self.drive(game)
                 self.assertEqual(game.inputs, [PLAY_KEY])
                 self.assertNotIn('停滞', line)
-                self.assertLess(game.clock.now, 40)
+                limit = 90 if after is UNKNOWN else 18
+                self.assertGreaterEqual(game.clock.now, limit)
+                self.assertLess(game.clock.now, limit + .5)
         game = States(lambda g: UNKNOWN)
         self.assertIn('启动后未认出活动画面', self.drive(game))
         self.assertLess(game.clock.now, 20)
@@ -317,7 +319,7 @@ class StallTests(StateCase):
     def slow_retry(self):
         """最长的无进展段：选五张、提交、各页都在原等待上限前才出现。"""
         picks = [(dict(HAND, label=f'选择第{i+1}张', selected=tuple(range(i)), click=(581+110*i, 965)), 6.) for i in range(5)]
-        return [*picks, (dict(SUBMIT, selected=tuple(range(5))), 6.), (SUMMARY, 29.), (LOST, 17.), (ROUND, 17.), (HAND, 17.)]
+        return [*picks, (dict(SUBMIT, selected=tuple(range(5))), 6.), (SUMMARY, 89.), (LOST, 17.), (ROUND, 17.), (HAND, 17.)]
 
     def test_the_longest_staged_path_is_not_cut(self):
         game = Script(self.slow_retry()*2)

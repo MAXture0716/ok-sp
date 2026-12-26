@@ -30,7 +30,7 @@ AREAS = {
 }
 
 # 红藤出牌或弃牌后的新手牌等待阶段（#78）。只记阶段名和复核次数，不记 OCR 或牌面。
-VINE_REDEAL_PHASES = {'count': '手牌数量未确认', 'counters': '剩余次数未确认',
+VINE_REDEAL_PHASES = {'table': '牌桌已出现', 'count': '手牌数量未确认', 'counters': '剩余次数未确认',
                       'second_frame': '等待第二帧确认', 'transition': '过场'}
 # 首份有效新手牌读数出现后，等第二张独立新帧的固定时长。只从首次候选起算，不重置、不叠加，
 # 仍受任务总超时、失焦和接管约束。
@@ -38,12 +38,11 @@ VINE_SECOND_FRAME_SECONDS = 2.0
 # 新手牌确认的总期限（自提交起算，窗口遮挡只顺延暂停时长）。超过后不接受新手牌、不再点击，
 # 不论当帧是否识别成功。
 VINE_REDEAL_DEADLINE = 18 + VINE_SECOND_FRAME_SECONDS
-# 出牌或弃牌后的原等待（#65）。18 秒时牌桌仍收起（不是已见新手牌只差数字或第二帧），
-# 追加 3 轮、每轮 4 秒的只读复核，自提交起封顶 30 秒；此时新手牌确认也以 30 秒为总期限，
-# 不再叠加 #78 的 2 秒第二帧窗口。每次提交只延长一次，不随阶段切换重置；只在 20 秒内、
-# 且提交后从未见到新手牌证据（只差按钮数字或第二帧）时才延长，不能重开 #78 已到期的期限。
+# 只在提交后 18～20 秒间、还没见过新手牌证据时延长一次（#65、#78）。
+# 弃牌或牌桌已出现时仍以 30 秒为限。只有出牌后牌桌收起的计分演出才等到 90 秒。
 VINE_WAIT_SECONDS = 18
-VINE_EXTRA_ROUNDS = 3
+VINE_TABLE_WAIT = 30
+VINE_EXTRA_ROUNDS = 18  # 知情者满五个时，一手的计分演出实测有 31 秒；只等不点，最多等到 90 秒
 VINE_EXTRA_ROUND_SECONDS = 4.0
 VINE_WAIT_CAP = VINE_WAIT_SECONDS + VINE_EXTRA_ROUNDS * VINE_EXTRA_ROUND_SECONDS
 
@@ -280,8 +279,9 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
     own_raised = None
     redeal_phase = redeal_since = redeal_candidate = None
     redeal_reviews = 0
-    vine_extended = redeal_evidence = False
-    vine_stage = None
+    vine_wait = VINE_WAIT_SECONDS
+    redeal_evidence = False
+    next_vine_log = VINE_WAIT_SECONDS
     redeal_logged = set()
     recheck_misses = 0
     entry_misses = 0
@@ -372,7 +372,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
         return resumed, resumed
 
     def redeal_limit():
-        return VINE_WAIT_CAP if vine_extended else VINE_REDEAL_DEADLINE
+        return max(vine_wait, VINE_REDEAL_DEADLINE)
 
     def redeal_late(now):
         return mode == 'vine' and pending_hand is not None and now-changed >= redeal_limit()
@@ -381,7 +381,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
         phase = VINE_REDEAL_PHASES.get(redeal_phase or 'transition')
         if state.get('unsupported'):
             phase = state['reason']     # 换牌后张数变成实机未启用的：等待期满时写明真正的原因（#193）
-        return (f'新手牌确认超过提交后 {redeal_limit():g} 秒（{phase}，复核 {redeal_reviews} 次），'
+        return (f'新手牌确认超过提交后 {redeal_limit():.0f} 秒（{phase}，复核 {redeal_reviews} 次），'
                 f'未接受迟到画面，停止操作')
 
     def nav_matcher(frame):
@@ -650,6 +650,9 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
             result_before = None
         guard()
         now = monotonic()
+        elapsed = now-changed
+        if page in ('round_win', 'win_settle') and redeal_late(now):
+            return redeal_stop()
         if mode == 'coffee' and page == 'idle_escape':
             journal.assert_clear()
             try:
@@ -701,18 +704,19 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                 redeal = None
             candidate = getattr(player, 'candidates', None)
             if redeal == 'second_frame' and (redeal_since is None or candidate != redeal_candidate):
-                # 换了一份不同的候选就重新起算，但总不超过 18 秒等待再加确认时长。
+                # 更换候选不重开本手的总期限。
                 redeal_since, redeal_candidate = now, candidate
             if redeal in ('counters', 'second_frame'):
                 # 已见新手牌证据：本次提交之后不再追加，沿用 #78 的期限。
                 redeal_evidence = True
-            if (awaiting_vine and pending_hand is not None and not vine_extended and not redeal_evidence
-                    and VINE_WAIT_SECONDS <= now-changed < VINE_REDEAL_DEADLINE
-                    and redeal not in ('counters', 'second_frame')):
-                # 牌桌仍收起：追加只读复核，期限自提交起封顶，只延长一次。
-                vine_extended = True
-            wait_limit = VINE_WAIT_CAP if vine_extended else VINE_WAIT_SECONDS
-            if redeal == 'counters' and now-changed < wait_limit and redeal_reviews < reread_limit:
+            if (awaiting_vine and pending_hand is not None and not redeal_evidence
+                    and vine_wait == VINE_WAIT_SECONDS and VINE_WAIT_SECONDS <= elapsed < VINE_REDEAL_DEADLINE):
+                vine_wait = VINE_WAIT_CAP if pending_hand[0] == 'plays' else VINE_TABLE_WAIT
+            if vine_wait == VINE_WAIT_CAP and (redeal not in (None, 'transition') or state.get('reason')
+                                               or state.get('gap') or state.get('missing')):
+                # 演出后才见到牌桌，留两秒核对。切换候选、数字闪动或手牌再次消失都不续期。
+                vine_wait = min(VINE_WAIT_CAP, max(VINE_TABLE_WAIT, elapsed + VINE_SECOND_FRAME_SECONDS))
+            if redeal == 'counters' and elapsed < vine_wait and redeal_reviews < reread_limit:
                 # 新手牌已读全、只差按钮数字：在原等待期内只对按钮数字逐档复核，
                 # 不放宽牌角、不补点、不消耗重识别次数；下一帧由 counter_pass 生效。
                 redeal_reviews += 1
@@ -725,20 +729,21 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                                           f'复核 {redeal_reviews} 次，期间不点击')
                 waiting_animation = True
             elif awaiting_vine and pending_hand is not None and redeal not in ('count', 'counters', 'second_frame'):
-                # 只记阶段、已等秒数和追加复核轮次，不记 OCR、牌面或分数。弃牌后不会出现回合胜利，不查横幅。
+                # 弃牌后不会出现回合胜利，不查横幅。
                 stage = _vine_win_stage(hit) if pending_hand[0] == 'plays' else '等待演出'
-                rounds = (min(VINE_EXTRA_ROUNDS, int((now-changed-VINE_WAIT_SECONDS)//VINE_EXTRA_ROUND_SECONDS)+1)
-                          if vine_extended else 0)
-                if (stage, rounds) != vine_stage:
-                    vine_stage = stage, rounds
-                    extra = f'，追加复核第 {rounds}/{VINE_EXTRA_ROUNDS} 轮' if rounds else ''
-                    task.info_set('牌局状态', f'上一手待确认，{stage}，已等 {now-changed:.0f} 秒{extra}，期间不点击')
+                reminder = stage == '等待演出' and vine_wait == VINE_WAIT_CAP and next_vine_log <= elapsed < vine_wait
+                if reminder or stage not in redeal_logged:
+                    redeal_logged.add(stage)
+                    if reminder:
+                        next_vine_log = elapsed + 15
+                    status = '计分演出还没完' if reminder else f'上一手待确认，{stage}'
+                    task.info_set('牌局状态', f'{status}，已等 {elapsed:.0f} 秒，期间不点击')
                     waiting_animation = True
             # 首份有效读数接近期限才出现时，只再等一段固定时长取独立新帧，不重发出牌或弃牌。
             confirming = (redeal == 'second_frame' and redeal_since is not None
                           and now-redeal_since < VINE_SECOND_FRAME_SECONDS
-                          and now-changed < 18+VINE_SECOND_FRAME_SECONDS)
-            if awaiting_vine and (now-changed < wait_limit or confirming):
+                          and elapsed < VINE_REDEAL_DEADLINE)
+            if awaiting_vine and (elapsed < vine_wait or confirming):
                 if not waiting_animation:
                     task.info_set('牌局状态', (f'{context}，' if context else '') + '等待牌局动画结束，期间不点击')
                     waiting_animation = True
@@ -782,10 +787,9 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                             late = '超时' if redeal == 'second_frame' else ''
                             return (f'出牌或弃牌后{VINE_REDEAL_PHASES[redeal]}{late}，'
                                     f'复核 {redeal_reviews} 次，停止操作')
-                        if vine_extended:
-                            stage = vine_stage[0] if vine_stage else '等待演出'
-                            return (f'出牌或弃牌后画面未恢复（{stage}，已等 {now-changed:.0f} 秒，'
-                                    f'追加复核 {VINE_EXTRA_ROUNDS} 轮，复核 {redeal_reviews} 次），停止操作')
+                        if vine_wait > VINE_WAIT_SECONDS:
+                            return (f'出牌或弃牌后画面未恢复（{stage}，已等 {elapsed:.0f} 秒，'
+                                    f'复核 {redeal_reviews} 次），停止操作')
                         return f'出牌或弃牌后画面未恢复（过场，复核 {redeal_reviews} 次），停止操作'
                     if rereads:
                         phase = (f'（{VINE_REDEAL_PHASES[redeal]}，等待中复核 {redeal_reviews} 次）'
@@ -845,7 +849,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
             receipted = getattr(player, 'receipts', 0) > receipt_base
             if not counted or not receipted or (point is not None and point[1] == 692):
                 previous = None
-                if now-changed > (VINE_WAIT_CAP if vine_extended else VINE_WAIT_SECONDS):
+                vine_wait = min(vine_wait, VINE_TABLE_WAIT)
+                if elapsed > vine_wait:
                     if counted:
                         return '次数已减少，但新手牌未恢复，停止操作'
                     return '未确认出牌或弃牌次数减少，停止操作'
@@ -859,8 +864,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
             pending_hand = None
             redeal_phase = redeal_since = redeal_candidate = None
             redeal_reviews = 0
-            vine_extended = redeal_evidence = False
-            vine_stage = None
+            vine_wait = VINE_WAIT_SECONDS
+            redeal_evidence = False
             fresh_hand = True
             hand_counts = (state.get('plays'), state.get('discards'))
             own_raised = set()
@@ -1141,7 +1146,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                       or (mode == 'vine' and page in ('hand', 'result', 'stage', 'challenge', 'round', 'round_win'))):
                     def still_on_page():
                         guard()
-                        if page == 'hand' and redeal_late(monotonic()):
+                        if page in ('hand', 'round_win', 'win_settle') and redeal_late(monotonic()):
                             # 指针移动或落位复核期间越过新手牌确认期限，也不点击。
                             raise RuntimeError(redeal_stop())
                         if state.get('repeat') or getattr(player, 'repeat_skipped', False):
@@ -1157,6 +1162,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                         fresh = read_frame()
                         current = player.step(fresh, task, matcher(fresh))
                         guard()
+                        if page in ('round_win', 'win_settle') and redeal_late(monotonic()):
+                            raise RuntimeError(redeal_stop())
                         if page == 'hand':
                             # 悬停动画可能让牌角短暂倾斜，刚点的牌也可能还在落定。这时补读新帧，不重发点击；
                             # 点选单张最多三张，出牌、弃牌只多看一张且不放宽容差。已读出的冲突和页面变化均立即拦截。
@@ -1329,12 +1336,14 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                     receipt_base = getattr(player, 'receipts', 0)
                     redeal_phase = redeal_since = redeal_candidate = None
                     redeal_reviews = 0
-                    vine_extended = redeal_evidence = False
-                    vine_stage = None
+                    vine_wait = VINE_WAIT_SECONDS
+                    redeal_evidence = False
+                    next_vine_log = VINE_WAIT_SECONDS
                     redeal_logged = set()
                 elif card or page in ('round', 'round_win', 'loss_summary', 'win_settle', 'win_summary',
                                      'skip_reward', 'exit_win', 'shop', 'result'):
                     pending_hand = None
+                    vine_wait = VINE_WAIT_SECONDS
             task.info_set('当前操作', label)
             if mode == 'vine' and page == 'round':
                 round_started(identity)
