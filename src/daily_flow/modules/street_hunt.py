@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from math import dist, inf, sin
 from time import monotonic
 
-from src.daily_flow import turn_rate
+from src.daily_flow import reward_budget, turn_rate
 from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.key_runtime import hold_keys
 from src.daily_flow.modules import bounty_ui as ui, combat, fight_icon, street_ui
@@ -28,7 +28,7 @@ DESCRIPTIONS = {LIMIT: '抓到这么多个就停。0 表示不限，巡逻点走
 PROGRESS, WALKED, DONE, CLAIMED = '抓捕进度', '走过', '抓到', '领奖'
 HERE = '身边的可疑人物'      # 还没打开地图就在身边的
 
-DEAREST = 20                # 领一次最多花多少空闲行程；每 1 点换 1000 古董币
+CHEAPEST, DEAREST = 10, 20  # 领一次最少、最多花多少空闲行程；每 1 点换 1000 古董币
 WORTH = 1000
 SAME = 12                   # 两次认出的「领取」相差不到这么多像素，算同一个按钮（12-25 两次实领，光标移上去前后最多差 2）
 AT, GONE = 5, 25            # 离巡逻点这么多米算到了；标记走到约 15 米内会消失，最后读到的在 GONE 以内也算
@@ -81,6 +81,7 @@ class HuntRun(BountyRun):
         self.walked = self.seen = 0         # 走到几个巡逻点，看到几个可疑的人
         self.skipped = []                   # 哪些巡逻点没去成，为什么
         self.claimed, self.poor = [], False
+        self.short = ''                     # 共享额度或预留不够再领一次的原因
         self.met, self.wary = 0, False      # 在这个巡逻点追过几次；正在走路找人，有敌人扑上来要停下
         self.sure = None                    # 转角核对过没有：None 还没有，False 是两张画面比不出来，照原来的比例转
         self.aim_factor, self.aimed = 1., []        # 按住右键时，同样的移动量转的是平时的几倍；最近几次转了多少、尖角变了多少
@@ -132,6 +133,8 @@ class HuntRun(BountyRun):
         """从大世界往高危人员地图走一页。"""
         if here == street_ui.CITY and self.plan.claims:
             self.poor = self.wait(lambda frame: street_ui.balance(frame, self.task) in range(DEAREST), 0)
+            if reward_budget.shared_resource(self.task, 'idle_trip') is not None:
+                self.short = self.exhausted(self.wait(lambda frame: street_ui.balance(frame, self.task), 0))
         point = None if here == HOME else self.wait(lambda frame: street_ui.onward(frame, self.task, here), 6,
                                                     '菜单里没找到「侦破高危人员」')
         self.act((lambda: self.click('next', point)) if point else lambda: self.native.send_reward_esc(self.guard),
@@ -538,10 +541,42 @@ class HuntRun(BountyRun):
         if left:
             self.skipped.append(f'{place}的奖励没捡到（没花空闲行程）')
 
+    def exhausted(self, balance=None, price=CHEAPEST):
+        """共享额度或预留已确认不够领一次的原因。还没看到价钱时按最便宜的算。"""
+        shared = reward_budget.shared_resource(self.task, 'idle_trip')
+        return shared.exhausted(price, balance) if shared is not None else ''
+
+    def decline(self):
+        """共享额度不够领眼前这一份：点「放弃」关掉窗口，不碰「领取」。"""
+        point = self.wait(lambda frame: street_ui.give_up(frame, self.task), 3, '领奖窗口里没找到「放弃」，没有领，请手动处理')
+
+        def last_look():
+            self.guard()
+            if self.native.point is not None:
+                now = street_ui.give_up(self.frame(), self.task)
+                if not now or dist(now, point) > SAME:
+                    raise RuntimeError('点「放弃」前窗口变了，没有领，请手动处理')
+        self.act(lambda: self.native.click_client(f'{self.KEY}_giveup', point, last_look),
+                 lambda frame: street_ui.give_up(frame, self.task), self.world, '点了「放弃」没有关掉领奖窗口，没有领，请手动处理')
+
     def claim(self, price, point):
         """窗口里的价钱核对过才来。点一次「领取」，看到到账才算领到；看不清就保留记录并停下，不再点。"""
         task, coins = self.task, price*WORTH
         before = self.wait(lambda frame: street_ui.balance(frame, task, street_ui.PURSE_AREA), 3)
+        budget = reward_budget.shared_resource(task, 'idle_trip')
+
+        def authorization():
+            claims = min(self.plan.claims, settings(task.config).claims)
+            return max(0, claims - len(self.claimed)) * DEAREST
+
+        if budget is not None:
+            authorized = authorization()
+            if budget.available(balance=before, authorized=authorized) < price:
+                reason = budget.blocked(price, balance=before, authorized=authorized)
+                if before is None or not budget.exhausted(price, before):
+                    raise RuntimeError(reason)
+                self.short = reason
+                return self.decline()
         if before is None or before < price:
             raise RuntimeError('领奖窗口上没读到够用的空闲行程，没有领，请手动处理')
         plan = ActionPlan('street', 'street_reward', 'result', 'street_claim', f'空闲行程减少 {price}，获得古董币 {coins}',
@@ -555,17 +590,34 @@ class HuntRun(BountyRun):
             self.guard()
             if self.native.point is None:       # 光标还没到
                 return
-            now = street_ui.offer(self.frame(), task)
+            frame = self.frame()
+            now = street_ui.offer(frame, task)
             if not now or now[0] != price or dist(now[1], point) > SAME:
                 raise RuntimeError('点「领取」前窗口变了，没有领，请手动处理')
+            if budget is not None:
+                # begin 已锁住本笔额度，按下前核对同一份预算、授权与余额。
+                if (reward_budget.shared_resource(task, 'idle_trip') is not budget or budget.pending != token
+                        or authorization() < price or street_ui.balance(frame, task, street_ui.PURSE_AREA) != before):
+                    raise RuntimeError('点「领取」前空闲行程预算、授权或余额变了，没有领，请手动处理')
             looked = True
         try:
+            if budget is not None and not budget.begin(token, price, balance=before, authorized=authorized):
+                raise RuntimeError(budget.blocked(price, balance=before, authorized=authorized) or '单项授权不足')
             self.native.click_client(f'{self.KEY}_claim', point, last_look)
-            if not self.wait(lambda frame: street_ui.receipt(frame, task, coins), 4) and not self.paid(before-price):
+            if self.wait(lambda frame: street_ui.receipt(frame, task, coins), 4):
+                verified = budget is None or budget.confirm_charge(token, price, verified=True)
+            elif budget is None:
+                verified = self.paid(before-price)
+            else:
+                after = self.city_balance()
+                verified = after == before-price and budget.confirm(token, balance=after, verified=True)
+            if not verified:
                 raise RuntimeError('点了「领取」没有读到到账')
             self.journal.confirm(token, plan.expected_effect)
         except Exception as error:
             if not looked and self.journal.withdraw_unsent(token):      # 还没按就停下了，没有这一笔
+                if budget is not None:
+                    budget.withdraw_unsent(token)
                 raise
             self.journal.mark_uncertain(token, '自动刷狼人领奖未核验：' + type(error).__name__)
             raise RuntimeError('自动刷狼人领奖结果不明，保留待核验记录，不重试') from error
@@ -574,9 +626,22 @@ class HuntRun(BountyRun):
 
     def paid(self, left):
         """到账那一行只出现两秒，没赶上就去城中动向看：空闲行程正好剩这么多（中间可能刚回了 1 点）。"""
+        self.open_city()
+        return self.wait(lambda frame: street_ui.balance(frame, self.task), 5) in (left, left+1)
+
+    def open_city(self):
         while (here := self.where()) != street_ui.CITY:
             self.onward(here)
-        return self.wait(lambda frame: street_ui.balance(frame, self.task), 5) in (left, left+1)
+
+    def city_balance(self):
+        self.open_city()
+
+        # wait 忽略假值，余额恰好为零也要能连续两帧读到。
+        def read(frame):
+            balance = street_ui.balance(frame, self.task)
+            return (balance,) if balance is not None else None
+        result = self.wait(read, 5)
+        return result[0] if result else None
 
     # ---- 一轮 ----
     def run(self):
@@ -589,6 +654,8 @@ class HuntRun(BountyRun):
                 return self.finish('已抓到设定的个数')
             if plan.claims and len(self.claimed) >= plan.claims:
                 return self.finish('已领到设定的次数')
+            if plan.claims and (why := self.short or self.exhausted()):
+                return self.finish(f'{why}，不再领奖')
             if checked < len(self.done):        # 刚开始，或刚抓完一个：身边还有就先抓，再打开地图
                 checked = len(self.done)
                 if self.wait(self.alarmed, 1):
@@ -597,6 +664,8 @@ class HuntRun(BountyRun):
             here = self.open_map()
             if self.poor:
                 return self.finish(f'空闲行程不到 {DEAREST} 点，不够领奖')
+            if self.short:
+                return self.finish(f'{self.short}，不再领奖')
             if tour is None:
                 first = SPOTS.index(here)
                 tour = (spot for spot in SPOTS[first:]+SPOTS[:first] if spot in plan.spots)

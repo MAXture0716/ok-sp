@@ -138,6 +138,12 @@ def offer(frame, task):
     return prices[0], claims[0]
 
 
+def give_up(frame, task):
+    """认得的领奖窗口里唯一的「放弃」在哪；窗口不对或不止一个时为 None。"""
+    points = [point for text, point in read(frame, task, OFFER_AREA) if text in ('放弃', '放弃领取') and point[1] > 640]
+    return points[0] if len(points) == 1 and offer(frame, task) else None
+
+
 def receipt(frame, task, coins):
     """领到后直接回到大世界，画面右侧冒出一行「古董币 x20000」，约两秒就没了。"""
     words = ''.join(re.sub('[,，.]', '', text) for text, _ in read(frame, task, RECEIPT_AREA))

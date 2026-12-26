@@ -9,6 +9,8 @@ from src.daily_flow.modules.hotel import GO_ON_NOTE, HAND_NOTE, run_hotel
 from src.daily_flow.modules.hotel_free import CFG_FREE
 from src.daily_flow.modules.hotel_perks import CFG_PERKS
 from src.daily_flow.modules.hotel_progress import HotelRound
+from src.daily_flow.modules.hotel_reward import BUTTONS
+from src.daily_flow.reward_budget import shared_resource
 
 CFG_RUN_COUNT = '刷取次数'
 
@@ -108,6 +110,12 @@ class HotelTask(CombatTask):
     def task_journal(self, journal):
         return journal.for_module('hotel') if self.config.get(hotel_special.CFG_CLAIM_REWARD) is True else journal
 
+    def shared_short(self):
+        """要领奖而共享精力额度已不够一箱时的原因：不为领不了的奖励再开一轮。"""
+        shared = shared_resource(self, 'energy') if self.config.get(hotel_special.CFG_CLAIM_REWARD) is True else None
+        multiple = self.config.get(hotel_special.CFG_REWARD_MULT, hotel_special.REWARD_MULT_SINGLE)
+        return shared.exhausted(BUTTONS[multiple][0]) if shared is not None and multiple in BUTTONS else ''
+
     def run_flow(self, native, lease, journal):
         total = max(1, min(99, int(self.config.get(CFG_RUN_COUNT, 1) or 1)))
         timeout = int(self.config['总超时（秒）'])
@@ -116,6 +124,8 @@ class HotelTask(CombatTask):
         perks_failed = False
         try:
             for idx in range(1, total + 1):
+                if idx > 1 and (why := self.shared_short()):
+                    return f'已完成 {completed}/{total} 轮旅馆（末轮：{last_result}）；{why}，不再开下一轮。'
                 self._hotel_deadline = monotonic() + timeout
                 self.info_set('旅馆轮次', f'{idx}/{total}')
                 receipt = HotelRound(collect_free=idx == total and self.config.get(CFG_FREE, True) is True,

@@ -353,6 +353,8 @@ class Street:
         self.trips -= 0 if self.unpaid else self.price
         self.page, self.gold, self.told = 'world', [], -9. if self.silent else self.now
 
+    def on_giveup(self, _): self.page, self.gold = 'world', []
+
     def on_revive(self, _): self.page, self.due = 'loading', (self.now+5, 'world')
 
     def drag(self, x1, y1, x2, y2, duration, settle_time):
@@ -499,6 +501,7 @@ class Street:
                              tracked=lambda frame, task: self.panel == self.tracked if frame.page == 'map' and self.panel else None,
                              kind=lambda frame, task: frame.kind, loot=lambda frame, task: frame.loot,
                              offer=lambda frame, task: (self.price, self.button) if frame.page == 'offer' else None,
+                             give_up=lambda frame, task: (777, 776) if frame.page == 'offer' else None,
                              receipt=lambda frame, task, coins: frame.told and coins == self.price*1000)),
             (ui, dict(confirm=shown('asked', (1131, 640)), nearer=shown('nearer', ((788, 642), (1130, 645))),
                       outcome=shown('beaten', (ui.BEATEN, (960, 985))), remaining=shown('fight', 1),

@@ -5,7 +5,7 @@ from ok.task.exceptions import FinishedException, TaskDisabledException
 from ok.ui.qt.kit import icon
 
 from src.daily_flow.actions import ActionGateway
-from src.daily_flow import battle_mode, daily_order, extras
+from src.daily_flow import battle_mode, daily_order, extras, reward_budget
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.local_profile import load_local_profiles
 from src.daily_flow.modules.estate import EstateModule
@@ -30,6 +30,41 @@ TIMEOUT = '总超时（秒）'
 def migrate_config(raw, config):
     """#142 前的一键日常：「不刷」改由「自动历练」开关表示，场数折算进预算。只收紧、不放宽消费上限。"""
     return training_run.migrate_daily(raw, config)
+
+
+def preview(daily, config, shared, estimate):
+    """只读单项配置，按已授权次数与最贵档位估算。没有游戏余额时只展示上界。"""
+    from src.daily_flow.modules import coffee_reward, vine_reward, street_hunt, hotel_reward, hotel_special
+
+    energy = shared.energy
+    cost = estimate.cost or 1
+    maximum = min(estimate.max_energy, energy.limit // cost * cost)
+    total = 0
+    for key in extras.chosen(config):
+        other = extras.task_of(daily, key)
+        if other is None:
+            continue
+        settings = other.config
+        count = settings.get('领取次数', 0)
+        if key == '希尔伯特旅馆' and settings.get(hotel_special.CFG_CLAIM_REWARD) is True:
+            runs = settings.get('刷取次数', 1)
+            multiple = settings.get(hotel_special.CFG_REWARD_MULT, hotel_special.REWARD_MULT_SINGLE)
+            if type(runs) is int and 1 <= runs <= 99 and multiple in hotel_reward.BUTTONS:
+                fee = hotel_reward.BUTTONS[multiple][0]
+                maximum = min(energy.limit, maximum + min(2 * runs, energy.limit // fee) * fee)
+        elif key == '速清空闲行程':
+            total += reward_budget.idle_limit(settings) * coffee_reward.COST
+        elif key == '自动刷狼人':
+            total += street_hunt.settings(settings).claims * street_hunt.DEAREST
+        elif key in ('咖啡工坊', '红藤秘弈') and type(count) is int and 0 <= count <= 10:
+            total += count * (coffee_reward.COST if key == '咖啡工坊' else vine_reward.COST)
+    if energy.journal_locked:
+        maximum = 0
+    yield f'精力上限 {energy.limit}，预留 {energy.reserve}，预计最多消耗 {maximum}'
+    trip = shared.idle_trip
+    if trip.journal_locked:
+        total = 0
+    yield f'空闲行程上限 {trip.limit}，预留 {trip.reserve}，预计最多消耗 {min(total, trip.limit)}'
 
 
 class DailyUnifiedTask(BaseSPTask):
@@ -63,6 +98,7 @@ class DailyUnifiedTask(BaseSPTask):
             '城中漫游/足迹': True,
             '侦探行令': True,
             **gift_plan.DEFAULTS,
+            **reward_budget.DEFAULTS,
             **dict.fromkeys(extras.TASKS, False),
             '保存执行报告': True,
             TIMEOUT: 600,
@@ -70,13 +106,15 @@ class DailyUnifiedTask(BaseSPTask):
         })
         self.config_type[TIMEOUT] = {'min': 60, 'max': 3600}
         self.config_type.update(gift_plan.CONFIG_TYPE)
+        self.config_type.update(reward_budget.CONFIG_TYPE)
         task_settings.arrange(
             self, [training_run.training_options.AUTO],
             ['城市地产', estate_assist.ENABLED,
              '邮件', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED, combat.ATTACK, combat.OPTIONAL['parry'],
              combat.OPTIONAL['dodge'], combat.FINISH, *extras.TASKS, '保存执行报告', training_run.RATE, training_run.BUDGET,
-             training_run.RESERVE, energy_refill.LIMIT, TIMEOUT],
-            descriptions={**combat.DESCRIPTIONS, combat.ATTACK: '仅在本轮开启并授权的历练战斗中生效。',
+             training_run.RESERVE, energy_refill.LIMIT, reward_budget.ENABLED, TIMEOUT],
+            descriptions={reward_budget.ENABLED: reward_budget.DESCRIPTION,
+                          **combat.DESCRIPTIONS, combat.ATTACK: '仅在本轮开启并授权的历练战斗中生效。',
                           **estate_assist.DESCRIPTIONS, **gift_plan.DESCRIPTIONS, **extras.DESCRIPTIONS},
             tips=combat.TIPS)
 
@@ -91,7 +129,12 @@ class DailyUnifiedTask(BaseSPTask):
             self.log_warning(f'本地配置无效，邮件、漫游和行令不运行：{error}', screenshot=False)
             profiles = {}
         config = getattr(self, 'config', None) or self.default_config
-        self.info_set(training_run.ESTIMATE, training_run.estimate(config, daily=True).text())
+        estimate = training_run.estimate(config, daily=True)
+        shared = getattr(self, 'shared_budget', None)
+        if shared is not None:
+            for name, line in zip(('共享精力预览', '共享行程预览'), preview(self, config, shared, estimate)):
+                self.info_set(name, line)
+        self.info_set(training_run.ESTIMATE, ('单项上限，仍受共享预算限制。' if shared else '') + estimate.text())
         target = training_run.training_options.selected(config, daily=True)
         self._build_skips = []
         if target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
@@ -127,6 +170,9 @@ class DailyUnifiedTask(BaseSPTask):
     def check_runtime(self):
         self.check_exit_policy()
         self.executor.check_enabled()
+        shared = getattr(self, 'shared_budget', None)
+        if shared is not None:
+            shared.check(self.config)
 
     def prepare_daily(self, lease, journal):
         self._daily_simple_confirmed = False
@@ -207,9 +253,12 @@ class DailyUnifiedTask(BaseSPTask):
         config.setdefault('侦探行令', False)
         config.setdefault(gift_plan.ENABLED, False)
         config.setdefault(estate_assist.ENABLED, False)
+        self.shared_budget = reward_budget.SharedBudget.start(config)
         self.check_runtime()
         self._daily_simple_confirmed = False
         journal = ActionJournal()
+        if self.shared_budget is not None:
+            self.shared_budget.check_records(journal)
         gateway = ActionGateway(self, journal)
         self.clear_results()
         modules = self.build_modules()
@@ -224,6 +273,11 @@ class DailyUnifiedTask(BaseSPTask):
         more = extras.chosen(config)
         if more and extras.run(self, report, more):
             self.claim_again(config, report)
+        if self.shared_budget is not None:
+            self.shared_budget.check_records(journal)
+            for name, note in zip(('共享精力结算', '共享行程结算'), self.shared_budget.summary()):
+                report.notes.append(note)
+                self.info_set(name, note)
         self.show_results(report)
         try:
             if config.get('保存执行报告', True):
@@ -268,7 +322,8 @@ class DailyUnifiedTask(BaseSPTask):
         """去掉上一轮的逐项结果，避免本轮未出现的项目残留。"""
         info = getattr(self, 'info', None)
         if isinstance(info, dict):
-            for key in [key for key in info if key in (HEADLINE, RESULT_COUNTS, PENDING_ROW, *estate_assist.RESULTS)
+            for key in [key for key in info if key in (HEADLINE, RESULT_COUNTS, PENDING_ROW, *estate_assist.RESULTS,
+                                                      '共享精力预览', '共享行程预览', '共享精力结算', '共享行程结算')
                         or str(key).startswith(RESULT_PREFIX)]:
                 del info[key]
         daily_order.forget(self)

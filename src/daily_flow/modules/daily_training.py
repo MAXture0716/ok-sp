@@ -106,7 +106,7 @@ class DailyTraining:
                 if gateway.journal.has_pending() or self.receipt.submitted:
                     return result(ModuleStatus.UNCERTAIN, '已有待核验操作，未执行返回')
                 if self.receipt.entered:
-                    return result(ModuleStatus.FAILED, '已进入历练，未执行自动返回')
+                    return result(ModuleStatus.FAILED, f'已进入历练，{error}，未执行自动返回')
                 page = training_return.back(task, native, lease, gateway, self.target,
                                             keep_menu=keep_menu, home_only=not simple)
                 if page not in ('world', 'menu'):

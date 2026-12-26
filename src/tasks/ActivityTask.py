@@ -174,7 +174,8 @@ class VineTask(_ActivityTask):
             })
 
     def describe(self, outcome, info, run):
-        return stop_outcome.vine_result(self.title, outcome, info, run)
+        return stop_outcome.with_shared_end(stop_outcome.vine_result(self.title, outcome, info, run),
+                                            getattr(self, 'vine_free', ''), getattr(self, 'vine_claimed', ''))
 
     def run(self):
         from ok import og
@@ -187,7 +188,7 @@ class VineTask(_ActivityTask):
         self.templates = ['sp_auto_'+key for key in vine.NEEDS + (
             vine_reward.NEEDS if self.config['领取次数'] else ()) + (
             vine_shop.NEEDS if self.config.get(vine_shop.OPTION) is True else ())]
-        self.vine_cut_short = False
+        self.vine_cut_short, self.vine_free, self.vine_claimed = False, '', ''
         super().run()
         if self.vine_cut_short and (getattr(self, 'exit_after_task', False)
                                     or getattr(self.executor, 'exit_after_task', False)

@@ -281,7 +281,8 @@ class ActionJournal:
     def begin(self, plan: ActionPlan) -> str:
         self.assert_clear()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        token = f'{plan.module_id}:{plan.action_id}:{time.time_ns()}'
+        # Windows 上连续两次领取可能读到同一时间戳，用 64 位随机数保持原有的 1～20 位十进制格式。
+        token = f'{plan.module_id}:{plan.action_id}:{secrets.randbits(64)}'
         record = {
             'token': token,
             'module_id': plan.module_id,

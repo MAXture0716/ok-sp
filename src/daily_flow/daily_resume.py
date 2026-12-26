@@ -44,6 +44,7 @@ STATE_LABELS = {
 SPENDING_MODULES = {
     'training': 'energy',
     'weekly': 'energy',
+    'extra_hotel': 'energy',
     'extra_coffee': 'idle_trip',
     'extra_vine': 'idle_trip',
     'extra_idle': 'idle_trip',

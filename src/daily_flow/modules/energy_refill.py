@@ -72,7 +72,7 @@ def bottles(balance, cost, runs, reserve, limit):
     return best
 
 
-def before_training(task, native, journal, sample, guard, policy, used=None):
+def before_training(task, native, journal, sample, guard, policy, used=None, *, shared_reserve=0):
     """历练开始前在列表页或入场页按计划场数补精力。上限 0、余额够用或读不到余额时什么都不做。
 
     used：本次运行已提交的用药，换副本时沿用同一份，合计不超过上限。"""
@@ -91,6 +91,9 @@ def before_training(task, native, journal, sample, guard, policy, used=None):
         return
     runs = min(policy.runs, policy.budget // policy.cost)
     count = bottles(view.energy, policy.cost, runs, policy.reserve, limit)
+    if count and shared_reserve > policy.reserve:
+        # 共享预留只能减少用药，不能为了达到更高的预留额而额外用药。
+        count = bottles(view.energy, policy.cost, runs, shared_reserve, count)
     if not count:
         return
     from src.daily_flow.frame_gate import FrameGate

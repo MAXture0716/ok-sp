@@ -130,9 +130,15 @@ def tutorial_title(frame, task):
     return ''
 
 
+def claims(task):
+    """本轮按几次领取处理。共享额度或预留用完后按 0：跳过领奖，照免费的规则继续打（#374）。"""
+    spent = getattr(task, 'vine_free', '')
+    return 0 if isinstance(spent, str) and spent else getattr(task, 'config', {}).get('领取次数')
+
+
 def skip_to_next(task):
     config = getattr(task, 'config', {})
-    count = config.get('领取次数')
+    count = claims(task)
     return (type(count) is int and count == 0 and config.get('通关后进入下一关') is True
             and config.get('当前关为末关') is False)
 
@@ -142,7 +148,7 @@ PAID_ADVANCE_OPTION = '胜利领奖后继续下一关'
 
 def continue_paid(task):
     config = getattr(task, 'config', {})
-    count = config.get('领取次数')
+    count = claims(task)
     return (type(count) is int and count > 0 and config.get(PAID_ADVANCE_OPTION) is True
             and config.get('通关后进入下一关') is True and config.get('当前关为末关') is False)
 
@@ -204,12 +210,12 @@ def _result(frame, task, hit, *, repeat=False, skipped=False, old_loss=False):
             return {'page':'transition', 'exit_block':why[0]} if why else {'page':'transition'}
         # 「选中/总数」的第一个数是当前选中份数，游戏可能预先选满（15/15）。领取次数大于 0 时由
         # vine_reward.claim_once 按剩余授权核对份数和费用；这里只处理不领奖又不跳过的情况。
-        amount = not getattr(task, 'config', {}).get('领取次数') and re.fullmatch(r'([1-9]\d*)/([1-9]\d*)', _text(frame, task, (889, 573, 1035, 628)))
+        amount = not claims(task) and re.fullmatch(r'([1-9]\d*)/([1-9]\d*)', _text(frame, task, (889, 573, 1035, 628)))
         if (amount and int(amount[1]) > 1
                 and _text(frame, task, (1155, 962, 1286, 1017)) == '领取奖励'):
             from src.daily_flow.modules.vine_skip import FEE, parse_preview
             preview = parse_preview(amount[0], _text(frame, task, FEE))
-            return {'page': 'stuck', 'label': f'竞秘成功，奖励预览{preview}。{_multi_reason(task)}，请手动选择领取或跳过'}
+            return {'page': 'stuck', 'unpaid': True, 'label': f'竞秘成功，奖励预览{preview}。{_multi_reason(task)}，请手动选择领取或跳过'}
     again = None
     cost = hit('cost', 1200, 891, 1410, 967)
     exit_button = hit('exit', 536, 946, 714, 1031)

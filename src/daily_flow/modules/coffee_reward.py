@@ -5,6 +5,7 @@
 from dataclasses import dataclass
 import re
 
+from src.daily_flow import reward_budget
 from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.reward_budget import claim_allowed, idle_limit
@@ -195,6 +196,13 @@ def claim_once(task, native, lease, journal, read, guard, budget) -> int:
         return Claim(0, NOT_SUBMITTED, None, missing)
     if not allowed():
         return 0
+    shared = reward_budget.shared_resource(task, 'idle_trip')
+    if shared is not None and shared.available(balance=before.energy, authorized=budget) < before.cost:
+        reason = shared.blocked(before.cost, balance=before.energy, authorized=budget)
+        if not shared.exhausted(before.cost, before.energy):
+            return Claim(0, NOT_SUBMITTED, None, reason)
+        task._coffee_last_energy = before.energy
+        return Claim(0, NOT_SUBMITTED, 'shared_budget', reason)
     plan = ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim',
                       f'空闲行程 {before.energy} → {before.energy-before.cost}，获得道具 {before.cost*1000}',
                       mutating=True)
@@ -206,7 +214,12 @@ def claim_once(task, native, lease, journal, read, guard, budget) -> int:
             check()
             if not allowed():
                 raise RuntimeError('咖啡领取次数或剩余行程无效')
+            if shared is not None and (reward_budget.shared_resource(task, 'idle_trip') is not shared or shared.pending != token):
+                raise RuntimeError('咖啡领奖共享预算已变化')
 
+        if shared is not None and not shared.begin(token, before.cost, balance=before.energy, authorized=budget):
+            reason = shared.blocked(before.cost, balance=before.energy, authorized=budget)
+            raise RuntimeError(reason or '咖啡领奖记录未能绑定共享预算')
         input_guard()
         native.click_client('coffee_claim', before.point, input_guard)
         previous = None
@@ -215,6 +228,8 @@ def claim_once(task, native, lease, journal, read, guard, budget) -> int:
             after = observe()
             if verified(before, after):
                 if after == previous:
+                    if shared is not None and not shared.confirm(token, balance=after.energy, verified=True):
+                        raise RuntimeError('空闲行程扣减与共享预算不符')
                     scope.confirm(token, plan.expected_effect)
                     task._coffee_last_energy = after.energy
                     return before.cost

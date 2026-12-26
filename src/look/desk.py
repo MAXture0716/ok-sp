@@ -215,7 +215,7 @@ def daily_items(task):
              (run.TARGET, run.ALLOW, run.RATE, energy_refill.LIMIT, run.BUDGET, run.RESERVE, *fight))]),
         *([('日常做完接着跑', after)] if (after := after_items(task)) else []),
         ('更多设置', [(None, '运行', 'clock', minutes, *[tuple(
-            k for k in getattr(task, 'advanced_keys', ()) if short(k) in ('总超时', '保存执行报告'))] * 2)])]
+            k for k in getattr(task, 'advanced_keys', ()) if short(k) in ('总超时', '保存执行报告', '跨任务共享预算'))] * 2)])]
 
 
 # ---- 画字 ----

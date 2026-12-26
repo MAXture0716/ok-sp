@@ -6,7 +6,7 @@ import re
 from types import SimpleNamespace
 from src.resolution import supported_size
 
-from src.daily_flow import turn_rate
+from src.daily_flow import reward_budget, turn_rate
 from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.frame_gate import FrameGate
@@ -104,6 +104,7 @@ class TrainingReceipt:
     later_rounds: list['TrainingReceipt'] = field(default_factory=list)
     # 已核验的场次后，因预算、预计余额或预留不足而正常停止（不是异常）。只记在首场回执上。
     limit_reached: bool = field(default=False, compare=False)
+    shared_stop: str = field(default='', compare=False)
     # 进程内唯一序号，供一键日常按回执身份去重（#105）。不随对象地址变化，不参与相等比较和 repr；
     # 不能由调用方指定，replace 出的新回执另取序号。
     serial: int = field(default_factory=count(1).__next__, init=False, repr=False, compare=False)
@@ -550,16 +551,22 @@ def wait_for_clock(hit):
         return '计时仍在，已松键等候战斗提示恢复'
 
 
-def _confirm_reward(journal, receipt, plan, label, *, check_budget, submit, wait):
-    """Submit one already validated choice; an unknown result keeps the pending record."""
+def _confirm_reward(journal, receipt, plan, label, *, check_budget, submit, wait, hold=None, charge=None):
+    """Submit one already validated choice; an unknown result keeps the pending record.
+
+    hold 在提交前按记录标识占用共享额度，charge 在核验到账后入账（#374）；都只在有共享预算时起作用。"""
     token = journal.begin(plan)
     if not token:
         raise RuntimeError('未取得领取记录')
     try:
         check_budget()
+        if hold is not None:
+            hold(token)
         receipt.submitted = True
         submit()
         result = wait({'result'}, 14)
+        if charge is not None:
+            charge(token)
         journal.confirm(token, f'{label}提交后连续两帧历练成功、获得和退出按钮，未核对库存或剩余精力')
         receipt.verified = True
     except Exception:
@@ -570,7 +577,7 @@ def _confirm_reward(journal, receipt, plan, label, *, check_budget, submit, wait
 
 def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, receipt=None,
             direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None, from_restart=False,
-            retry_next=False, reserve=0, on_entry=None):
+            retry_next=False, reserve=0, on_entry=None, remaining_authorization=None):
     if target not in TARGETS:
         raise RuntimeError('未选择可执行的历练目标')
     if receipt is None:
@@ -589,6 +596,10 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             raise TrainingSkip(str(error)) from error  # 未在本项列表点击后出现：来源不明，不算本项不可用
     limit = cost(task)
     allowed = authorized(task)
+    shared = reward_budget.shared_resource(task, 'energy') if direct_only else None
+    if remaining_authorization is None:
+        remaining_authorization = limit
+
     reward = False
     search_pages = {'reward_world', 'reward_search_world'}
     search = SearchBudget()  # 本场战后补找共用；下一场重新调用 execute 时重算
@@ -632,6 +643,17 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         guard()
         if not can_pay():
             raise RuntimeError('未授权消耗精力或领取倍率变化，已停止')
+
+    def check_shared(balance):
+        if shared is None or not can_pay():
+            return
+        if reward_budget.shared_resource(task, 'energy') is not shared:
+            raise RuntimeError('共享精力预算已变化，已停止历练')
+        if shared.available(balance=balance, authorized=remaining_authorization) < limit:
+            reason = shared.blocked(limit, balance=balance, authorized=remaining_authorization)
+            if receipt.entered:
+                raise RuntimeError(reason)
+            raise LimitReached(reason)
 
     def skip(reason, kind=TrainingSkip):
         if direct_only:
@@ -1213,6 +1235,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         receipt.energy_before = baseline
     if expected_energy is not None and not from_restart and view.page not in ('gate_walk', 'open_prompt', 'difficulty', 'enter'):
         return skip('连续挑战未回到本副本入口，不重新传送或接管战斗')
+    if view.page in ('prep', 'scroll', 'list'):
+        check_shared(view.energy)
     if view.page == 'prep':
         if below_reserve(baseline):
             return skip(reserve_reason(baseline, '未切换历练分类'), LimitReached)
@@ -1262,6 +1286,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             return skip('切换难度前精力或授权不足')
         if below_reserve(view.energy):  # 读数冲突已在上面按原因停止
             return skip(reserve_reason(view.energy, '未切换难度'), LimitReached)
+        check_shared(view.energy)
         wanted, baseline = view.level, view.energy
         send(view, True)
         view = wait({'enter'}, 5, reason='最高档选择后未确认难度')
@@ -1275,6 +1300,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         confirmed = baseline is not None and (start_page != 'enter' or expected_energy is not None)
         if below_reserve(view.energy):
             return skip(reserve_reason(view.energy, '未进入', '入场前核实余额' if confirmed else '入场页读到余额'), LimitReached)
+        check_shared(view.energy)
         baseline = view.energy
         task.info_set('最高已解锁难度', f'第 {view.level} 阶')
         receipt.energy_before = baseline
@@ -1332,14 +1358,41 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             or sample(reward) != view):
         raise RuntimeError(f'领奖前未确认精力、{label}选项和领取按钮')
     check_budget()
+    check_shared(baseline)
+    # 结算页没有扣后读数。预留只按本次实读余额能否支付两场判断，不虚构余额。
+    if (shared is not None and remaining_authorization >= 2*limit and shared.remaining >= 2*limit
+            and baseline-2*limit < shared.reserve):
+        receipt.shared_stop = shared.blocked(2*limit, balance=baseline, authorized=remaining_authorization)
     plan = ActionPlan('training','training_reward',desired,'training_confirm',
                       f'{target}，入场前精力 {baseline}，{label}标价 {limit}，核对历练成功及获得页面',mutating=True)
+    held = None
+
+    def hold(token):
+        """先占用共享精力额度，占不到就不提交。"""
+        nonlocal held
+        if shared is None:
+            return
+        if not shared.begin(token, limit, balance=baseline, authorized=remaining_authorization):
+            raise RuntimeError(shared.blocked(limit, balance=baseline, authorized=remaining_authorization)
+                               or '历练共享预算记录未建立，未提交领取')
+        held = token
+
+    def confirm_guard():
+        check_budget()
+        if shared is not None and (reward_budget.shared_resource(task, 'energy') is not shared or shared.pending != held):
+            raise RuntimeError('共享精力预算已变化，已停止历练')
+
+    def charge(token):
+        if shared is not None and not shared.confirm_charge(token, limit, verified=True):
+            raise RuntimeError('历练共享预算扣费未核验，不重试')
+
     result = _confirm_reward(
-        journal, receipt, plan, label, check_budget=check_budget, wait=wait,
-        submit=lambda: native.click_client('training_confirm', view.point, check_budget),
+        journal, receipt, plan, label, check_budget=check_budget, wait=wait, hold=hold, charge=charge,
+        submit=lambda: native.click_client('training_confirm', view.point, confirm_guard),
     )
     # 结算页读不到余额：预留生效或一键日常时不凭预计值原地续战，退回入口核实后再进。
-    if retry_next and not reserve and baseline-limit >= limit and result.retry_point and result.retry_label_cost == 30:
+    if (retry_next and shared is None and not reserve and baseline-limit >= limit
+            and result.retry_point and result.retry_label_cost == 30):
         check_budget()
         journal.assert_clear()
         if sample(True) != result:
@@ -1363,6 +1416,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     send(replace(result, retry_point=None, retry_label_cost=None))
     wait({'open_prompt','gate_walk','world'}, 20)
     receipt.exited = True
+    if shared is not None and remaining_authorization >= 2*limit and shared.remaining < limit:
+        receipt.shared_stop = shared.blocked(limit, balance=baseline, authorized=remaining_authorization-limit)
     if limit == 30:
         return '已按单倍提交，确认历练成功、获得和退出。未核实实际倍率、数量或剩余精力'
     return '历练成功，已显示双倍奖励并退出。未核对库存或剩余精力'
@@ -1496,7 +1551,11 @@ def run_training(task, native, lease, journal, prepare=None, *, target=EXERCISE,
         raise RuntimeError('当前历练目标未适配，未执行')
     task.info_set(TARGET, target)
 
+    shared = reward_budget.shared_resource(task, 'energy') if direct_only else None
+
     def settings():
+        if shared is not None and reward_budget.shared_resource(task, 'energy') is not shared:
+            raise RuntimeError('共享精力预算已变化，已停止历练')
         if (chosen() if chosen else training_options.selected(task.config, daily=direct_only)) != target:
             raise RuntimeError('历练目标已变化，本轮停止')
         if cost(task) != original_rate or authorized(task) != original_allow:
@@ -1517,7 +1576,14 @@ def run_training(task, native, lease, journal, prepare=None, *, target=EXERCISE,
     if prepare:
         prepare(task, native, lease, journal, session.sample, session.guard)
     if original_allow:
-        energy_refill.before_training(task, native, journal, session.sample, session.guard, policy, potions)
+        refill_policy = policy
+        if shared is not None:
+            # 不为共享额度以外的场次用药。
+            runs = 0 if shared.pending or shared.journal_locked else min(policy.runs, shared.remaining // policy.cost)
+            refill_policy = replace(policy, runs=runs)
+        if refill_policy.runs:
+            energy_refill.before_training(task, native, journal, session.sample, session.guard, refill_policy, potions,
+                                          shared_reserve=shared.reserve if shared is not None else 0)
     return run_rounds(policy, task, native, lease, journal, session.sample, session.guard, target=target,
                       receipt=receipt, direct_only=direct_only, turn_probe=session.turn_probe, measure_turn=session.measure_turn)
 
@@ -1562,13 +1628,15 @@ def run_rounds(policy, task, native, lease, journal, sample, guard, *,
                 receipt.later_rounds.append(current)
             played.append(current)
             on_entry = (lambda balance, confirmed, paid=index: show_effective(balance, confirmed, paid)) if policy.reserve else None
+            remaining = policy.budget-index*policy.cost if policy.allows(index) else 0
             try:
                 message = execute(task, native, lease, journal, sample, guard, target=target, receipt=current,
                                   direct_only=direct_only, expected_energy=expected, turn_probe=turn_probe,
                                   from_restart=from_restart, measure_turn=measure_turn,
                                   retry_next=bool(index+1 < policy.runs and policy.allows(index+1)
                                                   and not policy.reserve and not policy.verify_each),
-                                  reserve=policy.reserve, on_entry=on_entry)
+                                  reserve=policy.reserve, on_entry=on_entry,
+                                  remaining_authorization=remaining)
             except TrainingSkip as error:
                 if not index or current.entered or current.submitted:
                     raise
@@ -1585,6 +1653,11 @@ def run_rounds(policy, task, native, lease, journal, sample, guard, *,
             expected = current.energy_before - policy.cost
             from_restart = current.restarted
             task.info_set(VERIFIED, index+1)
+            if current.shared_stop and index+1 < policy.runs:
+                results.append(f'未继续历练：{current.shared_stop}')
+                if receipt is not None:
+                    receipt.limit_reached = True
+                break
         return '\n'.join(results)
     finally:
         verified = sum(r.verified for r in played)  # 领奖回执已核验即计入，不论是否已退出结算页
