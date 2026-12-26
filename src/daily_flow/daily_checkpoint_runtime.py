@@ -191,6 +191,38 @@ def training_plan_digest_options(config: Mapping | None) -> dict[str, object]:
     return options
 
 
+# 重案回顾（每周）的新消耗计划：只有真正会执行时，开关/模式/生效次数/阶段才代表
+# 本轮授权。默认关闭、未选择消耗方式或清单无效时整项不追加，保证旧断点（包括升级后
+# 才补上的 False/「未选择」/0 次默认键）摘要不因新增默认值而失效；一旦开始生效，
+# 任一生效值改动都必须让旧授权失效，与历练计划共用这套保存/预览摘要。
+_WEEKLY_TOGGLE_KEY = '自动重案回顾'
+_WEEKLY_STAGE_KEY = '重案回顾阶段'
+
+
+def weekly_plan_digest_options(config: Mapping | None) -> dict[str, object]:
+    """按生效中的重案回顾计划提取开关、方式、实际次数/顺序与阶段，供断点摘要使用。"""
+    if not isinstance(config, Mapping):
+        return {}
+    from src.daily_flow import consumption_plan as plan
+    toggle_present = _WEEKLY_TOGGLE_KEY in config
+    if toggle_present and config.get(_WEEKLY_TOGGLE_KEY) is not True:
+        return {}
+    weekly = plan.weekly_plan(config)
+    if not weekly.ok:
+        return {}
+    # weekly_plan 已按实际优先级选用旧逐行清单或界面上的两个次数；摘要也只看
+    # 这份生效结果，被覆盖的闲置次数改动不会无谓地让有效断点失效。
+    allocations = tuple((str(dungeon), int(count)) for dungeon, count in weekly.allocations)
+    options: dict[str, object] = {plan.WEEK_MODE_KEY: config.get(plan.WEEK_MODE_KEY)}
+    if toggle_present:
+        options[_WEEKLY_TOGGLE_KEY] = True
+    for dungeon, key in plan.WEEK_COUNT_KEYS.items():
+        options[key] = sum(count for target, count in allocations if target == dungeon)
+    options[plan.WEEK_COUNT_PLAN_KEY] = [[target, count] for target, count in allocations if count > 0]
+    options[_WEEKLY_STAGE_KEY] = config.get(_WEEKLY_STAGE_KEY, '最高已解锁')
+    return options
+
+
 def plan_order_and_digest(
     config: Mapping | None,
     *,
@@ -238,6 +270,7 @@ def plan_order_and_digest(
             daily, config, extra_configs=extra_configs, ordered_ids=ordered,
         ))
         options.update(training_plan_digest_options(config))
+        options.update(weekly_plan_digest_options(config))
 
     return ordered, compute_config_digest(ordered, options)
 
@@ -387,6 +420,7 @@ class RuntimeCheckpointRecorder:
         journal_supplier: Callable[[], ActionJournal | None] | None = None,
         extra_modules_supplier: Callable[[], Iterable[ModuleResult]] | None = None,
         on_error: Callable[[Exception], None] | None = None,
+        persist: bool = True,
     ):
         self.store = store
         self.order = tuple(dict.fromkeys(str(m) for m in order if m))
@@ -398,6 +432,9 @@ class RuntimeCheckpointRecorder:
         self._journal_supplier = journal_supplier
         self._extra_modules_supplier = extra_modules_supplier
         self._on_error = on_error
+        # 独立入口（如单独运行重案回顾周本）仍可取得共享轮次权、执行待核预检，
+        # 但不得写入或改动一键日常的 daily-resume.json。
+        self.persist = persist is True
         self._token = object()
         self._owns_run = False
         self._activated = False
@@ -462,6 +499,8 @@ class RuntimeCheckpointRecorder:
     ) -> bool:
         """原子保存当前最少必要进度。未授权、已关闭、无变化或保存失败时安全返回 False。"""
         if (
+            not self.persist
+            or
             not self._owns_run
             or self._closed
             or _ACTIVE_RUN_TOKEN is not self._token
@@ -519,6 +558,7 @@ def create_recorder_for_task(
     cycle_key: str = '',
     account_digest: str = '',
     include_spending_keys: bool = True,
+    persist: bool = True,
 ) -> RuntimeCheckpointRecorder:
     """按任务配置构造与同配置目录绑定的运行时断点记录器，缺可靠依据时保持未知。"""
     active_store = store or getattr(task, 'checkpoint_store', None)
@@ -561,4 +601,5 @@ def create_recorder_for_task(
         journal_supplier=_resolve_journal,
         extra_modules_supplier=lambda: getattr(task, '_build_skips', ()),
         on_error=_warn,
+        persist=persist,
     )

@@ -2,7 +2,8 @@
 
 # 模块 → 它在一键日常里的开关，按默认的先后写。历练模块自己的 config_key 是目标下拉框，开关另有其名。
 MODULES = {'estate': '城市地产', 'estate_assist': '地产协助', 'mail': '邮件',
-           'reputation': '声望奖励', 'achievement': '成就奖励', 'training': '自动历练',
+           'reputation': '声望奖励', 'achievement': '成就奖励', 'weekly_review': '自动重案回顾',
+           'training': '自动历练',
            'gift': '每日送礼', 'roam': '城中漫游/足迹', 'detective': '侦探行令'}
 # 日常做完以后接着跑的单独任务（extras.py）：开关就用任务名，总排在日常项目后面
 EXTRAS = {'extra_hotel': '希尔伯特旅馆', 'extra_coffee': '咖啡工坊', 'extra_idle': '速清空闲行程',

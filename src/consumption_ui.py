@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 try:
-    from PySide6.QtCore import QCoreApplication, QEvent, QTimer, Signal
+    from PySide6.QtCore import QCoreApplication, QEvent, QSignalBlocker, QTimer, Signal
     from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QMessageBox, QPushButton,
                                    QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
     from ok.ui.qt.kit.cards import SettingRow
@@ -19,7 +19,7 @@ except ImportError:  # 无 Qt 的离线环境：设置结构/试算仍可导入�
 
     QWidget = SettingRow = QComboBox = QHBoxLayout = QLabel = QMessageBox = _MissingQt
     QPushButton = QSizePolicy = QSpinBox = QVBoxLayout = QTimer = _MissingQt
-    QCoreApplication = QEvent = _MissingQt
+    QCoreApplication = QEvent = QSignalBlocker = _MissingQt
     Signal = _MissingSignal
     look_font = _LookPill = _LookSelect = _LookStepper = _MissingQt
 
@@ -102,6 +102,42 @@ def training_preview_buttons(task):
                                                                '历练精力消耗试算')}]
 
 
+def configure_weekly(task):
+    """次数消耗与全部消耗都直接填两个周本次数；0=不打，两项合计最多3次。"""
+    task.default_config.update({
+        cp.WEEK_MODE_KEY: cp.MODE_NONE,
+        **{key: 0 for key in cp.WEEK_COUNT_KEYS.values()},
+    })
+    for old in (cp.LEGACY_WEEK_EXPECTED_KEY, cp.WEEK_COUNT_PLAN_KEY,
+                cp.WEEK_COUNT_TARGET_KEY, cp.WEEK_COUNT_VALUE_KEY, cp.WEEK_COUNT_EDIT_KEY):
+        task.default_config.pop(old, None)
+        task.config_type.pop(old, None)
+        if hasattr(task, 'config_description'):
+            task.config_description.pop(old, None)
+    # 新任务页只保留消耗方式和两个次数；试算仍留给旧设置页，别混进小卡片。
+    counts = [*cp.WEEK_COUNT_KEYS.values()]
+    task.config_type[cp.WEEK_MODE_KEY] = {
+        'type': 'drop_down', 'options': list(cp.MODES),
+        'sub_configs': {cp.MODE_COUNT: counts, cp.MODE_ALL: counts},
+    }
+    for key in cp.WEEK_COUNT_KEYS.values():
+        task.config_type[key] = {'min': 0, 'max': cp.WEEKLY_MAX_COUNT, 'step': 1}
+    task.config_type[cp.WEEK_PREVIEW_KEY] = {
+        'type': 'button', 'buttons': weekly_preview_buttons(task), 'hidden': True}
+    if hasattr(task, 'config_description'):
+        task.config_description.update({
+            cp.WEEK_MODE_KEY: f'每周最多 {cp.WEEKLY_MAX_COUNT} 次，两项合计不能超过；填 0 表示不打对应重案回顾副本。',
+            **{key: f'每场60精力；0=不打，两项合计最多{cp.WEEKLY_MAX_COUNT}次，仍受重案回顾次数与余额限制。'
+               for key in cp.WEEK_COUNT_KEYS.values()},
+        })
+    return task
+
+
+def weekly_preview_buttons(task):
+    return [{'text': '试算', 'callback': lambda *_: _show_plan(cp.weekly_plan(task.config),
+                                                               '重案回顾精力消耗试算')}]
+
+
 def _show_plan(plan, title):
     if plan.ok:
         QMessageBox.information(None, title, plan.text)
@@ -109,8 +145,40 @@ def _show_plan(plan, title):
         QMessageBox.warning(None, title, plan.text)
 
 
+_WEEKLY_TOTAL_GUARD = '_oksp_weekly_total_guard'
+
+
+def install_weekly_total_guard(form):
+    """原生两项次数各自最多 3；任一加数变化后，自动压缩另一项使合计也不超过 3。"""
+    if getattr(form, _WEEKLY_TOTAL_GUARD, False):
+        return True
+    widgets = getattr(form, 'config_widget_by_key', {}) or {}
+    pairs = [(key, widgets.get(key)) for key in cp.WEEK_COUNT_KEYS.values()]
+    if any(editor is None for _, editor in pairs):
+        return False
+    setattr(form, _WEEKLY_TOTAL_GUARD, True)
+
+    def clamp(edited_key, *_):
+        edited = widgets[edited_key]
+        edited_value = int(edited.spin_box.value())
+        other_key, other = next((key, editor) for key, editor in pairs if key != edited_key)
+        allowed = max(0, cp.WEEKLY_MAX_COUNT - edited_value)
+        if other.spin_box.value() > allowed:
+            with QSignalBlocker(other.spin_box):
+                other.spin_box.setValue(allowed)
+            other.update_config(int(other.spin_box.value()))
+
+    for key, editor in pairs:
+        editor.spin_box.valueChanged.connect(lambda _value, key=key: clamp(key))
+    return True
+
+
 def create_inline_widget(form, key):
     """task_settings 的 ConfigForm 钩子：替换历练清单按钮为设置页内嵌行。"""
+    if key in cp.WEEK_COUNT_KEYS.values():
+        # 第一个次数控件创建时另一个尚未出现；等表单建完再挂合计上限保护。
+        QTimer.singleShot(0, lambda: install_weekly_total_guard(form))
+        return None
     if key != cp.EDIT_TRAIN_PLAN_KEY:
         return None
     task = getattr(form, 'task', None)

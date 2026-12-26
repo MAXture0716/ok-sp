@@ -15,12 +15,12 @@ from src import task_registry as registry
 from src.config import build_config
 
 # OK 登记顺序，含高级设置里的单场战斗。
-MANUAL = ['DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'CoffeeTask', 'CoffeeIdleTask',
+MANUAL = ['DailyUnifiedTask', 'CombatTask', 'WeeklyReviewTask', 'TrainingTask', 'CoffeeTask', 'CoffeeIdleTask',
           'VineTask', 'HotelTask', 'BountyTask', 'StreetHuntTask']
 ASSIST = ['CombatAssist', 'AxisTask', 'StoryAssist', 'TravelAssist']
 TOOLS = ['ConnectionCheckTask', 'PreviewTask', 'ScreenReadTask', 'DailyReadTask', 'DailyRoundTask',
          'SignInTask', 'MailReadTask', 'TrainingReadTask', 'DailyInspectionTask', 'EstateTask']
-GROUPS = [('日常', ['DailyUnifiedTask']), ('角色培养', ['TrainingTask', 'HotelTask']),
+GROUPS = [('日常', ['DailyUnifiedTask']), ('角色培养', ['WeeklyReviewTask', 'TrainingTask', 'HotelTask']),
           ('古董币获取', ['CoffeeTask', 'CoffeeIdleTask', 'VineTask', 'StreetHuntTask', 'BountyTask']),
           ('其他任务', ['CombatTask']), ('实时辅助', ASSIST)]
 # 参数、框架单次任务、常驻开关、旧编号从 1 起。空位必须拒绝，不能交给框架按位置启动。
@@ -535,7 +535,7 @@ class PageTests(unittest.TestCase):
                 advanced = [k for _, _, keys, _ in desk.groups(task) for k in keys]
                 self.assertCountEqual(advanced, getattr(task, 'advanced_keys', ()))
         daily = tasks['DailyUnifiedTask']
-        self.assertEqual(daily_order.DEFAULT, ('城市地产', '地产协助', '邮件', '声望奖励', '成就奖励', '自动历练', '每日送礼', '城中漫游/足迹',
+        self.assertEqual(daily_order.DEFAULT, ('城市地产', '地产协助', '邮件', '声望奖励', '成就奖励', '自动重案回顾', '自动历练', '每日送礼', '城中漫游/足迹',
                                                '侦探行令', '希尔伯特旅馆', '咖啡工坊', '速清空闲行程', '红藤秘弈', '自动刷狼人', '自动悬赏'))
         self.assertEqual([k for k in daily_order.DEFAULT if daily.default_config[k]], ['城市地产', '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令'])
         after = desk.after_items(daily)

@@ -391,7 +391,7 @@ class ActionJournal:
 ARCHIVE_DIR_NAME = 'pending-archive'
 _MAX_RECORD_BYTES = 64 * 1024
 _UNREADABLE_STATUS = '记录无法读取'
-_ENERGY = {'training', 'hotel'}
+_ENERGY = {'training', 'hotel', 'weekly_review'}
 # 旧版骑术的未决记录仍占用行程，须允许核对和归档。
 _TRIPS = {COFFEE, 'riding', 'vine', 'street'}
 _SCOPES = {
@@ -400,6 +400,7 @@ _SCOPES = {
     'reputation': '声望奖励', 'achievement': '成就奖励',
     'detective': '侦探行令', 'gift': '每日送礼', 'exploration': '探索开箱', 'street': '自动刷狼人领奖',
     'training': '自动历练', 'hotel': '旅馆宝箱', 'riding': '骑术领奖', 'vine': '红藤秘弈结算领奖',
+    'weekly_review': '重案回顾',
     'hotel_perks': '旅馆会员特权',
     **{kind: '旅馆' + name for kind, name in HOTEL_FREE.items()},
 }
@@ -443,6 +444,7 @@ _ACTION_CHECK = {
     'estate_assist:assist_claim': '地产协助领取：打开地产页，查看协助完成的提示是否已消失、奖励道具是否已到账。',
     'estate_assist:assist_again': '地产协助「一键协助」：打开协助总览，查看原来的地产是否又开始计时。',
     'training:training_reward': '历练领奖：查看精力是否已按标价扣减、历练奖励是否已到账。',
+    'weekly_review:weekly_reward': '重案回顾领奖：查看右上角精力是否已扣减 60、本周奖励是否已到账；不能确认结果时保留记录。',
     'training:training_restart': '历练续战：查看是否已进入下一场、精力是否变化（续战本身不领奖，下一场领奖前会重新核对精力）。',
     'training:energy_potion': '查看稳定剂是否少了一瓶，精力是否增加。',
 }

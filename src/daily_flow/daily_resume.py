@@ -48,6 +48,7 @@ STATE_LABELS = {
 SPENDING_MODULES = {
     'training': 'energy',
     'weekly': 'energy',
+    'weekly_review': 'energy',
     'extra_hotel': 'energy',
     'extra_coffee': 'idle_trip',
     'extra_vine': 'idle_trip',
@@ -409,6 +410,7 @@ _GLOBAL_PENDING = '存在阻止全部自动输入的待核验记录。请先在�
 
 _MODULE_JOURNAL_SCOPE = {
     'weekly': 'weekly',
+    'weekly_review': 'weekly_review',
     'extra_coffee': 'coffee',
     'extra_idle': 'coffee',
     'extra_vine': 'vine',

@@ -50,6 +50,13 @@ _KEY_VK = {"space": 32, "w": 87, "a": 65, "d": 68, "s": 83, "q": 81, "e": 69, "f
 _BUTTON_VK = {"left": 1, "right": 2, "middle": 4, "mouse4": 5, "mouse5": 6, "xbutton1": 5, "xbutton2": 6}
 _MOUSE_NAMES = ("left", "right", "middle", "mouse4", "mouse5", "xbutton1", "xbutton2")
 
+# 周本战后白光扫描：与 LiveInput 同参数、同语义。子会话里每次相对位移都是一次
+# 受控的 agent 调用，仍按同一时钟配速走连续行程，观察线程在位移之间取帧。
+WEEKLY_SCAN_SPEED = 1166.67
+WEEKLY_SCAN_MAX_UNITS = 18000
+WEEKLY_SCAN_START_X = 40
+WEEKLY_SCAN_RECENTER_X = 1880
+
 
 def _norm_key(key):
     if not isinstance(key, str):
@@ -604,6 +611,183 @@ class ChildInputBase:
             if not self._probe(x + units, y).get("point_clear"):
                 raise RuntimeError("子会话转向落点被遮挡，未调整视角")
 
+    def _weekly_cursor_client(self, probe=None):
+        """子会话游戏客户区内的光标位置；读不到就停手。"""
+        probe = self._probe() if probe is None else probe
+        self._require_front(probe)
+        point = probe.get("cursor_client")
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise RuntimeError("周本无法读取子会话游戏客户区内的光标位置，未调整视角")
+        return int(point[0]), int(point[1])
+
+    @one_action
+    def weekly_scan_turn(self, guard, units=600):
+        """周本战后转动视角：约定见 LiveInput.weekly_scan_turn（单位、释放兜底一致）。"""
+        if not supported_size(self.size):
+            raise RuntimeError("周本平滑转向尺寸不明")
+        if not isinstance(units, int) or not units or abs(units) > 900 or units % 20:
+            raise RuntimeError("周本平滑转向步长无效")
+        x, y = self.size[0] // 2, self.size[1] // 2
+        with self._guarded():
+            self.point = None
+            guard()
+            self.check()
+            if self._held_buttons or self._held_keys:
+                raise RuntimeError("子会话已有按键或按钮按住，拒绝周本转向")
+            self.move(x, y)
+            time.sleep(.05)
+            self.point = None
+            cursor = self._weekly_cursor_client()
+            if any(abs(a - b) > 1 for a, b in zip(cursor, (x, y))):
+                raise RuntimeError("周本平滑转向鼠标未回中，未调整视角")
+            guard()
+            self._own_call(self._held_buttons, "right", "mouse_down", key="right", x=-1, y=-1)
+            try:
+                for _ in range(abs(units) // 20):
+                    guard()
+                    self._call("move_relative", dx=20 if units > 0 else -20, dy=0)
+                    time.sleep(.006)
+            finally:
+                self._release_button_locked("right")
+            guard()
+            time.sleep(.12)
+        return "turned"
+
+    @one_action
+    def weekly_scan_for_glow(self, guard, observe, *, max_units=WEEKLY_SCAN_MAX_UNITS):
+        """原地连续转一整圈找白光；约定见 LiveInput.weekly_scan_for_glow。
+
+        子会话的输入线程按同一时钟配速连续发相对位移，每小步前后都核对前台与
+        手动输入；观察线程并行取帧。到达右边界前松开右键、把子会话光标移回
+        起点再按下继续，异常或找到目标时都在 finally 里释放右键。
+        """
+        if not supported_size(self.size):
+            raise RuntimeError("周本连续扫描尺寸不明")
+        if (not callable(observe) or not isinstance(max_units, int)
+                or not 0 < max_units <= WEEKLY_SCAN_MAX_UNITS):
+            raise RuntimeError("周本连续扫描参数无效")
+        w, h = self.size
+        row = h // 2
+        start = (round(WEEKLY_SCAN_START_X * w / 1920), row)
+        recenter_x = round(WEEKLY_SCAN_RECENTER_X * w / 1920)
+        stop_event = threading.Event()
+        state = {"moved": 0}
+        worker_error = [None]
+
+        def near(pos, target):
+            return (isinstance(pos, (list, tuple)) and len(pos) == 2
+                    and all(abs(a - b) <= 1 for a, b in zip(pos, target)))
+
+        def rotate():
+            try:
+                with self._guarded():
+                    self.point = None
+                    guard()
+                    self.check()
+                    if self._held_buttons or self._held_keys:
+                        raise RuntimeError("子会话已有按键或按钮按住，拒绝周本连续扫描")
+                    self.move(*start)
+                    time.sleep(.05)
+                    self.point = None
+                    if not near(self._weekly_cursor_client(), start):
+                        raise RuntimeError("周本连续扫描鼠标未到起点，未调整视角")
+                    guard()
+                    self._own_call(self._held_buttons, "right", "mouse_down", key="right", x=-1, y=-1)
+                    last_emit = time.perf_counter()
+                    while state["moved"] < max_units and not stop_event.is_set():
+                        now = time.perf_counter()
+                        due = int((now - last_emit) * WEEKLY_SCAN_SPEED)
+                        if due < 1:
+                            time.sleep(0)
+                            continue
+                        guard()
+                        if stop_event.is_set():
+                            break
+                        step = min(due, 20, max_units - state["moved"])
+                        self._call("move_relative", dx=step, dy=0)
+                        state["moved"] += step
+                        last_emit += step / WEEKLY_SCAN_SPEED
+                        self.point = None
+                        probe = self._probe()
+                        self._require_front(probe)
+                        cursor = probe.get("cursor_client")
+                        if not isinstance(cursor, (list, tuple)) or len(cursor) != 2:
+                            raise RuntimeError("周本连续扫描无法读取子会话光标，已停止转动")
+                        if cursor[0] >= recenter_x:
+                            # 与 LiveInput 相同：到右边界才松开、归位、再按下继续。
+                            self._release_button_locked("right")
+                            self._call("move", x=start[0], y=start[1])
+                            self.point = None
+                            probe = self._probe()
+                            self._require_front(probe)
+                            if not near(probe.get("cursor_client"), start):
+                                raise RuntimeError("周本连续扫描鼠标回中失败，已停止转动")
+                            guard()
+                            if stop_event.is_set():
+                                break
+                            self._own_call(self._held_buttons, "right", "mouse_down",
+                                           key="right", x=-1, y=-1)
+                    self._release_button_locked("right")
+            except BaseException as exc:  # 原样交回调用线程，含 F10/失焦/输入错误
+                worker_error[0] = exc
+                stop_event.set()
+
+        rotator = threading.Thread(target=rotate, name="ok-sp-weekly-child-scan", daemon=True)
+        rotator.start()
+        point = None
+        observer_error = None
+        try:
+            while rotator.is_alive() and not stop_event.is_set():
+                point = observe()
+                if point is not None:
+                    stop_event.set()
+                    break
+        except BaseException as exc:
+            observer_error = exc
+        finally:
+            stop_event.set()
+            rotator.join(timeout=1.0)
+        if rotator.is_alive():
+            rotator.join(timeout=.5)
+            # 与 LiveInput 的超时兜底一致：先补发一次右键松开，再报告错误。
+            try:
+                self._call("mouse_up", key="right")
+            except Exception:
+                pass
+            self._held_buttons.discard("right")
+            raise RuntimeError("周本连续扫描线程未按时停止，已松开右键")
+        if worker_error[0] is not None:
+            raise worker_error[0]
+        if observer_error is not None:
+            raise observer_error
+        return point
+
+    @one_action
+    def weekly_look_up(self, guard):
+        """周本战后稍抬视角：约定见 LiveInput.weekly_look_up（两次共约 1400 像素）。"""
+        if not supported_size(self.size):
+            raise RuntimeError("周本抬头尺寸不明")
+        w, h = self.size
+        step = round(700 * h / 1080)
+        tol = max(5, round(10 * w / 1920))
+        launch = (w // 2, round(h * .68))
+        with self._guarded():
+            self.point = None
+            for _ in range(2):
+                guard()
+                self.check()
+                self.move(*launch)
+                time.sleep(.05)
+                self.point = None
+                cursor = self._weekly_cursor_client()
+                if any(abs(a - b) > tol for a, b in zip(cursor, launch)):
+                    raise RuntimeError("周本抬头鼠标回中未确认，未调整视角")
+                guard()
+                self._call("move_relative", dx=0, dy=-step)
+                guard()
+                time.sleep(.1)
+        return "looked_up"
+
     @one_action
     def _scroll_once(self, point, guard, *, training=False, ticks=1, still_list=None):
         point = client_point(point, self.size)
@@ -732,13 +916,50 @@ class ChildInputBase:
             allowed = seconds == .12 and release_when is None
         elif keys == ("s",):
             allowed = 0 < seconds <= 1.2 and (release_when is None or callable(release_when))
-        elif keys == ("w",) and release_when is not None:
-            allowed = callable(release_when) and 0 < seconds <= 6.
+        elif keys in (("w",), ("w", "a"), ("w", "d"), ("w", "shift")) and release_when is not None:
+            # 与 LiveInput 相同：周本领奖需要一次持续按住 Shift+W 走到光球（上限 12 秒）。
+            allowed = callable(release_when) and 0 < seconds <= 12.
         else:
             allowed = keys in (("w",), ("w", "a"), ("w", "d"), ("w", "shift")) and 0 < seconds <= .12
         if not allowed:
             raise RuntimeError("不支持的操作")
         self._guarded_activity_keys(keys, seconds, guard, release_when)
+
+    @one_action
+    def activity_tap_during_hold(self, key, guard, *, down_time=.06):
+        """在本模块自己长按期间点按一个独立键；约定见 LiveInput.activity_tap_during_hold。
+
+        普通 activity_keys(('f',)) 会先核对没有手动按键，把本模块仍按着的 W/Shift
+        当成人为输入拒绝。这里只核对前台、手动输入与光标仍在游戏客户区内，
+        并与实机驱动共用同一套按键许可/按下及回收路径，仍逐次执行 guard。
+        """
+        from src.daily_flow.key_runtime import activity_tap_during_hold, check_activity_tap
+        check_activity_tap(key, down_time)
+        key = _norm_key(key)
+        self.point = None
+        guard()
+        self.clickable()
+        activity_tap_during_hold(self._activity_tap_controller, key, guard, down_time=down_time)
+
+    def _activity_tap_controller(self, key):
+        """并发点按的按键许可：与普通 activity_keys 相同的前台/光标检查，交由共用 hold_keys 回收。"""
+        driver = self
+
+        class _Device:
+            def press(self, code):
+                with driver._guarded():
+                    probe = driver._probe()
+                    driver._require_front(probe)
+                    if not probe.get("cursor_inside") or not probe.get("cursor_on_game"):
+                        raise RuntimeError("子会话鼠标不在游戏客户区或位置被遮挡，停止输入。")
+                    if key in driver._held_keys:
+                        raise RuntimeError(f"按键 {key} 已按住，拒绝重复按下")
+                    driver._own_call(driver._held_keys, key, "key_down", key=key)
+
+            def release(self, code):
+                driver._release_key_locked(key)
+
+        return _Device(), key
 
     @one_action
     def _guarded_activity_keys(self, keys, seconds, guard, release_when):

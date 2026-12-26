@@ -38,6 +38,10 @@ _OPERATIONS = {
     'gift': {('gift_buy', 'gift_shop', 'gift_shop_confirm'), ('gift_give', 'gift', 'gift_submit')},
     'training': {('training_reward', 'single', 'training_confirm'), ('training_reward', 'double', 'training_confirm'),
                  ('training_restart', 'result', 'training_retry'), ('energy_potion', 'amount', 'energy_confirm')},
+    # 周本（重案回顾）领奖与历练共用精力账：只有该模块、该页面和目标都匹配才归到
+    # weekly_review 分项，其余未知记录继续留在全局保护，不能借新增分项绕过。
+    'weekly_review': {('weekly_reward', '永恒与瞬息', 'weekly_claim_confirm'),
+                      ('weekly_reward', '告别与焚毁', 'weekly_claim_confirm')},
     'hotel': {('hotel_reward', 'result', '单倍领取'), ('hotel_reward', 'result', '双倍领取')},
     'hotel_perks': {('activate', '会员特权', '激活')},
     'riding': {('riding_reward', 'result', 'riding_claim')},

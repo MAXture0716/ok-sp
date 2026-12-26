@@ -16,7 +16,7 @@ from tests.test_daily_scopes import GIFT, MAIL, Doubt
 from tests.test_pending_records import Fixture
 
 HAS_OK = all(importlib.util.find_spec(name) for name in ('ok', 'numpy', 'PySide6'))
-ESTATE, HELP, LETTER, REP, ACH, TRAIN, PRESENT, ROAM, BADGE = order.DAILY
+ESTATE, HELP, LETTER, REP, ACH, WEEK, TRAIN, PRESENT, ROAM, BADGE = order.DAILY
 
 
 class Step:
@@ -37,8 +37,8 @@ class Step:
 
 
 def steps(log, **more):
-    numbers = dict(estate=10, estate_assist=11, mail=30, reputation=31, achievement=32, training=35, gift=38, roam=40, detective=50)
-    menus = {'mail', 'reputation', 'achievement', 'training', 'roam', 'detective'}  # 真实模块里能从主菜单接着做的
+    numbers = dict(estate=10, estate_assist=11, mail=30, reputation=31, achievement=32, weekly_review=34, training=35, gift=38, roam=40, detective=50)
+    menus = {'mail', 'reputation', 'achievement', 'weekly_review', 'training', 'roam', 'detective'}  # 真实模块里能从主菜单接着做的
     return [Step(name, number, log, menu=name in menus, **more.get(name, {})) for name, number in numbers.items()]
 
 
@@ -84,10 +84,10 @@ class OrderTests(unittest.TestCase):
 
     def test_saved_order_is_completed_and_cleaned(self):
         self.assertEqual(order.arranged({order.KEY: [BADGE, BADGE, '已经没有的项目', ESTATE]}),
-                         [BADGE, ESTATE, HELP, LETTER, REP, ACH, TRAIN, PRESENT, ROAM, *MORE])
+                         [BADGE, ESTATE, HELP, LETTER, REP, ACH, WEEK, TRAIN, PRESENT, ROAM, *MORE])
         # 漏掉的（比如以后新增的）跟在默认顺序里它前面那一项后面
         self.assertEqual(order.arranged({order.KEY: [HELP, LETTER, ESTATE, ROAM, BADGE, PRESENT]}),
-                         [HELP, LETTER, REP, ACH, TRAIN, ESTATE, ROAM, BADGE, PRESENT, *MORE])
+                         [HELP, LETTER, REP, ACH, WEEK, TRAIN, ESTATE, ROAM, BADGE, PRESENT, *MORE])
         for some in permutations(order.DAILY, 3):
             full = order.arranged({order.KEY: list(some)})
             self.assertEqual((sorted(full[:len(order.DAILY)]), full[len(order.DAILY):]), (sorted(order.DAILY), MORE))
@@ -102,7 +102,7 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(saved[order.KEY], [])
 
     def test_modules_run_in_the_saved_order(self):
-        for wanted in (list(reversed(order.DAILY)), [ROAM, ESTATE, BADGE, LETTER, REP, ACH, PRESENT, HELP, TRAIN]):
+        for wanted in (list(reversed(order.DAILY)), [ROAM, ESTATE, BADGE, LETTER, REP, ACH, WEEK, PRESENT, HELP, TRAIN]):
             with self.subTest(wanted=wanted):
                 log, saved = [], config()
                 order.save(saved, wanted)
@@ -115,14 +115,14 @@ class OrderTests(unittest.TestCase):
         log, saved = [], config()
         order.save(saved, [REP, ACH, LETTER, ESTATE, ROAM, BADGE, TRAIN, PRESENT, HELP])
         run(SimpleNamespace(config=saved), order.apply(steps(log), saved))
-        self.assertEqual(dict(log), dict(reputation=True, achievement=True, mail=False, estate=False, roam=True, detective=True, training=False,
-                                         gift=False, estate_assist=False))
+        self.assertEqual(dict(log), dict(reputation=True, achievement=True, weekly_review=True, mail=False, estate=False, roam=True, detective=True,
+                                         training=False, gift=False, estate_assist=False))
 
     def test_disabled_items_are_still_left_out(self):
         log, saved = [], config(**{LETTER: False, HELP: False})
         order.save(saved, reversed(order.DAILY))
         run(SimpleNamespace(config=saved), order.apply(steps(log), saved))
-        self.assertEqual([order.MODULES[name] for name, _ in log], [BADGE, ROAM, PRESENT, TRAIN, ACH, REP, ESTATE])
+        self.assertEqual([order.MODULES[name] for name, _ in log], [BADGE, ROAM, PRESENT, TRAIN, WEEK, ACH, REP, ESTATE])
 
 
 class LockTests(Fixture):
@@ -163,7 +163,8 @@ class ProgressTests(unittest.TestCase):
                         training=dict(status=ModuleStatus.FAILED, note='没有找到入口')))
         now = seen['now']
         self.assertEqual({key: value[0] for key, value in now.items()},
-                         {ESTATE: 'done', LETTER: 'skip', REP: 'done', ACH: 'done', TRAIN: 'fail', PRESENT: 'now', ROAM: 'wait', BADGE: 'wait'})
+                         {ESTATE: 'done', LETTER: 'skip', REP: 'done', ACH: 'done', WEEK: 'done', TRAIN: 'fail', PRESENT: 'now',
+                          ROAM: 'wait', BADGE: 'wait'})
         self.assertEqual(now[ESTATE][1], '已完成')
         self.assertIn('没有新邮件', now[LETTER][1])
         self.assertIn('失败：', now[TRAIN][1])
@@ -177,7 +178,7 @@ class ProgressTests(unittest.TestCase):
         task.running = False
         shown = order.progress(task)
         rows = {key.removeprefix('结果 · '): value for key, value in result_rows(report)}
-        for name in (ESTATE, LETTER, REP, ACH, TRAIN, PRESENT, ROAM, BADGE):
+        for name in (ESTATE, LETTER, REP, ACH, WEEK, TRAIN, PRESENT, ROAM, BADGE):
             self.assertEqual(shown[name][1], rows[name])
         self.assertEqual(shown[ROAM][0], 'fail')
         self.assertNotIn(HELP, shown)
@@ -259,13 +260,13 @@ class DailyTaskTests(unittest.TestCase):
     def test_default_matches_the_real_modules(self):
         from src.tasks import DailyUnifiedTask as entry
         real = [entry.EstateModule, entry.estate_assist.EstateAssistModule, entry.MailModule,
-                entry.ReputationModule, entry.AchievementModule, entry.DailyTraining,
+                entry.ReputationModule, entry.AchievementModule, entry.weekly_plan_runner.WeeklyPlanModule, entry.DailyTraining,
                 entry.gift.GiftModule, entry.RoamModule, entry.DetectiveModule]
         real.sort(key=lambda module: module.order)
         self.assertEqual(tuple(order.MODULES[module.module_id] for module in real), order.DAILY)
         self.assertEqual(entry.training_run.training_options.AUTO, TRAIN)
         for module in real:
-            if module is not entry.DailyTraining:
+            if module is not entry.DailyTraining and module is not entry.weekly_plan_runner.WeeklyPlanModule:
                 self.assertEqual(module.config_key, order.MODULES[module.module_id])
         for key in order.DAILY:
             self.assertIn(key, self.task.default_config)
