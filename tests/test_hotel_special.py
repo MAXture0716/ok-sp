@@ -125,6 +125,11 @@ class FreeSouvenirTests(TestCase):
         self.labels[72,287,365,328] = ('交互后结算本局',)
         walk = ('走向退房离店','checkout_walk')
         self.assertEqual(read(),walk)
+        self.labels[72,287,365,328] = ('交互后结算本局','F')     # 「F 钩索」浮在右边
+        self.assertIsNone(read())
+        self.labels[72,287,231,328] = ('交互后结算本局',)
+        self.assertEqual(read(),walk)
+        self.labels[72,287,365,328] = ('交互后结算本局',)
         self.labels[920,540,970,585] = ('F',)
         self.labels[1050,537,1300,590] = ('领取',)              # 手边是别的东西：接着走，不按 F
         self.assertEqual(read(),walk)

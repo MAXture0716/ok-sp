@@ -1,7 +1,7 @@
 """旅馆特殊页与免费纪念品选择，识别补给商店、宝箱和退房提示。"""
 import re
 
-from src.daily_flow.modules.hotel_door import whole
+from src.daily_flow.modules.hotel_door import objective, whole
 from src.daily_flow.key_vision import button_key, f_prompt
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.ocr import blank_hint
@@ -87,9 +87,13 @@ def summary_exit(frame, task, room=None):
     return None
 
 
-def checkout_prompt(frame, task):
+def _objective(frame, task, text):
     return (getattr(frame, 'shape', ())[:2] == (1080,1920)
-            and ''.join(_read(frame,task,72,287,365,328)) == '交互后结算本局')
+            and bool(objective(lambda *box: ''.join(_read(frame, task, *box)), text)))
+
+
+def checkout_prompt(frame, task):
+    return _objective(frame, task, '交互后结算本局')
 
 
 def checkout_action(frame, task):
@@ -118,8 +122,7 @@ def healed(frame, task):
 
 def event_waiting(frame, task):
     """这间是随机事件，还没开始。"""
-    return (getattr(frame, 'shape', ())[:2] == (1080,1920)
-            and ''.join(_read(frame,task,72,287,365,328)) == '与目标交互后进行随机事件')
+    return _objective(frame, task, '与目标交互后进行随机事件')
 
 
 EVENT_START = '电话开启随机事件', 'f'

@@ -238,6 +238,15 @@ def counter(frame, task):
     return match and tuple(map(int, match.groups()))
 
 
+def objective(read, *texts):
+    """左上角的目标写的是 texts 里哪一句，都不是就返回空。read(左, 上, 右, 下) 读出一块地方的字。
+
+    「F 钩索」会浮在这一行右边，一起读进来就对不上，再只看字本身那么宽。"""
+    line = read(72, 287, 365, 328)
+    return next((text for text in texts if line == text
+                 or text in line and read(72, 287, 84+21*len(text), 328) == text), '')
+
+
 def _prompt_text(text):
     """门标的名字会浮在这一行上，盖住一两个字。只允许连着的三个字以内读错，其余须逐字相同。"""
     head = len(commonprefix((text, PROMPT)))

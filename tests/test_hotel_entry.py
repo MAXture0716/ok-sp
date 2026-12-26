@@ -47,6 +47,12 @@ class HotelEntryTests(unittest.TestCase):
                 self.words.update({key: 'F', (49,111,160,187): '进度1/12', (50,238,370,276): LAYER+'难度III'})
                 self.assertEqual(self.read(), ('第一房开启战斗', 'f') if starts else None)
 
+    def test_start_line_with_the_hook_prompt_floating_beside_it(self):
+        self.words[72,287,365,328] = '与目标交互后开启战斗F'
+        self.assertFalse(entry.start_waiting(self.frame, self.task, False))
+        self.words[72,287,294,328] = '与目标交互后开启战斗'
+        self.assertTrue(entry.start_waiting(self.frame, self.task, False))
+
     def test_lobby_requires_hotel_layer_and_weekly_context(self):
         self.words[(100,29,297,98)] = entry.HOTEL
         self.words[(1115,947,1350,1011)] = LAYER

@@ -6,6 +6,7 @@ from unicodedata import normalize
 from src.daily_flow import battle_mode
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.modules import hotel_difficulty as difficulty
+from src.daily_flow.modules.hotel_door import objective
 from src.daily_flow.key_vision import f_prompt, hud_key
 
 HOTEL = '希尔伯特旅馆'
@@ -22,6 +23,10 @@ TAB_TEXT_WIDTH = 138  # 页签上「希尔伯特旅馆」六个字的宽度
 
 def _text(frame, task, box):
     return ''.join(_read(frame, task, *box))
+
+
+def _start_line(frame, task, lines=START_LINES):
+    return objective(lambda *box: _text(frame, task, box), *lines)
 
 
 def _norm(text):
@@ -315,7 +320,7 @@ def entry_action(frame, task, hit):
             return '进入希尔伯特旅馆', 'f'
         if (re.fullmatch(r'1/[1-9][0-9]*', _text(frame,task,(49,111,160,187)).replace('进度',''))
                 and difficulty.level_in(_text(frame,task,(50,238,370,276)))
-                and _text(frame,task,(72,287,365,328)) in START_LINES):
+                and _start_line(frame, task)):
             return '第一房开启战斗', 'f'
         return None
 
@@ -350,7 +355,7 @@ def outside_run(frame, task, hit):
 def room_start(frame, task):
     """This is not a generic F action; the runtime also binds it to the room counter."""
     if (_text(frame, task, (1050,537,1300,590)) != '开启战斗'
-            or _text(frame, task, (72,287,365,328)) not in START_LINES):
+            or not _start_line(frame, task)):
         return False
     # 红毯上孤立的 F 常被 OCR 丢弃。仅在漏读时用完整交互条补证，冲突键不放行。
     return _prompt_key_f(frame, task, '开启战斗')
@@ -361,7 +366,7 @@ def start_waiting(frame, task, renewed):
 
     左上角只写「开启战斗」时，续订回来的（renewed）才算：从门走进会自己开打的房间，头一秒写的也是这句。"""
     return (getattr(frame, 'shape', ())[:2] == (1080, 1920)
-            and _text(frame, task, (72,287,365,328)) in (START_LINES if renewed else START_LINES[:1])
+            and bool(_start_line(frame, task, START_LINES if renewed else START_LINES[:1]))
             and not _text(frame, task, (913,533,983,599)) and not _text(frame, task, (1050,537,1300,590)))
 
 
