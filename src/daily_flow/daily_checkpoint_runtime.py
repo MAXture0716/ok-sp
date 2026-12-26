@@ -1,0 +1,430 @@
+"""一键日常实际运行时的断点进度落盘器（Part of #376）。
+
+边界与约定：
+- 复用 daily_resume.py（#408）的 from_daily_report / CheckpointStore / BudgetSnapshot / compute_config_digest，
+  不另写预算、脱敏或待核规则，不重复实现任务队列。
+- 纯流程层独立模块，不导入 OK、Qt、pywin32、任务入口或界面代码，与开放中的 #435 / #448 / #449 零冲突。
+- 仅在真正取得执行运行权后才允许写入；未取得运行权、并发重复启动、过期轮次回调和原子写失败绝不覆盖有效旧断点。
+- 与「保存执行报告」开关解耦；绝不落盘原始说明、账号明文、UID、完整配置、截图或本机绝对路径；绝不清除或归档待核记录。
+- 账号、刷新周期或共享预算缺少可靠依据时保持未知状态（不可续跑、阻断消费、不自动恢复输入）。
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from threading import Lock
+from typing import Callable, Iterable
+
+from src.daily_flow import daily_order
+from src.daily_flow.contracts import ModuleResult, ModuleStatus
+from src.daily_flow.daily_resume import (
+    BudgetSnapshot,
+    CheckpointError,
+    CheckpointStore,
+    DEFAULT_CHECKPOINT_PATH,
+    DailyCheckpoint,
+    compute_config_digest,
+    from_daily_report,
+)
+from src.daily_flow.report import DailyReport
+from src.daily_flow.window_retry import INTERRUPTIONS
+
+# 与已合入主线的 src/daily_resume_dialog.py 保持一致的白名单配置摘要键（不含账号、UID、凭据或自由文本）
+DIGEST_OPTION_KEYS = (
+    '自动历练', '历练目标', '日常筹备', '潜质探索', '行装整顿', '手法积累', '重案回顾',
+    '领取倍率', '本轮精力预算（0仅单场）', '预留精力（0不预留）', '体力药上限（每次运行，0不用）',
+    '保存执行报告', '总超时（秒）',
+)
+
+# 待 #435 / #448 合入后统一并入双端摘要的消费授权与共享预算白名单键
+SPENDING_DIGEST_OPTION_KEYS = (
+    '允许消耗精力领奖',
+    '每日送礼', '每天送几个人', '每人送几件', '礼物不够就去买', '先买哪种', '古董币至少留多少', '最多花多少古董币', '不喜欢的也送',
+    '跨任务共享预算', '共享精力上限', '共享精力预留', '共享空闲行程上限', '共享空闲行程预留',
+)
+
+# 追加玩法中影响消费与领取授权的白名单标量键
+EXTRA_SPEND_KEYS = (
+    '领取次数',
+    '消耗模式',
+    '部分领取次数',
+    '刷取次数',
+    '自动领取宝箱奖励',
+    '领奖倍率',
+)
+
+_ACTIVE_RUN_LOCK = Lock()
+_ACTIVE_RUN_TOKEN: object | None = None
+
+
+def checkpoint_path_for(config_file: Path | str | None = None, *, config_folder: Path | str | None = None) -> Path:
+    """根据配置目录或配置文件路径解析同目录断点文件路径（默认 configs/daily-resume.json）。"""
+    if config_folder is not None:
+        return Path(config_folder) / DEFAULT_CHECKPOINT_PATH.name
+    if config_file:
+        return Path(config_file).with_name(DEFAULT_CHECKPOINT_PATH.name)
+    return DEFAULT_CHECKPOINT_PATH
+
+
+def extra_spending_options(daily, config: dict | None) -> dict[str, object]:
+    """只读采集当前已勾选追加玩法的消费/领奖设置白名单标量，不落盘完整配置或自由文本。"""
+    if daily is None or not isinstance(config, dict):
+        return {}
+    executor = getattr(daily, 'executor', None)
+    tasks = getattr(executor, 'onetime_tasks', None) or ()
+    if not tasks:
+        return {}
+    from src.daily_flow import extras  # 局部导入，避免包级循环依赖
+    collected: dict[str, object] = {}
+    for label in extras.chosen(config):
+        mod_id = extras.IDS.get(label)
+        if not mod_id:
+            continue
+        other = extras.task_of(daily, label)
+        other_cfg = getattr(other, 'config', None)
+        if not isinstance(other_cfg, dict):
+            continue
+        for key in EXTRA_SPEND_KEYS:
+            if key not in other_cfg:
+                continue
+            val = other_cfg.get(key)
+            if isinstance(val, (bool, int, float, str, type(None))):
+                collected[f'extra:{mod_id}:{key}'] = val
+    return collected
+
+
+def plan_order_and_digest(
+    config: dict | None,
+    *,
+    daily=None,
+    extra_configs: dict[str, dict] | None = None,
+    fallback_order: Iterable[str] = (),
+    include_spending_keys: bool = False,
+) -> tuple[tuple[str, ...], str]:
+    """按 daily_order.arranged(config) 提取本轮有序模块标识及稳定配置摘要。
+
+    默认键集合与已合入的 daily_resume_dialog.current_order_and_digest 完全一致；
+    include_spending_keys=True 供后续与 #435/#448 双端对齐时纳入消费授权与共享预算键。
+    """
+    if not isinstance(config, dict):
+        ordered = tuple(dict.fromkeys(str(m) for m in fallback_order if m))
+        return ordered, compute_config_digest(ordered)
+
+    arranged_labels = daily_order.arranged(config)
+    label_to_id = {label: mod_id for mod_id, label in daily_order.KEYS.items()}
+    ordered_ids: list[str] = []
+    for label in arranged_labels:
+        mod_id = label_to_id.get(label)
+        if mod_id and config.get(label) is True and mod_id not in ordered_ids:
+            ordered_ids.append(mod_id)
+    for mod_id, label in daily_order.EXTRAS.items():
+        if config.get(label) is True and mod_id not in ordered_ids:
+            ordered_ids.append(mod_id)
+    if not ordered_ids:
+        for mod_id in fallback_order:
+            text = str(mod_id)
+            if text and text not in ordered_ids:
+                ordered_ids.append(text)
+
+    keys = (*DIGEST_OPTION_KEYS, *SPENDING_DIGEST_OPTION_KEYS) if include_spending_keys else DIGEST_OPTION_KEYS
+    options: dict[str, object] = {k: config.get(k) for k in keys if k in config}
+    if include_spending_keys:
+        if extra_configs:
+            for mod_id in sorted(extra_configs.keys()):
+                if mod_id not in ordered_ids:
+                    continue
+                cfg = extra_configs.get(mod_id)
+                if not isinstance(cfg, dict):
+                    continue
+                for key in EXTRA_SPEND_KEYS:
+                    if key in cfg and isinstance(cfg[key], (bool, int, float, str, type(None))):
+                        options[f'extra:{mod_id}:{key}'] = cfg[key]
+        elif daily is not None:
+            options.update(extra_spending_options(daily, config))
+
+    ordered = tuple(ordered_ids)
+    return ordered, compute_config_digest(ordered, options)
+
+
+def stop_reason_for(
+    report: DailyReport | None,
+    *,
+    exc: BaseException | None = None,
+    hard_stop: str | None = None,
+) -> str:
+    """将退出异常、硬停原因或报告状态归类为固定短标识（绝不携带原始异常文本、路径或隐私信息）。"""
+    if exc is not None:
+        name = type(exc).__name__
+        if name == 'FinishedException':
+            return 'exiting'
+        if name == 'TaskDisabledException':
+            return 'task_disabled'
+        return 'interrupted'
+    stop_text = hard_stop if hard_stop is not None else INTERRUPTIONS.hard_stop
+    if stop_text:
+        return 'f10' if 'F10' in str(stop_text).upper() else 'manual_stop'
+    if report is not None:
+        if report.pending:
+            return 'pending_locked'
+        notes = getattr(report, 'notes', None) or ()
+        if any('窗口未恢复' in str(n) or '窗口遮挡或失焦' in str(n) for n in notes):
+            return 'window_not_recovered'
+        if report.overall_status:
+            status = str(report.overall_status)
+            if status in ('completed', 'partial', 'timed_out', 'not_returned', 'failed', 'unconfirmed', 'uncertain',
+                          'not_authorized', 'busy', 'no_work'):
+                return status
+    return 'interrupted'
+
+
+def _snapshot_report(report: DailyReport, extra_modules: Iterable[ModuleResult] = ()) -> DailyReport:
+    """构造供 from_daily_report 使用的最小快照。
+
+    - 不落盘任何模块原始 note（避免 OCR 原文、未标注名字或本机路径进入断点）；
+    - 区分「已点击」与「已核验」：若已产生动作（actions > 0）却零核验（verified_actions <= 0），
+      即使状态为 COMPLETED 也降级为 UNCONFIRMED，绝不记成已完成；
+    - 将 SKIPPED_PENDING 归入待核验态（UNCERTAIN -> pending），与 #448 一致；
+    - 锁文件名只保留基名，不含本机目录路径。
+    """
+    existing_ids = {m.module_id for m in report.modules}
+    sanitized: list[ModuleResult] = []
+    for mod in (*extra_modules, *report.modules):
+        if mod in extra_modules and mod.module_id in existing_ids:
+            continue
+        status = mod.status
+        if status is ModuleStatus.SKIPPED_PENDING:
+            status = ModuleStatus.UNCERTAIN
+        elif status is ModuleStatus.COMPLETED and mod.actions > 0 and mod.verified_actions <= 0:
+            status = ModuleStatus.UNCONFIRMED
+        sanitized.append(replace(mod, status=status, note=''))
+    safe_locks = {}
+    for name in (report.locks or {}):
+        base = Path(str(name)).name
+        if base and base not in ('.', '..'):
+            safe_locks[base] = ''
+    return DailyReport(
+        run_id=report.run_id,
+        started_at=report.started_at,
+        finished_at=report.finished_at,
+        overall_status=report.overall_status,
+        modules=sanitized,
+        action_count=report.action_count,
+        verified_count=report.verified_count,
+        returned_home=report.returned_home,
+        returned_menu=report.returned_menu,
+        pending=report.pending,
+        notes=[],
+        locks=safe_locks,
+    )
+
+
+def _checkpoint_signature(cp: DailyCheckpoint) -> tuple:
+    """不含 saved_at 的业务内容签名，用于避免重复写盘。"""
+    budget = None if cp.budget is None else (
+        cp.budget.enabled,
+        cp.budget.confirmed,
+        cp.budget.energy_used,
+        cp.budget.energy_remaining,
+        cp.budget.idle_trip_used,
+        cp.budget.idle_trip_remaining,
+        cp.budget.locked,
+        cp.budget.source,
+    )
+    items = tuple((i.module_id, i.title, i.state, i.verified_actions, i.remaining_units) for i in cp.items)
+    return (
+        cp.run_id,
+        cp.cycle_key,
+        cp.account_digest,
+        cp.config_digest,
+        cp.order,
+        items,
+        budget,
+        cp.pending_lock_files,
+        cp.stop_reason,
+    )
+
+
+def _extract_partial_remaining(report: DailyReport) -> dict[str, int | None]:
+    """仅当模块结果显式携带非负整数 remaining_units 时才读取；未知保持 None，绝不猜测。"""
+    out: dict[str, int | None] = {}
+    for mod in report.modules:
+        if mod.status is ModuleStatus.PARTIAL:
+            val = getattr(mod, 'remaining_units', None)
+            if type(val) is int and val >= 0:
+                out[mod.module_id] = val
+    return out
+
+
+class RuntimeCheckpointRecorder:
+    """管理一轮一键日常的断点保存生命周期。
+
+    保障：
+    1. 并发重复启动时 try_begin() 返回 False，不触碰旧断点；
+    2. 未取得运行权（activated=False）时拒绝写入，避免 not_authorized / LeaseBusy / 预检待核阻断覆盖有效旧断点；
+    3. 轮次结束或被新轮次替代后拒绝过期回调回写；
+    4. 相同进度签名不重复写盘；
+    5. 写入失败仅上报告警，不抛出破坏主流程，原子写保障不覆盖原有有效旧断点；
+    6. 缺少可靠账号、刷新周期或共享预算依据时保留未知状态，绝不伪造值。
+    """
+
+    def __init__(
+        self,
+        store: CheckpointStore,
+        order: Iterable[str],
+        config_digest: str,
+        *,
+        cycle_key: str = '',
+        account_digest: str = '',
+        budget_supplier: Callable[[], object] | None = None,
+        extra_modules_supplier: Callable[[], Iterable[ModuleResult]] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ):
+        self.store = store
+        self.order = tuple(dict.fromkeys(str(m) for m in order if m))
+        self.config_digest = str(config_digest)
+        self.cycle_key = str(cycle_key or '')
+        self.account_digest = str(account_digest or '')
+        self._budget_supplier = budget_supplier
+        self._extra_modules_supplier = extra_modules_supplier
+        self._on_error = on_error
+        self._token = object()
+        self._owns_run = False
+        self._activated = False
+        self._closed = False
+        self._last_signature: tuple | None = None
+        self.save_count = 0
+
+    @property
+    def activated(self) -> bool:
+        return self._activated
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def try_begin(self) -> bool:
+        """非阻塞获取一键日常轮次权；已有运行中的一键日常时返回 False。"""
+        global _ACTIVE_RUN_TOKEN
+        if self._closed or self._owns_run:
+            return False
+        if not _ACTIVE_RUN_LOCK.acquire(blocking=False):
+            return False
+        self._owns_run = True
+        _ACTIVE_RUN_TOKEN = self._token
+        return True
+
+    def activate(self) -> None:
+        """确认本轮已真正取得执行运行权后，才开放断点写入。"""
+        if self._owns_run and not self._closed and _ACTIVE_RUN_TOKEN is self._token:
+            self._activated = True
+
+    def on_progress(
+        self,
+        report: DailyReport,
+        *,
+        activated: bool = False,
+        stop_reason: str = '',
+        exc: BaseException | None = None,
+    ) -> bool:
+        """供编排器与追加任务调用的进度回调。"""
+        if activated:
+            self.activate()
+        return self.save(report, stop_reason=stop_reason, exc=exc)
+
+    def _current_budget(self) -> BudgetSnapshot:
+        raw = self._budget_supplier() if callable(self._budget_supplier) else None
+        if raw is None:
+            return BudgetSnapshot(enabled=True, confirmed=False, source='unconnected')
+        return BudgetSnapshot.from_shared_budget(raw)
+
+    def save(
+        self,
+        report: DailyReport | None,
+        *,
+        stop_reason: str = '',
+        exc: BaseException | None = None,
+    ) -> bool:
+        """原子保存当前最少必要进度。未授权、已关闭、无变化或保存失败时安全返回 False。"""
+        if (
+            not self._owns_run
+            or self._closed
+            or _ACTIVE_RUN_TOKEN is not self._token
+            or not self._activated
+            or report is None
+            or not self.order
+        ):
+            return False
+        try:
+            extra_mods = tuple(self._extra_modules_supplier()) if callable(self._extra_modules_supplier) else ()
+            snapshot = _snapshot_report(report, extra_modules=extra_mods)
+            reason = stop_reason or stop_reason_for(report, exc=exc)
+            checkpoint = from_daily_report(
+                snapshot,
+                self.order,
+                cycle_key=self.cycle_key,
+                account_digest=self.account_digest,
+                config_digest=self.config_digest,
+                budget=self._current_budget(),
+                partial_remaining=_extract_partial_remaining(report),
+                stop_reason=reason,
+            )
+            sig = _checkpoint_signature(checkpoint)
+            if sig == self._last_signature:
+                return False
+            self.store.save(checkpoint)
+            self._last_signature = sig
+            self.save_count += 1
+            return True
+        except (CheckpointError, OSError, ValueError) as error:
+            if callable(self._on_error):
+                self._on_error(error)
+            return False
+
+    def close(self) -> None:
+        """结束本轮并释放轮次权，此后任何过期回调都不会再回写断点。"""
+        global _ACTIVE_RUN_TOKEN
+        self._closed = True
+        if self._owns_run:
+            self._owns_run = False
+            if _ACTIVE_RUN_TOKEN is self._token:
+                _ACTIVE_RUN_TOKEN = None
+            _ACTIVE_RUN_LOCK.release()
+
+
+def create_recorder_for_task(
+    task,
+    config: dict | None,
+    *,
+    fallback_order: Iterable[str] = (),
+    store: CheckpointStore | None = None,
+    cycle_key: str = '',
+    account_digest: str = '',
+    include_spending_keys: bool = False,
+) -> RuntimeCheckpointRecorder:
+    """按任务配置构造与同配置目录绑定的运行时断点记录器，缺可靠依据时保持未知。"""
+    active_store = store or getattr(task, 'checkpoint_store', None)
+    if active_store is None:
+        cfg_file = getattr(getattr(task, 'config', None), 'config_file', None)
+        active_store = CheckpointStore(checkpoint_path_for(cfg_file))
+    order, digest = plan_order_and_digest(
+        config,
+        daily=task,
+        fallback_order=fallback_order,
+        include_spending_keys=include_spending_keys,
+    )
+
+    def _warn(err: Exception) -> None:
+        log_warning = getattr(task, 'log_warning', None)
+        if callable(log_warning):
+            log_warning(f'断点进度写入失败（已保留原有记录）：{type(err).__name__}', screenshot=False)
+
+    return RuntimeCheckpointRecorder(
+        active_store,
+        order,
+        digest,
+        cycle_key=cycle_key,
+        account_digest=account_digest,
+        budget_supplier=lambda: getattr(task, 'shared_budget', None),
+        extra_modules_supplier=lambda: getattr(task, '_build_skips', ()),
+        on_error=_warn,
+    )
