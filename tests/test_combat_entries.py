@@ -48,7 +48,8 @@ COMMON = ['native', 'lease', 'journal']
 MEMBERS = ['task', 'self.native', 'self.lease', 'self.journal']
 STREET = {'untimed': 'True', 'lost_after': 'FIGHT_LOST'}
 CALLS = {'src/tasks/CombatTask.py': (['self', *COMMON], {}),
-         'src/daily_flow/modules/training_run.py': (['task', *COMMON], {'training': 'True'}),
+         'src/daily_flow/modules/training_run.py': (['task', *COMMON], {
+             'training': 'True', 'watch': 'training_combat_nav.recorder(task)'}),
          'src/daily_flow/modules/hotel.py': (['task', *COMMON], {
              'allow_manual_skills': 'False', 'player': 'hotel_fight.RoomPlayer(boss, task)'}),
          'src/tasks/AssistTask.py': (['self', *COMMON], {**STREET, 'person': 'player'}),
@@ -79,6 +80,9 @@ def call_options(path, task, person):
     if 'player' in options:
         from src.daily_flow.modules.hotel import BossObjective
         names[options['player']] = hotel_fight.RoomPlayer(BossObjective(task), task)
+    if 'watch' in options:
+        from src.daily_flow.modules import training_combat_nav
+        names[options['watch']] = training_combat_nav.recorder(task)
     return {k: names[v] if v in names else ast.literal_eval(v) for k, v in options.items()}
 
 

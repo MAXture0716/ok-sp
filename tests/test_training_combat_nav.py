@@ -349,7 +349,7 @@ class ShadowRecorderTests(unittest.TestCase):
 
 
 class CombatWiringTests(unittest.TestCase):
-    """真实 run_combat 循环 + 模板替身：寻敌只在历练且显式开启时创建，且不改变输入。"""
+    """真实 run_combat 循环 + 模板替身：寻敌只在历练且显式开启时创建，且不改变输入。历练按 training_run 的写法交来 watch。"""
     def setUp(self):
         self.window = SimpleNamespace(hwnd=7)
 
@@ -365,6 +365,8 @@ class CombatWiringTests(unittest.TestCase):
                                        '技能 E': False, '大招 Q': False, **config})
         image = np.full((1080, 1920, 3), 255, np.uint8)
         scene = ['']
+        if 'training' in kwargs:
+            kwargs['watch'] = nav.recorder(task)
         device = SimpleNamespace(press=lambda k: events.append((now[0], 'down', k)),
                                  release=lambda k: events.append((now[0], 'up', k)))
         hold = combat.AttackHold(timer_factory=Mock())

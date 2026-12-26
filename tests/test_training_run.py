@@ -107,7 +107,7 @@ class TrainingRunTest(unittest.TestCase):
                         'reward_prompt': one() if initial == 'single' else two()
                         }[state[0].page]
 
-        def combat(*args, training):
+        def combat(*args, training, watch):
             self.assertTrue(training)
             self.moves.append('combat')
             if outcome == 'switch_rate':

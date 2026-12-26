@@ -235,7 +235,7 @@ class FakeGame:
         self.list_jitter = False    # 抖动只在准备完毕后由用例打开（training_nav.prepare 要求两帧完全相同）
         self.state = Scene('list')
 
-    def combat(self, *args, training):
+    def combat(self, *args, training, watch):
         self.moves.append((self.target, 'combat'))
         self.state = Scene('indirect') if self.indirect_after_combat else Scene('reward_walk')
         return '模拟战斗结束'

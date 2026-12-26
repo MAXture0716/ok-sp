@@ -10,7 +10,7 @@ from src.daily_flow import turn_rate
 from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.frame_gate import FrameGate
-from src.daily_flow.modules import combat, energy_refill, training_targets, training_options
+from src.daily_flow.modules import combat, energy_refill, training_combat_nav, training_targets, training_options
 from src.daily_flow.modules.training_targets import EXERCISE, OFF, TARGET, TARGETS
 from src.daily_flow.modules.training_vision import Scene, _balance, _read
 from src.daily_flow.modules.training_reward_vision import (
@@ -1276,7 +1276,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     if view.page != 'battle':
         raise RuntimeError('未确认限时战斗')
     receipt.entered = True
-    task.info_set('历练', combat.run_combat(task, native, lease, journal, training=True))
+    task.info_set('历练', combat.run_combat(task, native, lease, journal, training=True, watch=training_combat_nav.recorder(task)))
     if not can_pay() or baseline is None:
         return '无入场前精力基线或未授权，战斗已停止，未领取或放弃奖励'
     reward = True

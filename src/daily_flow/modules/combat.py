@@ -936,11 +936,12 @@ class AttackHold:
 
 
 def run_combat(task, native, lease, journal, *, training=False, player=None, allow_manual_skills=True,
-               lost_after=None, untimed=False, person=None, choose_attack=None):
+               lost_after=None, untimed=False, person=None, choose_attack=None, watch=None):
     """只打眼前这一场，不操作战后页面。player：玩法自己的 Player 子类实例，不传就是普通的单场战斗。
 
     untimed、lost_after 只供实时辅助：也接无倒计时战斗；战斗画面消失 lost_after 秒算打完。
-    只有轮到普攻时才调用 choose_attack(frame, state, now)，返回 Attack 或 None（停手）。"""
+    只有轮到普攻时才调用 choose_attack(frame, state, now)，返回 Attack 或 None（停手）。
+    watch(state, now) 每张画面认完后调用，只供记录，不影响出招。"""
     from time import monotonic
     from src.daily_flow.key_runtime import check_key_runtime
     from src.daily_flow.frame_gate import FrameGate
@@ -1012,12 +1013,6 @@ def run_combat(task, native, lease, journal, *, training=False, player=None, all
         last_frame = None  # 主动等待不是取帧变慢：恢复后首帧间隔记 0，从头测量
 
     attack_hold = AttackHold()
-    # 历练寻敌实验：默认关闭；开启也只记录意图，不发送任何输入。其他入口不创建。
-    nav = None
-    if training:
-        from src.daily_flow.modules import training_combat_nav
-        if task.config.get(training_combat_nav.OPTION) is True:
-            nav = training_combat_nav.ShadowRecorder(task)
     previous_frame = None
     last_report = None
     # OK 每比对一次模板就通知界面画框，一帧几十次，会和识别抢时间；打完恢复
@@ -1083,8 +1078,8 @@ def run_combat(task, native, lease, journal, *, training=False, player=None, all
                 task.sleep(.02)
                 continue
             evidence.observe(state, now)
-            if nav is not None:
-                nav.record(state, now)
+            if watch is not None:
+                watch(state, now)
             # 倒计时消失后，目标行还会留约 2 秒。连续两帧读到同样的「10/10」才算打完；
             # 演出、「9/10」和读不出时照旧等待。外层会复核的玩法和实时辅助各有自己的收尾判断。
             counted, full = full, None
