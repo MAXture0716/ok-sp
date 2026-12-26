@@ -232,6 +232,34 @@ class DoorEyesTests(unittest.TestCase):
                 self.setUp('退房离店')
                 self.assertDoors(self.see(view((LEAVE, 868, 344, 9.5), size=size)), ('退房离店', 868, 344))
 
+    def test_low_marks_when_looking_up_across_the_hall(self):
+        """镜头稍微仰起，远处的名字就会落在画面下半边。走近时还要跟得上。"""
+        for size in (*SIZES, (1366, 768), (1280, 720)):
+            for row, kind, y in ((GIFT, '住宿激励', 591), (LEAVE, '退房离店', 552)):
+                with self.subTest(size=size, kind=kind):
+                    self.setUp(kind)
+                    look = self.see(view((row, 1368, y, 13), size=size))
+                    self.assertDoors(look, (kind, 1368, y))
+                    page = view((row, 957, 505, 19), size=size)
+                    self.assertDoors(self.see(page, look.doors[0]), (kind, 957, 505))
+
+    def test_prompt_text_is_not_a_low_mark(self):
+        self.setUp('退房离店')
+        name = LEAVE, 1101, 563, 20, (SWORDS,)
+        look = self.see(view(name, key=548))
+        self.assertTrue(look.prompt)
+        self.assertDoors(look)
+        self.assertDoors(self.see(view(name, (LEAVE, 1368, 552, 13), key=548)), ('退房离店', 1368, 552))
+
+    def test_chest_name_at_the_right_edge_over_a_lamp(self):
+        for size in (*SIZES, (1280, 720)):
+            with self.subTest(size=size):
+                self.setUp('住宿激励')
+                page = view((GIFT, 1847, 228, 35), size=size)
+                lamp = page[204:250, 1770:1810]
+                lamp[:] = np.maximum(lamp, 170)
+                self.assertDoors(self.see(page), ('住宿激励', 1847, 228))
+
     def test_shop_means_the_merchant_and_not_a_door(self):
         self.setUp('补给商店')
         self.assertDoors(self.see(view((SHOP, 1400, 250, 18), (SHOP, 1200, 110, 26))))
