@@ -12,6 +12,7 @@ import secrets
 import time
 
 from src.daily_flow.contracts import ActionPlan
+from src.daily_flow.window_lease import LeaseBusy, acquire_window_lease
 # 只读解析已拆到 journal_parse（#120）。下列原名继续从本模块导出，调用方和导入路径不变。
 from src.daily_flow.journal_parse import (BLOCKER, COFFEE, DAILY, HOTEL_FREE, LEGACY_ESTATE, VINE_SHOP,
                                           BAD_FORMAT as _BAD_FORMAT, CREATED as _CREATED, ID as _ID,
@@ -686,9 +687,8 @@ def archive_pending_record(record: PendingRecord, *, confirmed: bool,
         same_folder = False
     if not same_folder:  # 归档进行中标记按自身目录找原记录，目录不同就无法在中断后判断
         raise PendingArchiveError('记录文件与日常记录不在同一目录，不能在助手内归档；保留原记录。')
-    from src.daily_flow.actions import LeaseBusy, default_lease_manager
     try:
-        lease = (lease_manager or default_lease_manager()).acquire()
+        lease = acquire_window_lease(lease_manager)
     except LeaseBusy as error:
         raise PendingArchiveError('有任务正在操作游戏窗口，请等任务结束后再归档。') from error
     guard = None
