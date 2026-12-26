@@ -1142,8 +1142,8 @@ def run_combat(task, native, lease, journal, *, training=False, player=None, all
                         task.info_set('操作模式', '简化模式已开启')
                     elif mode_note is None and now-fight_began > MODE_WAIT:
                         mode_note = 'off'
-                        task.info_set('操作模式', '这场没有简化模式（对决强敌都这样），不会自动格挡' if state.get('timed')
-                                      else '没看到简化模式，不会自动格挡，请打完后到战斗设置里打开')
+                        task.info_set('操作模式', '格挡、闪避、切人要自己来：这场没有简化模式（对决强敌都这样）' if state.get('timed')
+                                      else '没看到简化模式，不会自动格挡和切人，请打完后到战斗设置里打开')
                 last_seen = last_clock = now
                 if lost:
                     task.info_set('战斗识别', '已恢复')

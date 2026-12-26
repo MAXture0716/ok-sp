@@ -61,7 +61,7 @@ def translate(source, text, level=logging.INFO):
                 _fight.clear()  # 次数变小：已经是另一场
             _fight[name] = count
             return INFO, FIGHT + '，'.join(f'{n} {_fight[n]} 次' for n in _PRESSED.values() if n in _fight)
-        if key == '取帧过慢' or key == '操作模式' and '不会自动格挡' in value:
+        if key == '取帧过慢' or key == '操作模式' and ('不会自动' in value or '要自己来' in value):
             return WARN, f'{key}：{value}'
         if key.endswith('导航'):
             return INFO, f'{key[:-2]}：{value}'
