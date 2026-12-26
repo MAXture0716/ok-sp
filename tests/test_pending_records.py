@@ -3034,7 +3034,7 @@ class RecoveryOffscreenTests(Fixture):
                 self.addCleanup(communicate.notification.disconnect, app._on_notification)
             self.assertEqual([(text, icon) for _w, icon, text, _s in window.pages],
                              [('待核验记录', 'alert'), ('打轴', 'timer'),
-                              ('抽卡总结', 'layers')])
+                              ('抽卡总结', 'layers'), ('路线编辑', 'globe')])
             page = window.pages[0][0]
             self.assertIn('1 笔', page.summary.text())
             # 其他测试可能重新导入过 src.overview：用 preview 实际引用的那份模块。

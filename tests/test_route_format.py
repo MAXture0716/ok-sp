@@ -10,6 +10,7 @@ from src.daily_flow.modules.exploration.geo import MapGrid
 from src.daily_flow.modules.exploration.pack import SUPPORTED_VERSION
 from src.daily_flow.modules.exploration.route import (
     COORD_SYSTEM_MAP_PX,
+    DEFAULT_COORD_VERSION,
     GROUND_FLOOR,
     ROUTE_SCHEMA_VERSION,
     MapResourceRef,
@@ -93,6 +94,7 @@ def _sample_three_segment_route() -> Route:
 
 class RouteFormatTests(unittest.TestCase):
     def test_round_trip_three_segment_backtrack_route_and_coord_alignment(self):
+        self.assertEqual(DEFAULT_COORD_VERSION, SUPPORTED_VERSION)
         route = _sample_three_segment_route()
         self.assertTrue(segment_has_backtrack(route.segments[1]))
         self.assertTrue(route_has_backtrack(route))

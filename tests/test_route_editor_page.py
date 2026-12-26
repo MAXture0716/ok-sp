@@ -186,6 +186,63 @@ class RouteEditorPageTests(unittest.TestCase):
         self.assertFalse(pixmap.isNull())
         self.assertTrue(page.canvas.last_paint_summary['has_start'])
 
+    def test_desktop_entry_works_without_map_resources_or_locator_and_fits_small_window(self):
+        import sys
+        from src.route_editor_page import build_desktop_page
+
+        for mod in ('src.daily_flow.modules.exploration.geo', 'src.daily_flow.modules.exploration.locate',
+                    'src.daily_flow.modules.exploration.pack', 'src.daily_flow.modules.exploration.replay'):
+            sys.modules.pop(mod, None)
+
+        tmp_cfg = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_cfg.cleanup)
+        cfg_dir = Path(tmp_cfg.name)
+
+        # 全新配置目录（无 map_resources、无游戏连接）也能新建、录制、重录、取消、保存并由新实例重新打开
+        page = build_desktop_page(config_folder=cfg_dir)
+        self.addCleanup(page.deleteLater)
+        page.resize(900, 560)  # 最小窗口尺寸验证
+        page.show()
+        self.app.processEvents()
+
+        # 打开离线编辑器不得加载定位四模块
+        for mod in ('src.daily_flow.modules.exploration.geo', 'src.daily_flow.modules.exploration.locate',
+                    'src.daily_flow.modules.exploration.pack', 'src.daily_flow.modules.exploration.replay'):
+            self.assertNotIn(mod, sys.modules)
+
+        self.assertFalse(page.live_record_button.isEnabled())
+        self.assertFalse(page.trial_walk_button.isEnabled())
+        self.assertIn('#188', page.live_record_button.text())
+        self.assertIn('#190', page.trial_walk_button.text())
+        self.assertIn('无需地图定位资源', page.capability_label.text())
+
+        page.name_input.setText('无地图离线三段折返')
+        page.new_button.click()
+        for _ in range(3):
+            page.record_next_button.click()
+        page.segment_list.setCurrentRow(1)
+        page.rerecord_button.click()
+        # 取消一次未提交的断段重录
+        page.begin_rerecord_manual(1)
+        page.feed_recording_fixes(page.scenario.rerecord_mid_disconnected_after)
+        page.cancel_button.click()
+        page.save_button.click()
+        self.app.processEvents()
+
+        saved_files = list((cfg_dir / 'routes').glob('*.json'))
+        self.assertEqual(len(saved_files), 1)
+        self.assertFalse(page.grab().isNull())
+
+        # 新实例重新打开，核对路线内容与断段提示
+        page2 = build_desktop_page(config_folder=cfg_dir)
+        self.addCleanup(page2.deleteLater)
+        page2.open_route_file(saved_files[0].name)
+        self.app.processEvents()
+        self.assertEqual(page2.session.route.name, '无地图离线三段折返')
+        self.assertEqual(len(page2.session.route.segments), 3)
+        self.assertTrue(route_has_backtrack(page2.session.route))
+        self.assertTrue(page2.session.traversable())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -8,7 +8,10 @@
 from dataclasses import replace
 
 TITLE = '路线编辑'
-OFFLINE_NOTICE = '离线编辑模式：仅使用合成定位序列，不发送游戏输入；实时录制与单段试走需待 #188 校准与 #190 跟线就绪后开放。'
+OFFLINE_NOTICE = (
+    '离线编辑模式：无需地图定位资源即可新建、编辑、预览与保存（仅使用合成定位序列，不启动游戏、不连接设备、不发送游戏输入）；'
+    '实时录制需 #188 定位校准、单段试走需 #190 跟线，当前保持禁用。'
+)
 
 SUPPORTED_STOP_ACTIONS = ('waypoint', 'chest_interact', 'pause', 'observe')
 STOP_ACTION_LABELS = {
@@ -115,10 +118,13 @@ def build_page(
     from PySide6.QtCore import QPointF, QRectF, Qt, Signal
     from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen
     from PySide6.QtWidgets import (
+        QBoxLayout,
+        QFrame,
         QHBoxLayout,
         QLineEdit,
         QListWidget,
         QListWidgetItem,
+        QScrollArea,
         QSizePolicy,
         QVBoxLayout,
         QWidget,
@@ -138,7 +144,7 @@ def build_page(
             self.recording_paused_reason = ''
             self.preview_frame = None
             self.last_paint_summary = {}
-            self.setMinimumSize(360, 260)
+            self.setMinimumSize(260, 240)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         def sync(self, route, links=(), selected_segment=-1, recording_points=(), paused_reason='', preview_frame=None):
@@ -353,36 +359,66 @@ def build_page(
             self._next_synth_idx = 0
             self._selected_segment = -1
 
-            root = QVBoxLayout(self)
-            root.setContentsMargins(16, 14, 16, 14)
-            root.setSpacing(10)
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            outer.setSpacing(0)
 
-            head = QHBoxLayout()
+            self.scroll_area = QScrollArea(self)
+            self.scroll_area.setWidgetResizable(True)
+            self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+            self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            outer.addWidget(self.scroll_area)
+
+            content = QWidget()
+            content.setObjectName('scrollContents')
+            self.scroll_area.setWidget(content)
+
+            root = QVBoxLayout(content)
+            root.setContentsMargins(16, 12, 16, 14)
+            root.setSpacing(8)
+
+            def _wrapped(text, role):
+                lbl = Label(text, role, word_wrap=True)
+                lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                return lbl
+
             self.title_label = Label(TITLE, 'title')
-            self.capability_label = Label(OFFLINE_NOTICE, 'caption', word_wrap=True)
-            head.addWidget(self.title_label)
-            head.addWidget(self.capability_label, 1)
-            root.addLayout(head)
+            self.capability_label = _wrapped(OFFLINE_NOTICE, 'caption')
+            root.addWidget(self.title_label)
+            root.addWidget(self.capability_label)
 
-            file_bar = QHBoxLayout()
+            file_row_1 = QHBoxLayout()
+            file_row_1.setSpacing(6)
             self.route_selector = ComboBox()
+            self.route_selector.setMinimumWidth(140)
             self.open_button = Button('打开', variant='secondary', size='small')
             self.reopen_button = Button('重新打开', variant='secondary', size='small')
             self.new_button = Button('新建', variant='primary', size='small')
             self.name_input = QLineEdit()
             self.name_input.setPlaceholderText('路线名称')
             self.name_input.setText('临河区三段折返样例')
+            self.name_input.setMinimumWidth(100)
+            file_row_1.addWidget(self.route_selector)
+            file_row_1.addWidget(self.open_button)
+            file_row_1.addWidget(self.reopen_button)
+            file_row_1.addWidget(self.new_button)
+            file_row_1.addWidget(self.name_input, 1)
+            root.addLayout(file_row_1)
+
+            file_row_2 = QHBoxLayout()
+            file_row_2.setSpacing(6)
             self.save_button = Button('保存', variant='primary', size='small')
             self.save_as_input = QLineEdit()
-            self.save_as_input.setPlaceholderText('另存文件名')
+            self.save_as_input.setPlaceholderText('另存文件名（不含路径）')
+            self.save_as_input.setMinimumWidth(100)
             self.save_as_button = Button('另存', variant='secondary', size='small')
-
-            for widget in (self.route_selector, self.open_button, self.reopen_button, self.new_button,
-                           self.name_input, self.save_button, self.save_as_input, self.save_as_button):
-                file_bar.addWidget(widget)
-            root.addLayout(file_bar)
+            file_row_2.addWidget(self.save_button)
+            file_row_2.addWidget(self.save_as_input, 1)
+            file_row_2.addWidget(self.save_as_button)
+            root.addLayout(file_row_2)
 
             action_bar = QHBoxLayout()
+            action_bar.setSpacing(6)
             self.record_next_button = Button('录制下一段', variant='primary', size='small')
             self.finish_record_button = Button('结束录制', variant='secondary', size='small')
             self.rerecord_button = Button('单段重录', variant='secondary', size='small')
@@ -390,40 +426,54 @@ def build_page(
             self.preview_button = Button('预览', variant='secondary', size='small')
             self.preview_prev_button = Button('上一步', variant='secondary', size='small')
             self.preview_next_button = Button('下一步', variant='secondary', size='small')
-            self.live_record_button = Button('实时录制（待校准）', variant='secondary', size='small')
-            self.live_record_button.setEnabled(False)
-            self.trial_walk_button = Button('单段试走（待 #190）', variant='secondary', size='small')
-            self.trial_walk_button.setEnabled(False)
-
             for widget in (self.record_next_button, self.finish_record_button, self.rerecord_button,
                            self.cancel_button, self.preview_button, self.preview_prev_button,
-                           self.preview_next_button, self.live_record_button, self.trial_walk_button):
+                           self.preview_next_button):
                 action_bar.addWidget(widget)
+            action_bar.addStretch(1)
             root.addLayout(action_bar)
 
-            body = QHBoxLayout()
+            locked_bar = QHBoxLayout()
+            locked_bar.setSpacing(6)
+            self.live_record_button = Button('实时录制（缺 #188 校准）', variant='secondary', size='small')
+            self.live_record_button.setToolTip('缺少 #188 实机小地图定位校准，当前仅支持离线合成录制，不连接游戏。')
+            self.live_record_button.setEnabled(False)
+            self.trial_walk_button = Button('单段试走（缺 #190 跟线）', variant='secondary', size='small')
+            self.trial_walk_button.setToolTip('缺少 #190 单区跟线与实机授权，当前禁止发送任何游戏输入。')
+            self.trial_walk_button.setEnabled(False)
+            locked_bar.addWidget(self.live_record_button)
+            locked_bar.addWidget(self.trial_walk_button)
+            locked_bar.addStretch(1)
+            root.addLayout(locked_bar)
+
+            self._body_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+            self._body_layout.setSpacing(10)
             self.canvas = RouteCanvas(self)
-            body.addWidget(self.canvas, 3)
+            self._body_layout.addWidget(self.canvas, 3)
 
-            side_card = Card(self)
-            side = QVBoxLayout(side_card)
+            self.side_card = Card(self)
+            self.side_card.setMinimumWidth(240)
+            side = QVBoxLayout(self.side_card)
             side.setContentsMargins(12, 10, 12, 10)
-            side.setSpacing(8)
+            side.setSpacing(6)
 
-            self.meta_label = Label('未加载路线', 'secondary', word_wrap=True)
+            self.meta_label = _wrapped('未加载路线', 'secondary')
             side.addWidget(self.meta_label)
 
             side.addWidget(Label('轨迹段与连接状态', 'strong'))
             self.segment_list = QListWidget()
-            self.segment_list.setMaximumHeight(130)
+            self.segment_list.setMinimumHeight(82)
+            self.segment_list.setMaximumHeight(120)
             side.addWidget(self.segment_list)
 
             side.addWidget(Label('停靠点编辑（仅受支持动作）', 'strong'))
             self.stop_list = QListWidget()
-            self.stop_list.setMaximumHeight(110)
+            self.stop_list.setMinimumHeight(68)
+            self.stop_list.setMaximumHeight(96)
             side.addWidget(self.stop_list)
 
             stop_form = QHBoxLayout()
+            stop_form.setSpacing(6)
             self.stop_name_input = QLineEdit()
             self.stop_name_input.setPlaceholderText('停靠点名称')
             self.stop_action_combo = ComboBox([STOP_ACTION_LABELS[a] for a in SUPPORTED_STOP_ACTIONS])
@@ -436,6 +486,7 @@ def build_page(
             side.addWidget(self.stop_note_input)
 
             stop_btns = QHBoxLayout()
+            stop_btns.setSpacing(6)
             self.add_stop_button = Button('添加停靠点', variant='secondary', size='small')
             self.update_stop_button = Button('更新停靠点', variant='secondary', size='small')
             self.delete_stop_button = Button('删除停靠点', variant='secondary', size='small')
@@ -444,13 +495,13 @@ def build_page(
             side.addLayout(stop_btns)
 
             side.addWidget(Label('校验与兼容性诊断', 'strong'))
-            self.diagnostic_label = Label('暂无诊断', 'caption', word_wrap=True)
+            self.diagnostic_label = _wrapped('暂无诊断', 'caption')
             side.addWidget(self.diagnostic_label)
 
-            body.addWidget(side_card, 2)
-            root.addLayout(body, 1)
+            self._body_layout.addWidget(self.side_card, 2)
+            root.addLayout(self._body_layout, 1)
 
-            self.status_label = Label(self.session.last_status, 'secondary', word_wrap=True)
+            self.status_label = _wrapped(self.session.last_status, 'secondary')
             root.addWidget(self.status_label)
 
             self.new_button.clicked.connect(self.create_new_route)
@@ -473,6 +524,18 @@ def build_page(
 
             self.refresh_file_list()
             self.refresh()
+            self._update_responsive_layout()
+
+        def _update_responsive_layout(self):
+            narrow = self.width() > 0 and self.width() < 840
+            direction = QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight
+            if self._body_layout.direction() != direction:
+                self._body_layout.setDirection(direction)
+            self.canvas.setMinimumHeight(230 if narrow else 260)
+
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            self._update_responsive_layout()
 
         def _report_error(self, error: Exception):
             self.status_label.setText(f'操作未完成：{error}')
@@ -825,3 +888,42 @@ def build_page(
             self._sync_canvas()
 
     return RouteEditorPage(parent)
+
+
+def _resolve_routes_dir(config_folder=None):
+    """确定离线自定义路线的本地保存目录，不读取地图资料库，不依赖游戏或设备。"""
+    from pathlib import Path
+
+    if config_folder:
+        return Path(config_folder) / 'routes'
+    try:
+        from ok import og
+        cfg = getattr(og, 'config', None)
+        if isinstance(cfg, dict) and cfg.get('config_folder'):
+            return Path(cfg['config_folder']) / 'routes'
+    except Exception:
+        pass
+    return None
+
+
+def build_desktop_page(*, config_folder=None, parent=None):
+    """桌面主窗口的延迟加载入口（#388）。
+
+    只在用户首次点开「路线编辑」页时构造离线路线会话与合成样例，不启动游戏、不连接设备、
+    不接管键鼠，也不导入任何大世界定位算法（geo/locate/pack/replay）。没有定位资源时仍可完整编辑与保存。
+    """
+    from src.daily_flow.modules.exploration.route import RouteStore
+    from src.daily_flow.modules.exploration.route_recorder import (
+        RouteEditorSession,
+        synthetic_backtrack_scenario,
+    )
+
+    routes_dir = _resolve_routes_dir(config_folder)
+    store = RouteStore(routes_dir)
+    scenario = synthetic_backtrack_scenario()
+    session = RouteEditorSession(
+        store,
+        expected_coord_version=scenario.resource.coord_version,
+        expected_resource_id=scenario.resource.resource_id,
+    )
+    return build_page(session, scenario=scenario, parent=parent)

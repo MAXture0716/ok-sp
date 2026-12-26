@@ -133,3 +133,22 @@ class FirstPaintTests(unittest.TestCase):
             build.assert_not_called()
             self.assertIs(page.page(), page.page())
             build.assert_called_once_with()
+
+    def test_route_editor_waits_for_first_visit_without_loading_locator(self):
+        from PySide6.QtWidgets import QWidget
+        from src.preview import Preview
+        host = Mock()
+        for mod in ('src.daily_flow.modules.exploration.geo', 'src.daily_flow.modules.exploration.locate',
+                    'src.daily_flow.modules.exploration.pack', 'src.daily_flow.modules.exploration.replay'):
+            sys.modules.pop(mod, None)
+        with patch('src.route_editor_page.build_desktop_page', side_effect=QWidget) as build:
+            Preview(None)._add_route_editor_page(host)
+            page = host.add_page.call_args.args[0]
+            self.assertEqual(page.objectName(), 'ok_sp_route_editor')
+            self.assertEqual(host.add_page.call_args.args[2], '路线编辑')
+            build.assert_not_called()
+            for mod in ('src.daily_flow.modules.exploration.geo', 'src.daily_flow.modules.exploration.locate',
+                        'src.daily_flow.modules.exploration.pack', 'src.daily_flow.modules.exploration.replay'):
+                self.assertNotIn(mod, sys.modules)
+            self.assertIs(page.page(), page.page())
+            build.assert_called_once_with()

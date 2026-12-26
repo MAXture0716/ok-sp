@@ -70,6 +70,7 @@ class Preview(QObject):
                 self.pending_watch.page = page
             self._add_axis_page(window)
             self._add_gacha_page(window)
+            self._add_route_editor_page(window)
             if getattr(window, 'plugin_tab', None) is not None:
                 from src.workshop_page import add_workshop
                 add_workshop(window)
@@ -103,6 +104,23 @@ class Preview(QObject):
     def _gacha_page():
         from src.gacha.page import GachaPage
         return GachaPage()
+
+    def _add_route_editor_page(self, window):
+        """路线编辑：离线合成编辑页，第一次点开时才搭页面，不连接游戏、不加载定位算法。"""
+        try:
+            from ok.ui.qt.shell.lazy_page import LazyPage
+            from src.route_editor_page import TITLE
+            page = LazyPage(self._route_editor_page)
+            page.setObjectName('ok_sp_route_editor')
+            window.add_page(page, 'globe', TITLE, 'run')
+        except Exception:  # 编辑页加不上不影响其他任务
+            from ok.util.logger import Logger
+            Logger.get_logger(__name__).exception('路线编辑页没有加载')
+
+    @staticmethod
+    def _route_editor_page():
+        from src.route_editor_page import build_desktop_page
+        return build_desktop_page()
 
     def _on_notification(self, message, title=None, error=False, *_args, **_kwargs):
         """任务因待核验记录报错停止时，转到主线程弹出直达该笔记录的提示（#143）。只读。"""

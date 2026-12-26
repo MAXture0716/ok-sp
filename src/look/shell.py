@@ -13,8 +13,8 @@ from src.look.controls import (CENTER, VEIL, Ink, Menu, behind, blend, draw_swit
                                soft_shadow, solid, symbol, tile, tone)
 from src.look.motion import LEAD, LIGHT, OUT, PAGE, POP, SLIDE, TRAIL, Spring, animations, clock, cut, mix
 
-NAV = (('任务', 'grid'), ('日志', 'log'), ('待核验', 'shield'), ('打轴', 'bars'), ('抽卡', 'star'), ('工坊', 'box'),
-       ('设置', 'gear'), ('更多', 'dots'))
+NAV = (('任务', 'grid'), ('日志', 'log'), ('待核验', 'shield'), ('打轴', 'bars'), ('抽卡', 'star'), ('路线', 'pin'),
+       ('工坊', 'box'), ('设置', 'gear'), ('更多', 'dots'))
 FOOT = '设置', '更多'
 LIST = 270
 SMOOTH = QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform
