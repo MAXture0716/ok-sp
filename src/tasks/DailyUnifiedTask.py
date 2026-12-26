@@ -368,7 +368,9 @@ class DailyUnifiedTask(BaseSPTask):
         if not getattr(self, 'weekly_only', False):
             config.setdefault(WEEKLY_TOGGLE, False)
         # 同一任务实例可能仍在执行。取得轮次权之前不能替换它的预算或重置进度。
-        recorder = create_recorder_for_task(self, config)
+        weekly_only = getattr(self, 'weekly_only', False) is True
+        # 单独运行周本只借用共享轮次权与待核检查，不写一键日常断点。
+        recorder = create_recorder_for_task(self, config, persist=not weekly_only)
         if not recorder.try_begin():
             self.log_warning('已有正在执行的一键日常，跳过重复启动以保护旧断点', screenshot=False)
             return
@@ -381,9 +383,10 @@ class DailyUnifiedTask(BaseSPTask):
                 return
             from src.daily_checkpoint_context import read_bound_identity
             recorder.activate()
-            identity = read_bound_identity(self, recorder.store.path, create=True)
-            recorder.account_digest = identity.account_digest
-            recorder.cycle_key = identity.cycle_key
+            if recorder.persist:
+                identity = read_bound_identity(self, recorder.store.path, create=True)
+                recorder.account_digest = identity.account_digest
+                recorder.cycle_key = identity.cycle_key
 
         def _on_progress(rep, stage, exc=None):
             nonlocal last_report

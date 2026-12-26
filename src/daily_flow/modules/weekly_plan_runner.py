@@ -13,6 +13,9 @@ from src.daily_flow.modules import weekly_review_runner
 from src.daily_flow.modules.weekly_review import WeeklyLedger
 
 
+DAILY_WEEKLY_TOGGLE_KEY = '自动重案回顾'
+
+
 class WeeklyPlanModule:
     module_id = weekly_review_runner.WeeklyReviewModule.module_id
     config_key = weekly_review_runner.INTERACTION_KEY
@@ -40,6 +43,17 @@ class WeeklyPlanModule:
             return None, '周本次数设置在本轮运行中已变化，未再发送输入。'
         return plan, None
 
+    def _claim_authorized(self, task):
+        """领奖前/提交前动态复核：当前入口开关 + 本轮周本计划仍然有效。"""
+        if getattr(task, 'weekly_only', False) is not True:
+            config = getattr(task, 'config', None) or {}
+            if config.get(DAILY_WEEKLY_TOGGLE_KEY) is not True:
+                return False, f'一键日常的「{DAILY_WEEKLY_TOGGLE_KEY}」已关闭'
+        plan, problem = self._current_plan(task)
+        if plan is None:
+            return False, problem or '当前周本计划无效'
+        return True, ''
+
     def run(self, task, lease, gateway, *, keep_menu=False):
         plan, problem = self._current_plan(task)
         if plan is None:
@@ -66,6 +80,9 @@ class WeeklyPlanModule:
                     break
                 single = weekly_review_runner.WeeklyReviewModule(
                     self.ledger, dungeon=dungeon, claim_allowed=True)
+                # 单场执行器在战后领奖前、提交确认前再次调用，按当前入口配置和
+                # 本轮 entries 重核授权；中期改次数/模式/关日常开关立即停手。
+                single.claim_authorizer = self._claim_authorized
                 result = single.run(task, lease, gateway, keep_menu=keep_menu)
                 actions += result.actions
                 verified += result.verified_actions

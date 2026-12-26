@@ -420,6 +420,7 @@ class RuntimeCheckpointRecorder:
         journal_supplier: Callable[[], ActionJournal | None] | None = None,
         extra_modules_supplier: Callable[[], Iterable[ModuleResult]] | None = None,
         on_error: Callable[[Exception], None] | None = None,
+        persist: bool = True,
     ):
         self.store = store
         self.order = tuple(dict.fromkeys(str(m) for m in order if m))
@@ -431,6 +432,9 @@ class RuntimeCheckpointRecorder:
         self._journal_supplier = journal_supplier
         self._extra_modules_supplier = extra_modules_supplier
         self._on_error = on_error
+        # 独立入口（如单独运行重案回顾周本）仍可取得共享轮次权、执行待核预检，
+        # 但不得写入或改动一键日常的 daily-resume.json。
+        self.persist = persist is True
         self._token = object()
         self._owns_run = False
         self._activated = False
@@ -495,6 +499,8 @@ class RuntimeCheckpointRecorder:
     ) -> bool:
         """原子保存当前最少必要进度。未授权、已关闭、无变化或保存失败时安全返回 False。"""
         if (
+            not self.persist
+            or
             not self._owns_run
             or self._closed
             or _ACTIVE_RUN_TOKEN is not self._token
@@ -552,6 +558,7 @@ def create_recorder_for_task(
     cycle_key: str = '',
     account_digest: str = '',
     include_spending_keys: bool = True,
+    persist: bool = True,
 ) -> RuntimeCheckpointRecorder:
     """按任务配置构造与同配置目录绑定的运行时断点记录器，缺可靠依据时保持未知。"""
     active_store = store or getattr(task, 'checkpoint_store', None)
@@ -594,4 +601,5 @@ def create_recorder_for_task(
         journal_supplier=_resolve_journal,
         extra_modules_supplier=lambda: getattr(task, '_build_skips', ()),
         on_error=_warn,
+        persist=persist,
     )

@@ -753,6 +753,34 @@ class WeeklyReviewModule:
         # 旧单目标入口保持 dungeon=None / claim_allowed=None 的原有配置读取方式。
         self.dungeon = dungeon
         self.claim_allowed = claim_allowed
+        # 周本计划在构造本模块后注入：每次领奖前按当前入口配置重核授权与
+        # 本轮计划；返回 (是否允许, 拒绝原因)。旧单场调用无此回调。
+        self.claim_authorizer = None
+
+    def _authorize_claim(self, task, claim_allowed):
+        """返回 (是否允许, 原因, 是否动态入口授权)。"""
+        if claim_allowed is None:
+            value = task.config.get(CLAIM_ALLOW_KEY, False)
+            if value is not True:
+                return False, f'「{CLAIM_ALLOW_KEY}」未开启（{value!r}）', False
+        elif callable(claim_allowed):
+            value = claim_allowed(task)
+            if isinstance(value, tuple):
+                allowed, reason = (value + ('',))[:2]
+            else:
+                allowed, reason = value, ''
+            return allowed is True, str(reason or ''), True
+        elif claim_allowed is not True:
+            return False, f'「{CLAIM_ALLOW_KEY}」未开启（{claim_allowed!r}）', False
+        guard = getattr(self, 'claim_authorizer', None)
+        if callable(guard):
+            value = guard(task)
+            if isinstance(value, tuple):
+                allowed, reason = (value + ('',))[:2]
+            else:
+                allowed, reason = value, ''
+            return allowed is True, str(reason or ''), True
+        return True, '', False
 
     def _result(self, status, note, *, home, actions=0, verified=0):
         return ModuleResult(self.module_id, status, self.title, self.evidence_level,
@@ -783,11 +811,15 @@ class WeeklyReviewModule:
                         '未领奖，需人工核对。')
 
         # ---- 8.2 授权门：不允许消耗精力时，即使之后看到提示也不按 F ----
-        allowed = (task.config.get(CLAIM_ALLOW_KEY, False) if claim_allowed is None
-                   else claim_allowed)
-        if allowed is not True:
+        allowed, denied, dynamic = self._authorize_claim(task, claim_allowed)
+        if not allowed:
+            if dynamic:
+                return stop(ModuleStatus.NOT_AUTHORIZED,
+                            f'已确认战后「历练完成」，但领奖前复核当前入口授权/本轮周本计划未通过：'
+                            f'{denied or "授权已撤销"}；未走向光球、未按 F、未领奖、未写待核记录、'
+                            '未扣费，已停止本次周本。')
             return stop(ModuleStatus.UNCONFIRMED,
-                        f'已确认战后「历练完成」，但「{CLAIM_ALLOW_KEY}」未开启（{allowed!r}）；'
+                        f'已确认战后「历练完成」，但{denied}；'
                         '未走向光球、未按 F、未领奖，需人工核对。')
 
         # ---- 8.3 白光优先：当前视野 → 原地转一圈 → 对准中线 → 再按 W 靠近 ----
@@ -1150,6 +1182,17 @@ class WeeklyReviewModule:
             if not same_shared:
                 return stop(ModuleStatus.UNCONFIRMED,
                             f'领奖面板已确认，但{shared_changed}；未写待核记录、未点击确认，需人工核对。')
+        # ---- 8.7 提交前最后复核：战斗/光球阶段若改了次数、模式或关闭入口，绝不确认 ----
+        allowed, denied, dynamic = self._authorize_claim(task, claim_allowed)
+        if not allowed:
+            if dynamic:
+                return stop(ModuleStatus.NOT_AUTHORIZED,
+                            f'领奖面板已确认（当前精力 {panel.energy}、消耗 {panel.cost}），'
+                            f'但提交前复核当前入口授权/本轮周本计划未通过：'
+                            f'{denied or "授权已撤销"}；未写待核记录、未点击确认、未扣费，'
+                            '已停止本次周本。')
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'领奖面板已确认，但{denied}；未写待核记录、未点击确认，需人工核对。')
         plan_text = (f'重案回顾「{dungeon}」领奖确认：面板当前精力 {panel.energy}/240、'
                      f'消耗 {panel.cost} 精力领取 x1 奖励；点击后须确认面板消失、出现'
                      f'「历练成功／获得」结算页并回到大世界，重新读到精力减少 {CLAIM_COST} '

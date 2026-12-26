@@ -162,7 +162,13 @@ class ActivityTapPhysicalKeyTests(unittest.TestCase):
                     release=lambda code: (active.discard(tap_vk), calls.append(('release', code))))
                 driver._key_controller = lambda code: (device, code)
 
+                owner = threading.current_thread()
+
                 def key_state(vk):
+                    if threading.current_thread() is not owner:
+                        # 其它测试遗留的窗口恢复/F10 轮询线程也会读同一块全局键表，
+                        # 不计入本测试线程的按下前物理键复核断言。
+                        return 0x8000 if vk in active else 0
                     calls.append(('key_state', vk))
                     return 0x8000 if vk in active else 0
 
