@@ -320,6 +320,11 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(moves[2:22], ['hold_skill']*20)
         self.assertEqual(set(moves[23:]), {'attack'})
 
+    def test_heavy_attack_is_told_apart_from_normal_attacks(self):
+        play = Play(axis.parse('队伍: 灰姑娘\n灰姑娘 普攻 1秒, 长按普攻 1.2秒, 普攻 5秒'))
+        moves = [play.next(Seen(1), n/10) for n in range(40)]
+        self.assertEqual(moves, ['attack']*10+['charge']*12+['attack']*18)
+
     def test_attack_until_the_gauge_is_full(self):
         play = Play(axis.parse('队伍: 灰姑娘, 汀思黎\n灰姑娘 普攻到充满\n汀思黎 技能'))
         self.assertEqual([play.next(Seen(1), n/10) for n in range(30)], ['attack']*30)

@@ -52,7 +52,7 @@ class Fight(Sim):
     def play(self, who, key):
         """这个键在游戏里的作用。"""
         self.touched = self.now
-        if key in ('left', 'lmb', 'w'):
+        if key in ('left', 'lmb', 'rmb', 'w'):
             return
         slot, works = self.slot, True
         if key in '1234':
@@ -84,8 +84,8 @@ class Fight(Sim):
         if self.listener is not None:
             item = player_input._Input()
             item.header.device = device
-            if key in ('left', 'lmb'):
-                item.data.mouse.buttons = 1 if down else 2
+            if key in ('left', 'lmb', 'rmb'):
+                item.data.mouse.buttons = (4 if key == 'rmb' else 1) * (1 if down else 2)
             else:
                 item.header.type = 1
                 item.data.keyboard.key, item.data.keyboard.flags = CODES[key], not down
@@ -190,7 +190,7 @@ class Fight(Sim):
 
     def wait_clear(self, guard, **_):
         """和真的一样：玩家按着鼠标或 Shift 时，程序的键先等着。"""
-        while self.mine & {'lmb', 'shift'}:
+        while self.mine & {'lmb', 'rmb', 'shift'}:
             self.advance(self.now+.08)
             guard()
 
@@ -293,7 +293,7 @@ class TakeOverTests(unittest.TestCase):
         self.assertLess(self.check(TWO, ('w', 3., .5), wants=['程序e@1', '程序2@1']).times[1], 5)
 
     def test_one_step_click_or_dodge_does_not_stop_the_program(self):
-        self.assertEqual(Fight(TWO, ('w', 2., .08), ('shift', 3.6, .08), ('lmb', 5.5, .08)).yields, 1)  # 只有最后结束那一次
+        self.assertEqual(Fight(TWO, ('w', 2., .08), ('shift', 3.6, .08), ('rmb', 4.5, .08), ('lmb', 5.5, .08)).yields, 1)  # 只有最后结束那一次
 
     def test_one_press_only_counts_here(self):
         for watch, wants in ((player_input.PlayerInput(), False), (axis_keys.Hands(), True)):  # 前一个是自动战斗用的

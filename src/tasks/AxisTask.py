@@ -2,7 +2,10 @@
 
 「谁来打」选「只提醒，我自己打」时，只看画面和玩家按的键，不发送任何输入。选「程序打」时，有倒计时的战斗由程序照着打，
 化解和闪避仍由战斗循环先处理；玩家一动手程序就让开，箭头改为跟着玩家走，松手后从箭头那里接着打。
-和自动战斗（常驻）同时只开一项。"""
+和自动战斗（常驻）同时只开一项。
+
+游戏的操作模式：「只提醒」不挑。「程序打」看右侧有没有「简化模式」一行：有就按住左键，游戏自己连招；
+没有就是经典模式，按住只出重击，普攻改为连点，而且游戏不给化解、闪避提示，要玩家自己按。"""
 from threading import RLock
 from time import monotonic
 from types import SimpleNamespace
@@ -12,7 +15,7 @@ from src.daily_flow import axis, axis_keys
 from src.daily_flow.axis_follow import Follow
 from src.daily_flow.axis_play import Play, Seen
 from src.daily_flow.journal import ActionJournal
-from src.daily_flow.modules import combat, team_wheel
+from src.daily_flow.modules import combat, fight_icon, team_wheel
 
 WHO = '谁来打'
 SELF, PROGRAM = '只提醒，我自己打', '程序打'
@@ -20,6 +23,8 @@ NO_AXIS = '还没有可用的轴，请先到左侧「打轴」页选一套或新
 SHOWN = 1.8     # 按错、漏步的说明显示这么久
 CHECKS = 3      # 开打后最多核对几次队伍；连续两次对不上才算数
 UNCHECKED = 2.  # 一直看不清队伍、没法核对时，程序最多等这么久就开始打
+TAP = .1        # 经典模式连点左键，两下至少隔这么久
+CLASSIC = '经典模式：化解和闪避要你自己按'
 
 
 def chosen():
@@ -41,8 +46,10 @@ def _lit(state, name):
 
 
 MOVES = {key: combat.Attack(key, '打轴 '+key.upper()) for key in ('1', '2', '3', '4', 'e', 'q', 'shift')}
-MOVES.update(attack=combat.Attack('left', '左键普攻', hold=True),
-             hold_skill=combat.Attack('e', '长按 E', hold=True), idle=None)
+MOVES.update(attack=combat.Attack('left', '左键普攻', hold=combat.KEYS['attack'][1]),
+             tap=combat.Attack('left', '左键普攻', hold=.05),
+             charge=combat.Attack('left', '长按左键', hold=.3),  # 4K 时两眼相隔约 0.16 秒，中间不能松开
+             hold_skill=combat.Attack('e', '长按 E', hold=.3), idle=None)
 
 
 class AxisAssist:
@@ -53,15 +60,17 @@ class AxisAssist:
         self.name = '打轴（实验）'
         self.description = '按你编好的轴打：画面上方显示现在该按什么。可以自己打，也可以让程序打。打开后自动战斗会自动关掉。'
         self.instructions = ('先到左侧「打轴」页选一套轴，进入战斗后提示条自动出现，打完自动收起。'
-                             '「只提醒」不会替你按键；按错时当前那格变红，漏了一步会打叉，箭头跟到你正在打的位置。'
-                             '「程序打」只在有倒计时的战斗里接手。游戏里用「简化模式」，并关掉「进攻辅助」「自动释放大招」'
-                             '「自动释放切人」，免得游戏抢着放。你按切人、技能键或持续操作时它会让开，松手约一秒后接着打。长按 F10 停止。')
+                             '「只提醒」：游戏的操作模式用经典、简化都行。它不会替你按键；按错时当前那格变红，漏了一步会打叉，'
+                             '箭头跟到你正在打的位置。'
+                             '「程序打」：操作模式用简化。用经典也会照着打，但化解、闪避和红圈 F 要你自己按。它只在有倒计时的战斗里接手，'
+                             '你按切人、技能键或持续操作时会让开，松手约一秒后接着打。'
+                             '用简化模式时关掉「进攻辅助」「自动释放大招」「自动释放切人」，免得游戏抢着放。长按 F10 停止。')
         self.trigger_interval = .08
         self._lock = RLock()
         self._follow = self._play = None   # 这一场的进度；两种打法共用
         self._player = self._keys = None
-        self._fighting = self._driving = self._over = False
-        self._seen_at = self._began = -1e9
+        self._fighting = self._driving = self._over = self._simple = self._charging = False
+        self._seen_at = self._began = self._tapped = -1e9
         self._reason, self._checks, self._doubts = '', 0, 0
         self._note = -1e9, ''
         self.arrange_settings()
@@ -74,7 +83,7 @@ class AxisAssist:
         self.config_type[WHO] = {'type': 'drop_down', 'options': [SELF, PROGRAM],
                                  'sub_configs': {PROGRAM: [combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']]}}
         task_settings.arrange(self, [WHO], [combat.FINISH, TIMEOUT],
-                              descriptions={**combat.DESCRIPTIONS, WHO: '两种都显示提示条，用的是同一套轴。'},
+                              descriptions={**combat.DESCRIPTIONS, WHO: '只提醒：经典、简化模式都行；程序打：用简化模式。'},
                               tips=combat.TIPS)
 
     # 看画面 ------------------------------------------------------------
@@ -99,6 +108,8 @@ class AxisAssist:
     def seen(self, frame):
         now = monotonic()
         state = self.watch(frame, now)
+        if state['page'] == 'combat':
+            self._look_mode(frame)
         return (self._play is not None and not self._reason and state['page'] == 'combat' and state['timed']
                 and (self._checks > 1 or now-self._began >= UNCHECKED))
 
@@ -138,7 +149,12 @@ class AxisAssist:
         with self._lock:
             self._follow, self._play = (Follow(found, track), Play(found, track)) if found else (None, None)
         self._fighting, self._began, self._checks, self._doubts, self._note = True, now, 0, 0, (-1e9, '')
+        self._simple = False
         self.info_set('状态', self._reason or f'看到战斗，按「{found.name}」打轴')
+
+    def _look_mode(self, frame):
+        """这一场是不是简化模式。看到过一次就算，那一行偶尔会被闪光盖住。"""
+        self._simple = self._simple or fight_icon.simple_mode(frame)
 
     @staticmethod
     def _slot(frame, found):
@@ -196,6 +212,8 @@ class AxisAssist:
             with self._lock:
                 self._play.fresh(self._follow.give(monotonic()))
                 self._driving = True
+                if not self._simple:
+                    self._note = monotonic(), CLASSIC
             try:
                 result = combat.run_combat(self, native, lease, journal, lost_after=self.lost_after, untimed=True,
                                            person=hands, allow_manual_skills=False, choose_attack=self.act)
@@ -223,6 +241,7 @@ class AxisAssist:
     def act(self, frame, state, now):
         """轮到普攻的这一帧，轴里该做什么。"""
         self._seen_at = now
+        self._look_mode(frame)
         with self._lock:
             play = self._play
             if play is None:  # 开关刚被关掉
@@ -235,6 +254,13 @@ class AxisAssist:
             for note in play.notes[noted:]:
                 self._note = now, note
                 self.info_set('打轴', note)
+        if self._simple:
+            return MOVES['attack' if move == 'charge' else move]
+        charged, self._charging = self._charging, move == 'charge'
+        if move == 'attack':
+            if charged or now-self._tapped < TAP:  # 蓄力打完先松开，再接着点
+                return None
+            self._tapped, move = now, 'tap'
         return MOVES[move]
 
     # 提示条 ------------------------------------------------------------

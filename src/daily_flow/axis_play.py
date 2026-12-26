@@ -33,7 +33,8 @@ class Seen:
 
 
 class Play:
-    """next() 返回 'attack' 按住普攻、'hold_skill' 按住技能、'idle' 松手，或要按一下的键：'1'～'4'、'e'、'q'、'shift'。"""
+    """next() 返回 'attack' 普攻、'charge' 按住左键、'hold_skill' 按住技能、'idle' 松手，
+    或要按一下的键：'1'～'4'、'e'、'q'、'shift'。"""
 
     def __init__(self, axis, track=None):
         self.axis, self.track = axis, track or Track(axis)
@@ -132,7 +133,7 @@ class Play:
                 return 'idle' if now-self.pressed < (JOINED if self._hurry() else SETTLE) else None
             if self.spent >= step.seconds or step.kind == 'gauge' and seen.full:
                 return None
-            return 'idle' if step.kind == 'wait' else 'attack'
+            return {'wait': 'idle', 'charge': 'charge'}.get(step.kind, 'attack')
         kind = 'ultimate' if step.kind == 'ultimate' else 'skill'
         lit = getattr(seen, kind)
         once = kind in USES.get(self.axis.team[self.axis.slot(self.track.n)-1], OTHER).once

@@ -814,7 +814,7 @@ class Attack(NamedTuple):
     """轮到普攻时，调用方指定的按键。长按和左键普攻共用同一个松键计时器。"""
     key: str
     label: str
-    hold: bool = False
+    hold: float = 0  # 按住：没有新画面时最多再按这么多秒；0 表示按一下
 
 
 def send_action(native, flag, guard, *, on_attempt=None):
@@ -836,6 +836,7 @@ class AttackHold:
         self.renew_until = 0
         self.cursor_covered = None
         self.button = 'left'
+        self.seconds = KEYS['attack'][1]
 
     def start(self, native, guard):
         from time import monotonic
@@ -849,7 +850,7 @@ class AttackHold:
                 if self.cursor_covered is not None and self.cursor_covered():
                     self._release_locked()
                     raise CursorCovered('普攻时鼠标所在位置被其他窗口遮挡')
-                self.renew_until = monotonic() + KEYS['attack'][1]
+                self.renew_until = monotonic() + self.seconds
                 return False
             self.renew_until = 0
             controller = _controller(native, guard)
@@ -873,7 +874,7 @@ class AttackHold:
                         except Exception as error:
                             self.error = error
                     self._release_locked(release)
-            timer = self.timer_factory(KEYS['attack'][1], expire, args=())
+            timer = self.timer_factory(self.seconds, expire, args=())
             timer.daemon = True
             self.timer = timer
             self.starting = True
@@ -1193,6 +1194,7 @@ def run_combat(task, native, lease, journal, *, training=False, player=None, all
                         if person is not None and person.take_click():
                             attack_hold.stop()
                         attack_hold.button = button
+                        attack_hold.seconds = action.hold if custom else KEYS['attack'][1]
                         started = attack_hold.start(native, guard)
                     else:
                         send_action(native, action, guard, on_attempt=attempted)
