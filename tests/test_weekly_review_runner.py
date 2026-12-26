@@ -10,7 +10,9 @@ from unittest.mock import Mock, patch
 
 from src.daily_flow.actions import ActionGateway, acquire_window_lease
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
+from src.daily_flow import reward_budget
 from src.daily_flow.journal import ActionJournal, NoPendingJournal
+from src.daily_flow.journal_parse import record_kind
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.report import DailyReport
 from src.daily_flow.window_retry import INTERRUPTIONS
@@ -110,6 +112,8 @@ class _FakeGameCase(TestCase):
             self.game.claim_clicks += 1
             if self.game.claim_closes:
                 self.game.state = 'claimed'
+                if self.game.energy is not None:
+                    self.game.energy -= self.game.cost
         elif action == 'weekly_claim_result_confirm' and state == 'claimed':
             self.game.result_clicks += 1
             if self.game.result_confirms:
@@ -210,6 +214,10 @@ class _FakeGameCase(TestCase):
 
     def _read(self, task, frame, region):
         state = frame.state
+        if state == 'world' and tuple(region) == runner.WORLD_ENERGY_REGION:
+            if self.game.energy is None:
+                return []
+            return [SimpleNamespace(text=f'{self.game.energy}/240', x=.90, y=.055)]
         if state == 'todo' and tuple(region) == runner.CATEGORY_REGION:
             return self._words('重案回顾')
         if state == 'cards' and tuple(region) == runner.CARDS_REGION:
@@ -1069,6 +1077,185 @@ class WeeklyClaimTests(_FakeGameCase):
         self.assertIn('未确认回到大世界', result.note)
         self.assertEqual(self.native.calls[-1], ('click', 'weekly_claim_result_confirm',
                                                 runner.CLAIM_RESULT_CONFIRM_POINT))
+
+
+@skipIf(tr is None, '需要 NumPy')
+class WeeklySharedBudgetTests(_FakeGameCase):
+    """重案回顾领奖接入 #435 共享精力预算：额度、待核锁与核验扣费。"""
+
+    def setUp(self):
+        super().setUp()
+        self.journal = ActionJournal(f'{self.folder.name}/pending.json')
+        self.gateway = ActionGateway(self.task, self.journal)
+        self.task.config['允许消耗精力领奖'] = True
+        self._set_budget(120)
+
+    def _set_budget(self, limit, reserve=0):
+        self.task.config.update({reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: limit,
+                                 reward_budget.ENERGY_RESERVE: reserve})
+        self.task.shared_budget = reward_budget.SharedBudget.start(self.task.config)
+        self.shared = self.task.shared_budget.energy
+
+    def _battle(self):
+        def run_battle(*args, **kwargs):
+            self.game.state = 'victory'
+            return '战斗画面消失，已停止。共操作 3 次'
+        return Mock(side_effect=run_battle)
+
+    def _reset_encounter(self):
+        self.game.glow = (960, 300)
+        self.game.prompt = False
+        self.game.walked = 0.0
+        self.game.during_walk_f = 0
+        self.game.walking = False
+
+    def _run_claim(self):
+        with patch.object(runner.combat, 'run_combat', self._battle()):
+            with acquire_window_lease() as lease:
+                return self.module.run(self.task, lease, self.gateway)
+
+    def test_quota_insufficient_stops_before_click_and_leaves_no_pending(self):
+        self._set_budget(30, 0)
+        result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('共享精力预算不允许本次领奖', result.note)
+        self.assertIn('共享额度剩余 30，不足 60', result.note)
+        self.assertEqual(self.game.claim_clicks, 0)
+        self.assertEqual(self.game.state, 'panel')
+        self.assertFalse(self.journal.has_pending())
+        self.assertIsNone(self.shared.pending)
+        self.assertEqual(self.shared.spent, 0)
+
+    def test_partial_then_interruption_keeps_both_locks_for_following_training(self):
+        self.game.energy = 240
+        first = self._run_claim()
+        self.assertIs(first.status, ModuleStatus.COMPLETED, first.note)
+        self.assertEqual(self.shared.spent, 60)
+        self.assertEqual(self.shared.remaining, 60)
+        self.assertEqual(self.shared.balance, 180)
+        self.assertIsNone(self.shared.pending)
+        self.assertFalse(self.journal.has_pending())
+
+        # 第二场已点击领取但面板不消失：不重试、不扫账，记录与共享预算同时保留待核。
+        self._reset_encounter()
+        self.game.claim_closes = False
+        second = self._run_claim()
+        self.assertIs(second.status, ModuleStatus.UNCERTAIN, second.note)
+        self.assertEqual(self.game.claim_clicks, 2)
+        self.assertEqual(self.shared.spent, 60)
+        self.assertIsNotNone(self.shared.pending)
+        self.assertTrue(self.journal.has_pending())
+        self.assertEqual(record_kind(self.journal._read()), 'weekly_review')
+        self.assertTrue(self.journal.for_module('weekly_review').has_pending())
+
+        # 后续训练检查账本时看到周本待核，不能把剩余额度当可消费，也不能补药加场。
+        self.task.shared_budget.check_records(self.journal)
+        self.assertTrue(self.shared.journal_locked)
+        self.assertEqual(self.shared.available(balance=240, authorized=60), 0)
+        self.assertIn('上笔消费待核验', self.shared.blocked(60, balance=240, authorized=60))
+
+    def test_exact_deduction_uses_confirm_and_regen_uses_charge_receipt(self):
+        self.game.energy = 106
+        exact = self._run_claim()
+        self.assertIs(exact.status, ModuleStatus.COMPLETED, exact.note)
+        self.assertEqual(self.shared.balance, 46)
+        self.assertEqual(self.shared.spent, 60)
+
+        self.game.state = 'world'
+        self.game.energy = 100
+        self.game.claim_closes = True
+        self._reset_encounter()
+        # 面板读 100，结算后自然恢复 1 点应读 41：按固定费用到账回执，不保留估算余额。
+        original_read = self._read
+
+        def regen_read(task, frame, region):
+            if frame.state == 'world' and tuple(region) == runner.WORLD_ENERGY_REGION:
+                return [SimpleNamespace(text='41/240', x=.90, y=.055)] if self.game.claim_clicks >= 2 else original_read(task, frame, region)
+            return original_read(task, frame, region)
+        with patch.object(runner, '_read', side_effect=regen_read):
+            second = self._run_claim()
+        self.assertIs(second.status, ModuleStatus.COMPLETED, second.note)
+        self.assertEqual(self.shared.spent, 120)
+        self.assertIsNone(self.shared.balance)
+        self.assertIsNone(self.shared.pending)
+        self.assertFalse(self.journal.has_pending())
+
+
+
+    def _run_with_world_energy_after_claim(self, observed):
+        """领奖后从大世界右上角读到的精力；None 表示这一帧读不到。"""
+        original_read = self._read
+
+        def fake_read(task, frame, region):
+            if (frame.state == 'world' and tuple(region) == runner.WORLD_ENERGY_REGION
+                    and self.game.claim_clicks >= 1):
+                if observed is None:
+                    return []
+                return [SimpleNamespace(text=f'{observed}/240', x=.90, y=.055)]
+            return original_read(task, frame, region)
+
+        with patch.object(runner, '_read', side_effect=fake_read):
+            return self._run_claim()
+
+    def test_unreadable_panel_energy_writes_no_pending_and_never_clicks(self):
+        self.game.energy = None
+        result = self._run_claim()
+        self.assertIs(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertIn('精力没读清', result.note)
+        self.assertEqual(self.game.claim_clicks, 0)
+        self.assertFalse(self.journal.has_pending())
+        self.assertIsNone(self.shared.pending)
+        self.assertEqual(self.shared.spent, 0)
+        self.assertIsNone(self.shared.balance)
+
+    def test_unreadable_world_energy_after_claim_keeps_pending_without_retry(self):
+        self.game.energy = 240
+        result = self._run_with_world_energy_after_claim(None)
+        self.assertIs(result.status, ModuleStatus.UNCERTAIN, result.note)
+        self.assertIn('未读到符合本次消耗', result.note)
+        self.assertEqual(self.game.claim_clicks, 1)
+        self.assertTrue(self.journal.has_pending())
+        self.assertEqual(record_kind(self.journal._read()), 'weekly_review')
+        self.assertIsNotNone(self.shared.pending)
+        self.assertEqual(self.shared.spent, 0)
+        self.assertIsNone(self.shared.balance)
+
+    def test_world_energy_delta_zero_one_two_are_accepted_and_out_of_range_kept_uncertain(self):
+        for index, (delta, accepted) in enumerate(((0, True), (1, True), (2, True),
+                                                    (-1, False), (3, False), (10, False))):
+            with self.subTest(delta=delta):
+                self.game.state = 'world'
+                self.game.energy = 106
+                self.game.claim_clicks = 0
+                self.game.glow = (960, 300)
+                self.game.prompt = False
+                self.game.walked = 0.0
+                self.game.during_walk_f = 0
+                self.game.walking = False
+                self.journal = ActionJournal(f'{self.folder.name}/pending-delta-{index}.json')
+                self.gateway = ActionGateway(self.task, self.journal)
+                self._set_budget(120, 0)
+                self.ledger = wr.WeeklyLedger(f'{self.folder.name}/weekly-delta-{index}.json')
+                self.module = runner.WeeklyReviewModule(self.ledger)
+                result = self._run_with_world_energy_after_claim(46 + delta)
+                if accepted:
+                    self.assertIs(result.status, ModuleStatus.COMPLETED, result.note)
+                    self.assertEqual(self.shared.spent, 60)
+                    self.assertIsNone(self.shared.pending)
+                    self.assertFalse(self.journal.has_pending())
+                    if delta == 0:
+                        self.assertEqual(self.shared.balance, 46)
+                    else:
+                        self.assertIsNone(self.shared.balance)
+                else:
+                    self.assertIs(result.status, ModuleStatus.UNCERTAIN, result.note)
+                    self.assertIn('未读到符合本次消耗', result.note)
+                    self.assertEqual(self.game.claim_clicks, 1)
+                    self.assertTrue(self.journal.has_pending())
+                    self.assertIsNotNone(self.shared.pending)
+                    self.assertEqual(self.shared.spent, 0)
+                    self.assertEqual(self.shared.remaining, 120)
+                    self.assertIsNone(self.shared.balance)
 
 
 class _RoofFragmentedSkyCase(TestCase):

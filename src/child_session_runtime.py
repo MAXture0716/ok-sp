@@ -931,30 +931,35 @@ class ChildInputBase:
 
         普通 activity_keys(('f',)) 会先核对没有手动按键，把本模块仍按着的 W/Shift
         当成人为输入拒绝。这里只核对前台、手动输入与光标仍在游戏客户区内，
-        用同一套带回收的按键路径按下并松开，仍逐次执行 guard。
+        并与实机驱动共用同一套按键许可/按下及回收路径，仍逐次执行 guard。
         """
-        if key not in ("f", "1", "2", "3") or down_time != .06:
-            raise RuntimeError("不支持的并发活动点按")
+        from src.daily_flow.key_runtime import activity_tap_during_hold, check_activity_tap
+        check_activity_tap(key, down_time)
         key = _norm_key(key)
         self.point = None
         guard()
         self.clickable()
-        with self._guarded():
-            guard()
-            probe = self._probe()
-            self._require_front(probe)
-            if not probe.get("cursor_inside") or not probe.get("cursor_on_game"):
-                raise RuntimeError("子会话鼠标不在游戏客户区或位置被遮挡，停止输入。")
-            if key in self._held_keys:
-                raise RuntimeError(f"按键 {key} 已按住，拒绝重复按下")
-            self._own_call(self._held_keys, key, "key_down", key=key)
-            try:
-                end = time.monotonic() + down_time
-                while time.monotonic() < end:
-                    guard()
-                    time.sleep(min(.005, max(0.0, end - time.monotonic())))
-            finally:
-                self._release_key_locked(key)
+        activity_tap_during_hold(self._activity_tap_controller, key, guard, down_time=down_time)
+
+    def _activity_tap_controller(self, key):
+        """并发点按的按键许可：与普通 activity_keys 相同的前台/光标检查，交由共用 hold_keys 回收。"""
+        driver = self
+
+        class _Device:
+            def press(self, code):
+                with driver._guarded():
+                    probe = driver._probe()
+                    driver._require_front(probe)
+                    if not probe.get("cursor_inside") or not probe.get("cursor_on_game"):
+                        raise RuntimeError("子会话鼠标不在游戏客户区或位置被遮挡，停止输入。")
+                    if key in driver._held_keys:
+                        raise RuntimeError(f"按键 {key} 已按住，拒绝重复按下")
+                    driver._own_call(driver._held_keys, key, "key_down", key=key)
+
+            def release(self, code):
+                driver._release_key_locked(key)
+
+        return _Device(), key
 
     @one_action
     def _guarded_activity_keys(self, keys, seconds, guard, release_when):

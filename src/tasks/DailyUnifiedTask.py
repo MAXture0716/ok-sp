@@ -352,7 +352,8 @@ class DailyUnifiedTask(BaseSPTask):
         config.setdefault('侦探行令', False)
         config.setdefault(gift_plan.ENABLED, False)
         config.setdefault(estate_assist.ENABLED, False)
-        config.setdefault(WEEKLY_TOGGLE, False)
+        if not getattr(self, 'weekly_only', False):
+            config.setdefault(WEEKLY_TOGGLE, False)
         # 同一任务实例可能仍在执行。取得轮次权之前不能替换它的预算或重置进度。
         recorder = create_recorder_for_task(self, config)
         if not recorder.try_begin():

@@ -992,11 +992,8 @@ class LiveInput(PynputInteraction):
         持续按住 W+Shift 时连续点 F 可以先出现领奖面板。这里使用同一套带回收的
         hold_keys，仍逐次执行 guard，但不要求先松开正在用于冲刺的 W/Shift。
         """
-        if key not in ('f', '1', '2', '3') or down_time != .06:
-            raise RuntimeError('不支持的并发活动点按')
-        from src.daily_flow.key_runtime import hold_keys
-        guard()
-        hold_keys(self._key_controller, (key,), down_time, guard)
+        from src.daily_flow.key_runtime import activity_tap_during_hold
+        activity_tap_during_hold(self._key_controller, key, guard, down_time=down_time)
 
     @one_action
     def run(self, keys, seconds, guard, release_when):

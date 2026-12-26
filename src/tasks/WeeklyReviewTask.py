@@ -8,11 +8,13 @@ from src.daily_flow import consumption_plan as consumption
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
 from src.daily_flow.modules import training_run, weekly_plan_runner, weekly_review, weekly_review_runner
 from src.daily_flow.modules.weekly_review_runner import WeeklyReviewModule
-from src.tasks.DailyUnifiedTask import TIMEOUT, DailyUnifiedTask
+from src.tasks.DailyUnifiedTask import TIMEOUT, WEEKLY_TOGGLE, DailyUnifiedTask
 
 
 class WeeklyReviewTask(DailyUnifiedTask):
     """复用一键日常的窗口/超时/异常收尾，只执行重案回顾模块。"""
+
+    weekly_only = True
 
     def __init__(self, *args, **kwargs):
         BaseTask.__init__(self, *args, **kwargs)
@@ -28,6 +30,9 @@ class WeeklyReviewTask(DailyUnifiedTask):
             TIMEOUT: 600,
         })
         consumption_ui.configure_weekly(self)
+        # 手动入口只跑重案回顾，视作已选择该玩法：不把日常的“自动重案回顾”开关带进断点摘要。
+        self.default_config.pop(WEEKLY_TOGGLE, None)
+        self.config_type.pop(WEEKLY_TOGGLE, None)
         self.config_type.update({
             weekly_review_runner.STAGE_KEY: {
                 'type': 'drop_down', 'options': [weekly_review_runner.STAGE, *weekly_review_runner.STAGE_NAMES]},

@@ -226,6 +226,81 @@ class WeeklyReviewTaskEntryTests(unittest.TestCase):
         self.assertIn('未发送输入', result.note)
 
 
+
+class ActivityTapUnificationTests(unittest.TestCase):
+    """大世界与子会话的并发 F 点按共用同一份按键许可、按下与必定回收路径。"""
+
+    def test_shared_helper_releases_even_when_guard_interrupts(self):
+        from src.daily_flow.key_runtime import activity_tap_during_hold
+
+        calls = []
+        held = set()
+
+        class _Device:
+            def press(self, code):
+                held.add(code)
+                calls.append(('press', code))
+
+            def release(self, code):
+                held.discard(code)
+                calls.append(('release', code))
+
+        controller = lambda key: (_Device(), key)
+        count = 0
+
+        def guard():
+            nonlocal count
+            count += 1
+            if count >= 3:
+                raise RuntimeError('停下来')
+            return True
+
+        with self.assertRaisesRegex(RuntimeError, '停下来'):
+            activity_tap_during_hold(controller, 'f', guard)
+        self.assertEqual(calls, [('press', 'f'), ('release', 'f')])
+        self.assertEqual(held, set())
+        for key, down in (('g', .06), ('f', .07), ('f', 0), (None, .06)):
+            with self.assertRaisesRegex(RuntimeError, '不支持的并发活动点按'):
+                activity_tap_during_hold(controller, key, guard, down_time=down)
+
+    def test_estate_and_child_drivers_share_tap_path_and_release_key(self):
+        from contextlib import nullcontext
+        from src.child_session_runtime import ChildInputBase
+        from src.estate_live import LiveInput
+
+        # 实机驱动：通过共享控制器按下/松开并执行 guard。
+        live_calls = []
+        live_device = SimpleNamespace(press=lambda code: live_calls.append(('press', code)),
+                                      release=lambda code: live_calls.append(('release', code)))
+        live = object.__new__(LiveInput)
+        live.acting = False
+        live._key_controller = lambda key: (live_device, key)
+        guard = lambda: live_calls.append(('guard',))
+        LiveInput.activity_tap_during_hold(live, 'f', guard)
+        self.assertEqual([x for x in live_calls if x[0] != 'guard'],
+                         [('press', 'f'), ('release', 'f')])
+        self.assertGreaterEqual(sum(1 for x in live_calls if x == ('guard',)), 2)
+
+        # 子会话驱动：保留前台/光标/重复按下检查，并由同一共用路径回收。
+        child_calls = []
+        held = set()
+        child = object.__new__(ChildInputBase)
+        child.acting = False
+        child.point = None
+        child._held_keys = held
+        child._guarded = lambda: nullcontext()
+        child.clickable = lambda: child_calls.append(('clickable',))
+        child._probe = lambda: {'cursor_inside': True, 'cursor_on_game': True}
+        child._require_front = lambda probe: None
+        child._own_call = lambda keys, name, cmd, **kw: (keys.add(name), child_calls.append((cmd, name)))
+        child._release_key_locked = lambda key: (held.discard(key), child_calls.append(('release', key)))
+        ChildInputBase.activity_tap_during_hold(child, 'f', lambda: child_calls.append(('guard',)))
+        self.assertIn(('key_down', 'f'), child_calls)
+        self.assertIn(('release', 'f'), child_calls)
+        self.assertEqual(held, set())
+        self.assertLess(child_calls.index(('key_down', 'f')), child_calls.index(('release', 'f')))
+
+
 class WeeklyFailureClassificationTests(unittest.TestCase):
     def test_weekly_safe_stop_messages_have_known_causes(self):
         from src.daily_flow.failure import Kind, known_cause

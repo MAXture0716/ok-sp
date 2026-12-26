@@ -7,15 +7,20 @@
 - 编队保持当前选择，不点「快速编队」「调整反应釜」「一键装配」。
 - 战后领奖：combat.run_combat 返回后，只有新帧 OCR 到「历练完成」才继续；按住 W
   靠近光球（持键期间每个新帧读「领取奖励」F 提示区，出现即松开），F 打开面板，
-  核对标题/说明/按钮/消耗 x60/当前精力后可点击「领取奖励」确认。确认点击前写入
-  待核记录（ActionJournal）；点击后先确认面板消失，再识别「历练成功／获得」结算页，
-  点结算页「确认」并等待回到大世界。只有走完这条路径后才清除待核记录、
-  返回 COMPLETED 并允许后续模块继续；任何一步没有证据都保留待核并停止，不重试。
+  核对标题/说明/按钮/消耗 x60/当前精力后可点击「领取奖励」确认。确认真实像素
+  面板时也读取消耗数字和右上角精力，不把“已知 x60”当成未知余额的替代。确认前
+  按 #435 共享精力预算先查授权与预留、写入 ActionJournal 并绑定同一 token；
+  只读取顶栏精力作为本轮判据，不虚构余额。点击后先确认面板消失，再识别
+  「历练成功／获得」结算页，点结算页「确认」并等待回到大世界，读回精力确认
+  本笔正好扣 60（两次读数间自然恢复只容许增加 0–2 点；不精确时按已核验固定
+  费用入共享账）；只有走完这条路径并核验扣费成功后才清除待核记录、返回
+  COMPLETED 并允许后续模块继续；任何一步没有证据都保留待核（含共享预算占用）
+  并停止，不重试。
   实机与离线边界（2026-12-24 复核旧现场 v0.0.33-custom 日志）：实机只走到
   「面板消失、结果页读到『历练成功获得…』」并记待核；从结算页「确认」起的
   落点判定、必要时 Esc、回大世界与清除待核仅有 Fake/离线测试，无实机成功记录。
-  屋顶圆形缺口的兜底对准也从未实机走到按 F；领奖成功只以结算页文字和回大世界
-  为凭，不重新读取精力/本周次数的数值变化。
+  屋顶圆形缺口的兜底对准也从未实机走到按 F；领奖成功以结算页文字、回到大世界
+  并重新读到精力扣减为凭；本周可收取次数仍不在此分支重新读取。
 - 阶段支持「最高已解锁」以及一阶至六阶；选择具体阶段时在详情页点左栏阶段行，
   再用右上标题 OCR 复核。自动一键装配开启、账本异常都在发送任何输入之前停止。
 """
@@ -26,6 +31,7 @@ import re
 from time import monotonic
 
 from src.daily_flow import battle_mode
+from src.daily_flow import reward_budget
 from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.contracts import ActionPlan, EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.frame_gate import FrameGate
@@ -77,9 +83,11 @@ PANEL_DESC_REGION = (530, 340, 1080, 405)
 PANEL_ROW_REGION = (560, 440, 960, 535)
 PANEL_BUTTONS_REGION = (560, 700, 1350, 820)
 PANEL_ENERGY_REGION = (1742, 34, 1841, 83)  # 面板右上角「106/240」
+WORLD_ENERGY_REGION = (1623, 34, 1722, 83)  # 大世界右上角「106/240」，与历练一致
 DIAG_REGION = (420, 160, 1500, 900)  # 确认后只用于把屏幕文字写进待核说明
 CLAIM_ALLOW_KEY = '允许消耗精力领奖'
 CLAIM_COST = 60  # 本版只由离线截图确认了「x1 / 消耗 x60」这一种标价
+CLAIM_ENERGY_REGEN_MAX = 2  # 与历练一致：两次读数之间允许自然恢复的少量增加
 CLAIM_POINT = (1133, 762)  # 面板底部右侧「领取奖励」（1708x961 截图 (1008,678) 换算）
 # 实机：对中 980 后连续 Shift+W 约 6.5 秒才出现 F 提示；2.9 秒在半路就停了。
 # 中途一次走完，不因 960±24 的微小透视漂移松开 W（用户明确要求）。
@@ -651,8 +659,27 @@ def _claim_landing_visual(frame):
     return DETAIL
 
 
+def _claim_panel_readings(task, frame):
+    """读领奖面板上的消耗与右上角当前精力；任一读不到就是 None，不猜。"""
+    row = _compact_text(_joined(task, frame, PANEL_ROW_REGION))
+    match = re.search(r'消耗[^0-9]{0,4}(\d+)[^0-9]{0,4}获取奖励', row)
+    cost = int(match.group(1)) if match else None
+    read = _energy(_read(task, frame, PANEL_ENERGY_REGION), ())
+    energy = read[0] if read else None
+    return energy, cost
+
+
+def _claim_world_energy(task, frame):
+    """领奖回到大世界后重读右上角当前精力；OCR 未读出返回 None。"""
+    try:
+        read = _energy(_read(task, frame, WORLD_ENERGY_REGION), ())
+    except RuntimeError:
+        return None
+    return read[0] if read else None
+
+
 def _claim_panel(task, frame):
-    """领奖面板：纯像素分型为 reward_panel 时才返回；不再读取任何文字或精力数字。"""
+    """领奖面板：真实画面先用纯像素分型，再从已确认的面板读消耗和精力。"""
     if not hasattr(frame, 'astype'):
         # 仅兼容旧单测的非像素假帧；生产截屏不走此分支。
         title = _compact_text(_joined(task, frame, PANEL_TITLE_REGION))
@@ -664,15 +691,17 @@ def _claim_panel(task, frame):
         buttons = _compact_text(_joined(task, frame, PANEL_BUTTONS_REGION))
         if '放弃奖励' not in buttons or '领取奖励' not in buttons:
             return None
-        row = _compact_text(_joined(task, frame, PANEL_ROW_REGION))
-        match = re.search(r'消耗[^0-9]{0,4}(\d+)[^0-9]{0,4}获取奖励', row)
-        cost = int(match.group(1)) if match else None
-        read = _energy(_read(task, frame, PANEL_ENERGY_REGION), ())
-        energy = read[0] if read else None
+        energy, cost = _claim_panel_readings(task, frame)
         return ClaimPanel(energy=energy, cost=cost)
     if _claim_visual_state(frame) != 'reward_panel':
         return None
-    return ClaimPanel(energy=None, cost=None, visually_confirmed=True)
+    try:
+        energy, cost = _claim_panel_readings(task, frame)
+    except RuntimeError:
+        # 点击后等面板消失时 OCR 可能正遇到转场；保持“仍是面板、读数未知”，
+        # 由点击前的数值核对停手，而不会因文字暂淡把面板误判成已消失。
+        energy, cost = None, None
+    return ClaimPanel(energy=energy, cost=cost, visually_confirmed=True)
 
 
 def _claim_exhausted_notice(task, frame):
@@ -739,8 +768,9 @@ class WeeklyReviewModule:
         「确认」这一步，流程记为待核验。从结算页「确认」到回到大世界、清除待核并
         记为已核验，目前只有 Fake/离线测试，尚无实机执行记录。
         只有这个闭环完整成立，才清除本次 pending 并把本次领奖记为已核验；任何
-        一步缺失证据都保留 pending、返回 UNCERTAIN 且不再输入。仍不写周本账本，
-        因为还没有重新读到「本周可收取奖励次数」或精力数值已变化。
+        一步缺失证据都保留 pending、返回 UNCERTAIN 且不再输入。成功路径在回大世界后
+        重读右上角精力并核验本笔 60 精力扣减（共享预算开启时同步入账）；仍不写周本
+        账本，因为还没有重新读到「本周可收取奖励次数」。
         """
         def stop(status, note):
             return self._result(status, note, home=False, actions=actions)
@@ -1076,21 +1106,31 @@ class WeeklyReviewModule:
                         '已按画面特征确认领奖面板（蓝色奖励行＋米色领取按钮，未 OCR）；'
                         '测试保护已开启，未点击「领取奖励」确认，需人工核对。')
 
-        # ---- 8.5 核对面板 ----
-        # 生产截屏走纯像素分型（visually_confirmed=True），不读文字/精力数字。
-        # 下列数值核对只在旧单测的非像素文字假帧分支里执行，保持已有离线用例兼容。
-        if not panel.visually_confirmed:
-            if panel.cost != CLAIM_COST:
+        # ---- 8.5 核对面板：真实画面也必须有实际读到的消耗与当前精力 ----
+        # 纯像素只用来确认这是领奖面板；费用和余额必须来自本帧 OCR，不能用
+        # 本版已知 x60 替代未读出的余额。
+        if panel.cost != CLAIM_COST:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'领奖面板已确认，但精力消耗读数为 {panel.cost}（本版只适配 {CLAIM_COST}）；'
+                        '未点击确认，需人工核对。')
+        if panel.energy is None:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        '领奖面板已确认，但右上角当前精力没读清；未写待核记录、未点击确认，需人工核对。')
+        if panel.energy < CLAIM_COST:
+            return stop(ModuleStatus.UNCONFIRMED,
+                        f'领奖面板显示当前精力 {panel.energy}，不足以消耗 {CLAIM_COST}；'
+                        '未点击确认，需人工核对。')
+        # 共享预算开启时，周本与历练、旅馆等共用能量账；先按当前精力核对
+        # 授权、剩余额度、预留与上笔待核锁，任何一项不允许都不点击。
+        shared = reward_budget.shared_resource(task, 'energy')
+        if shared is not None:
+            blocked = shared.blocked(panel.cost, balance=panel.energy,
+                                     authorized=panel.cost)
+            if blocked:
                 return stop(ModuleStatus.UNCONFIRMED,
-                            f'领奖面板已确认，但精力消耗读数为 {panel.cost}（本版只适配 {CLAIM_COST}）；'
-                            '未点击确认，需人工核对。')
-            if panel.energy is None:
-                return stop(ModuleStatus.UNCONFIRMED,
-                            '领奖面板已确认，但右上角当前精力没读清；未点击确认，需人工核对。')
-            if panel.energy < CLAIM_COST:
-                return stop(ModuleStatus.UNCONFIRMED,
-                            f'领奖面板显示当前精力 {panel.energy}，不足以消耗 {CLAIM_COST}；'
-                            '未点击确认，需人工核对。')
+                            f'领奖面板已确认（当前精力 {panel.energy}、消耗 {panel.cost}），'
+                            f'但共享精力预算不允许本次领奖：{blocked}；'
+                            '未写待核记录、未点击确认，需人工核对。')
 
         # ---- 8.6 点击确认前再读一帧；读数变化就停 ----
         if _claim_panel(task, capture()) != panel:
@@ -1098,19 +1138,41 @@ class WeeklyReviewModule:
                         '点击「领取奖励」确认前复核面板不一致（精力或消耗读数变化）；'
                         '未点击确认，需人工核对。')
 
-        # ---- 8.7 写待核记录 → 点「领取奖励」确认（此刻允许自己这条 pending 存在）----
-        if panel.visually_confirmed:
-            plan_text = (f'重案回顾「{dungeon}」领奖确认：纯画面特征已确认领奖面板'
-                         f'（蓝色奖励选择行＋米色领取奖励按钮，未OCR）；点击后须以画面确认'
-                         f'面板消失、出现「历练成功」结算页并回到大世界；按本版已知规则'
-                         f'领奖消耗 {CLAIM_COST} 精力，需人工核对到账')
-        else:
-            plan_text = (f'重案回顾「{dungeon}」领奖确认：面板当前精力 {panel.energy}/240、'
-                         f'消耗 {panel.cost} 精力领取 x1 奖励；点击后须核对精力是否减少 '
-                         f'{CLAIM_COST}、本周可收取次数是否减少、是否回到大世界')
-        plan = ActionPlan('weekly_review', 'weekly_reward', 'weekly_claim_confirm', dungeon,
+        # ---- 8.7 写待核记录 → 绑定共享预算 → 点「领取奖励」确认 ----
+        if shared is not None:
+            try:
+                same_shared = reward_budget.shared_resource(task, 'energy') is shared
+            except RuntimeError as error:
+                same_shared = False
+                shared_changed = str(error)
+            else:
+                shared_changed = '共享精力预算归属已变化'
+            if not same_shared:
+                return stop(ModuleStatus.UNCONFIRMED,
+                            f'领奖面板已确认，但{shared_changed}；未写待核记录、未点击确认，需人工核对。')
+        plan_text = (f'重案回顾「{dungeon}」领奖确认：面板当前精力 {panel.energy}/240、'
+                     f'消耗 {panel.cost} 精力领取 x1 奖励；点击后须确认面板消失、出现'
+                     f'「历练成功／获得」结算页并回到大世界，重新读到精力减少 {CLAIM_COST} '
+                     f'后才核验扣费')
+        # ActionPlan 字段顺序为 (module, action, expected_page, target_key)：页面是
+        # 当前周本难度，目标是领奖确认按钮。待核记录只在这三者都匹配时归入周本分项。
+        plan = ActionPlan('weekly_review', 'weekly_reward', dungeon, 'weekly_claim_confirm',
                           plan_text, mutating=True)
         token = gateway.journal.begin(plan)
+        if shared is not None:
+            if not shared.begin(token, panel.cost, balance=panel.energy,
+                                authorized=panel.cost):
+                try:
+                    withdrawn = gateway.journal.withdraw_unsent(token)
+                except Exception:
+                    withdrawn = False
+                if withdrawn:
+                    return stop(ModuleStatus.UNCONFIRMED,
+                                '领奖面板已确认，但共享精力预算在核对后额度不足或不可用；'
+                                '已撤销未发出的待核记录，未点击确认，需人工核对。')
+                return stop(ModuleStatus.UNCERTAIN,
+                            '领奖面板已确认，但共享精力预算未能建立，且未发出的待核记录无法撤销；'
+                            '未点击确认，需人工保留记录并核对。')
         try:
             guard_inflight()
             native.click_client('weekly_claim_confirm', CLAIM_POINT, guard_inflight)
@@ -1182,14 +1244,77 @@ class WeeklyReviewModule:
                 return stop(ModuleStatus.UNCERTAIN,
                             '已点击领奖成功页「确认」并在周本难度选择界面按 Esc，但未确认回到大世界；'
                             '不重试、未发送其他输入，已保留待核验记录，需人工核对。')
-        gateway.journal.confirm(
-            token, '面板消失后识别到「历练成功／获得」并点击「确认」，回到周本难度界面后按 Esc，'
-                   '已确认回到大世界')
+        # ---- 8.10 回到大世界后重读右上角精力，核验本笔实际扣费 ----
+        # 只有「领奖前读数 - 标价 60」与回到大世界后的读数吻合才算出账成功；
+        # 两次读数间允许自然恢复 0–2 点（与历练一致），恢复大于 0 或读数缺失时
+        # 不能拿估算的精确余额入账，缺失/异常一律保留待核并停止，不重试。
+        expected_after = panel.energy - panel.cost
+        last_energy = [None]
+
+        def read_world_energy():
+            value = _claim_world_energy(task, capture_inflight())
+            last_energy[0] = value
+            return value
+
+        def energy_verified(value):
+            return (isinstance(value, int)
+                    and 0 <= value - expected_after <= CLAIM_ENERGY_REGEN_MAX)
+
+        post_energy = _wait_for(task, read_world_energy, energy_verified,
+                                limit=CLAIM_RETURN_WORLD_FRAMES)
+        if post_energy is None:
+            last = last_energy[0]
+            observed = f'最后读到精力 {last}' if isinstance(last, int) else '未能从右上角读到精力数字'
+            gateway.journal.mark_uncertain(
+                token, f'已点击领奖并确认回到大世界，但未核验精力扣减（领奖前 {panel.energy}、'
+                       f'消耗 {panel.cost}，{observed}）；不重试，请人工核对精力是否已扣减')
+            return stop(ModuleStatus.UNCERTAIN,
+                        f'已确认回到大世界，但未读到符合本次消耗 {panel.cost} 的精力扣减'
+                        f'（领奖前 {panel.energy}，{observed}）；不重试、未发送其他输入，'
+                        '已保留待核验记录，需人工核对精力与奖励到账。')
+
+        if shared is not None:
+            try:
+                same_shared = reward_budget.shared_resource(task, 'energy') is shared
+            except RuntimeError as error:
+                same_shared = False
+                shared_changed = str(error)
+            else:
+                shared_changed = '共享精力预算归属已变化'
+            if not same_shared:
+                gateway.journal.mark_uncertain(
+                    token, f'已点击领奖并确认回到大世界、读到精力变化，但{shared_changed}；'
+                           '不重试，请人工核对共享精力预算与奖励到账')
+                return stop(ModuleStatus.UNCERTAIN,
+                            f'已点击领奖并回到大世界，但{shared_changed}；'
+                            '不重试、未发送其他输入，已保留待核验记录，需人工核对。')
+            if post_energy == expected_after:
+                charged = shared.confirm(token, balance=post_energy, verified=True)
+            else:
+                # 两次读数间自然恢复 1–2 点：余额不再精确等于扣除后的值，
+                # 按已核对固定费用和到账证据入账，不保留估算余额。
+                charged = shared.confirm_charge(token, panel.cost, verified=True)
+            if not charged:
+                gateway.journal.mark_uncertain(
+                    token, f'已点击领奖并确认回到大世界，精力由 {panel.energy} 变为 {post_energy}，'
+                           '但共享精力预算扣费未能核验；不重试，请人工核对共享预算与奖励到账')
+                return stop(ModuleStatus.UNCERTAIN,
+                            '已点击领奖并确认回到大世界且读到精力变化，但共享精力预算扣费未能核验；'
+                            '不重试、未发送其他输入，已保留待核验记录，需人工核对。')
+
+        evidence = ('面板消失后识别到「历练成功／获得」并点击「确认」，回到周本难度界面后按 Esc，'
+                    f'已确认回到大世界且右上角精力由 {panel.energy} 变为 {post_energy}'
+                    f'（核对消耗 {panel.cost}）')
+        gateway.journal.confirm(token, evidence)
+        shared_note = ''
+        if shared is not None:
+            shared_note = (f'；共享精力预算已核验本笔扣费 {panel.cost}'
+                           f'（累计已核验 {shared.spent}、剩余额度 {shared.remaining}）')
         return self._result(
             ModuleStatus.COMPLETED,
             f'已领取周本奖励并确认返回大世界（面板点击前精力 {panel.energy}、'
-            f'消耗 {panel.cost}；已识别「历练成功／获得」并点击「确认」，'
-            f'回到周本难度界面后按 Esc 返回大世界）。',
+            f'消耗 {panel.cost}，回到大世界后读到精力 {post_energy}{shared_note}；'
+            f'已识别「历练成功／获得」并点击「确认」，回到周本难度界面后按 Esc 返回大世界）。',
             home=True, actions=actions, verified=actions)
 
     def run(self, task, lease, gateway, *, keep_menu=False):

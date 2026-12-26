@@ -18,6 +18,23 @@ def one_action(method):
     return run
 
 
+TAP_DURING_HOLD_KEYS = ("f", "1", "2", "3")
+TAP_DURING_HOLD_SECONDS = .06
+
+
+def check_activity_tap(key, down_time=.06):
+    """长按 W+Shift 期间点按的并发键约定（大世界与子会话驱动共用）。"""
+    if key not in TAP_DURING_HOLD_KEYS or down_time != TAP_DURING_HOLD_SECONDS:
+        raise RuntimeError("不支持的并发活动点按")
+
+
+def activity_tap_during_hold(controller, key, guard, *, down_time=.06):
+    """自己在长按期间点按一个独立键：共用按键许可并逐次 guard，按下后必定回收。"""
+    check_activity_tap(key, down_time)
+    guard()
+    hold_keys(controller, (key,), down_time, guard)
+
+
 def hold_keys(controller, keys, seconds, guard, release_when=None):
     # 释放不要求窗口仍在前台。某一键释放异常也要继续释放其余键。
     with ExitStack() as held:
