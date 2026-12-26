@@ -1,5 +1,6 @@
 """#42 一键日常逐项结果展示：合成测试，不连接游戏。"""
 import importlib.util
+from contextlib import ExitStack
 from pathlib import Path
 import sys
 from threading import Event
@@ -177,6 +178,7 @@ class PreviousPendingTests(unittest.TestCase):
 def load_task():
     """用替身 OK 导入 DailyUnifiedTask。executor 与真实 BaseTask 一样是只读属性，info_set 写 info 字典。"""
     import src
+    from src import tasks
 
     class Base:
         def __init__(self):
@@ -197,7 +199,16 @@ def load_task():
     errors.FinishedException = type('FinishedException', (Exception,), {})
     errors.TaskDisabledException = type('TaskDisabledException', (Exception,), {})
     kit.icon = lambda name: name
-    with patch.dict(sys.modules, {'ok': ok, 'ok.ui.qt.kit': kit, 'ok.task.exceptions': errors}):
+    stubs = {'ok': ok, 'ok.ui.qt.kit': kit, 'ok.task.exceptions': errors}
+    with ExitStack() as cleanup:
+        # 只还原被替换的模块，保留导入期间首次加载的真实依赖。导入基类还会写父包属性。
+        for key in (*stubs, 'src.tasks.BaseSPTask'):
+            if key in sys.modules:
+                cleanup.callback(sys.modules.__setitem__, key, sys.modules[key])
+            else:
+                cleanup.callback(sys.modules.pop, key, None)
+        cleanup.enter_context(patch.object(tasks, 'BaseSPTask', None, create=True))
+        sys.modules.update(stubs)
         sys.modules.pop('src.tasks.BaseSPTask', None)
         file = Path(src.__file__).parent / 'tasks' / 'DailyUnifiedTask.py'
         spec = importlib.util.spec_from_file_location('test_daily_result_view_entry', file)
