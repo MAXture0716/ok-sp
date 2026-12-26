@@ -123,7 +123,7 @@ def configure_weekly(task):
     for key in cp.WEEK_COUNT_KEYS.values():
         task.config_type[key] = {'min': 0, 'max': cp.WEEKLY_MAX_COUNT, 'step': 1}
     task.config_type[cp.WEEK_PREVIEW_KEY] = {
-        'type': 'button', 'buttons': weekly_preview_buttons(task)}
+        'type': 'button', 'buttons': weekly_preview_buttons(task), 'hidden': True}
     if hasattr(task, 'config_description'):
         task.config_description.update({
             cp.WEEK_MODE_KEY: f'每周最多 {cp.WEEKLY_MAX_COUNT} 次，两项合计不能超过；填 0 表示不打对应周本。',
