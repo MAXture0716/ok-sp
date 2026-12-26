@@ -5,33 +5,10 @@ from math import isfinite
 from src.daily import Word, words_from_boxes
 from src.daily_flow.actions import check_task_runtime, input_enabled
 from src.daily_flow.template_match import Feature, unique_hit, valid_point
-
-HOME, MENU, EVENTS, SIGN, MAIL, OVERLAY, UNKNOWN = (
-    'reward_home', 'reward_menu', 'reward_events', 'reward_sign',
-    'reward_mail', 'reward_overlay', 'reward_unknown')
-ESC = 'reward_esc'
-CLOSE = 'reward_close_overlay'
-LOCKED = 'locked'
-OBSERVE_SIGNIN = 'signin_observe'
-SINGLE_CLAIM_MANUAL_DISMISS = 'signin_single_claim_manual_dismiss'
-FULL = 'full'
-PC = 'cn_pc_16'
-ROAM = 'reward_roam'
-
-@dataclass(frozen=True)
-class Target:
-    key: str
-    point: tuple[int, int] | None  # normalized 1920x1080; None = ESC only
-
-@dataclass(frozen=True)
-class Snapshot:
-    page: str = UNKNOWN
-    targets: tuple[Target, ...] = ()
-    payload: tuple = ()
-
-    def target(self, key):
-        hits = [t for t in self.targets if t.key == key]
-        return hits[0] if len(hits) == 1 else None
+from src.daily_flow.modules.reward_types import (
+    HOME, MENU, EVENTS, SIGN, MAIL, OVERLAY, UNKNOWN, ESC, CLOSE, LOCKED, OBSERVE_SIGNIN,
+    SINGLE_CLAIM_MANUAL_DISMISS, FULL, PC, ROAM, Snapshot, Target,
+)
 
 # No actual template images are supplied. Every required feature must be
 # registered locally in the existing OK FeatureSet before a real run.

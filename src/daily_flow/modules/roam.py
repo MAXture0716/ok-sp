@@ -1,7 +1,7 @@
 """只处理漫游页可见的满进度任务和亮起的足迹礼盒。"""
 from src.daily import DONE, READY, TIERS, TODO, Word, _list_tasks, words_from_boxes
-from src.daily_flow.modules.reward_ui import OVERLAY, ROAM, UNKNOWN, Snapshot, Target
-from src.daily_flow.modules.pc_ui import TODO_TRAINING, _red, page
+from src.daily_flow.modules.reward_types import OVERLAY, ROAM, UNKNOWN, TODO_TRAINING, Snapshot, Target
+from src.daily_flow.modules.pc_ui import _red, page
 from src.daily_flow.modules.reward_cycle import RewardModule
 from src.daily_flow.modules import roam_paging
 

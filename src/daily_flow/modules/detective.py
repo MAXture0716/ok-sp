@@ -1,11 +1,12 @@
 """国服 PC 侦探行令。仅输出已识别页签与黑色一键收取按钮。"""
-from src.daily_flow.modules.reward_ui import Snapshot, Target, HOME, MENU, OVERLAY, ESC
+from src.daily_flow.modules.reward_types import (
+    Snapshot, Target, HOME, MENU, OVERLAY, ESC, TRACK, TASKS, FlowError, PRESEND_REJECTED,
+)
 from src.daily_flow.journal import PendingOperationError
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT
-from src.daily_flow.modules.reward_cycle import RewardModule, FlowError, PRESEND_REJECTED
+from src.daily_flow.modules.reward_cycle import RewardModule
 from src.daily_flow.modules.pass_xp import WEEKLY_LIMIT, read_pass_xp
 
-TRACK, TASKS = 'pass_track', 'pass_tasks'
 WEEKLY_TIP = 640, 142, 1290, 176  # 点了领不到时顶部弹出的那句提示，约 3.5 秒
 NEEDS = ('pass_title', 'pass_track_title', 'pass_tasks_title', 'pass_track_on', 'pass_tasks_on',
          'pass_track_tab', 'pass_tasks_tab', 'pass_lane', 'pass_free_check', 'pass_lock',

@@ -2,7 +2,7 @@
 from dataclasses import replace
 from src.daily import words_from_boxes
 from src.mail import read_mail_crops, _TITLE, _ASSET, _SINGLE, _ALL
-from src.daily_flow.modules.reward_ui import MAIL, Snapshot, Target
+from src.daily_flow.modules.reward_types import MAIL, Snapshot, Target
 from src.daily_flow.template_match import unique_hit
 from src.daily_flow.modules.reward_cycle import RewardModule
 

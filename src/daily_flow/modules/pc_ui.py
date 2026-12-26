@@ -1,14 +1,14 @@
 """国服 PC 本地模板。只向动作层交付已确认的页面、状态及按钮中心。"""
-from src.daily_flow.modules.reward_ui import CLOSE, ESC, EVENTS, HOME, MAIL, MENU, OVERLAY, ROAM, SIGN, Snapshot, Target
+from src.daily_flow.modules.reward_types import (
+    CLOSE, ESC, EVENTS, HOME, MAIL, MENU, OVERLAY, ROAM, SIGN, Snapshot, Target,
+    DONE, READY, WAIT, ENTRY, TODO_TRAINING,
+)
 from src.daily_flow.template_match import Feature, unique_hit
 from src.daily_flow.key_vision import hud_key
-from src.daily_flow.modules.signin import DONE, READY, WAIT
 from src.daily_flow.modules import detective
 
 COMMON = ('hud_h', 'hud_j', 'hud_esc', 'hud_alt', 'menu_anchor', 'menu_label',
           'obtained', 'mail_got', 'close_text')
-ENTRY = {'signin': 'events_entry', 'mail': 'mail_entry', 'roam': 'roam_entry', 'detective': 'pass_entry'}
-TODO_TRAINING = 'todo_training'
 NEEDS = {
     'signin': ('events_anchor', 'sign_anchor', 'sign_entry', 'calendar', 'gem', 'tomorrow', 'cal_next',
                'sign_ready', 'sign_done', 'sign_wait', 'calendar_ready',

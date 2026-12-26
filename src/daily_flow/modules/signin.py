@@ -1,10 +1,8 @@
 """Chinese opening sign-in (01–07); existing read-only parser unchanged."""
 from dataclasses import replace
 from src.signin import OPENING_CELLS, REWARD_OVERLAY
-from src.daily_flow.modules.reward_ui import SIGN, Snapshot, Target
+from src.daily_flow.modules.reward_types import SIGN, Snapshot, Target, READY, DONE, WAIT
 from src.daily_flow.modules.reward_cycle import RewardModule
-
-READY, DONE, WAIT = '待领取', '已领取', '待签到'
 
 
 def parse_sign(words, base, icons=None):

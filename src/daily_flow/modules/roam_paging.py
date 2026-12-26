@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from src.daily import DONE, TODO
 from src.daily_flow.daily_plan import TIERS
-from src.daily_flow.modules.reward_ui import ROAM, Snapshot, Target
+from src.daily_flow.modules.reward_types import ROAM, Snapshot, Target
 
 # 内部开关，不是用户设置。素材核实并接好滚动输入后才能改为 True。
 SCROLL_ENABLED = False

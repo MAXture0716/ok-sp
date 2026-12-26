@@ -1,15 +1,16 @@
 """国服 PC 路径。取帧、双帧确认、动作前复读和提交都由 RewardModule 提供。"""
 from src.daily_flow.contracts import ModuleStatus
 from src.daily_flow.daily_plan import plan_roam
-from src.daily_flow.modules.reward_ui import HOME, MENU, SIGN, EVENTS, MAIL, ROAM, OVERLAY, CLOSE, ESC
-from src.daily_flow.modules.reward_cycle import FlowError, PRESEND_REJECTED, UnstableEvidence
+from src.daily_flow.modules.reward_types import (
+    HOME, MENU, SIGN, EVENTS, MAIL, ROAM, OVERLAY, CLOSE, ESC, ENTRY, TODO_TRAINING,
+    TRACK, TASKS, READY, DONE, FlowError, PRESEND_REJECTED, UnstableEvidence,
+)
 from src.daily_flow.window_retry import INTERRUPTIONS
-from src.daily_flow.modules.pc_ui import ENTRY, TODO_TRAINING
-from src.daily_flow.modules.detective import TRACK, TASKS, verified as pass_verified, weekly_refused
+from src.daily_flow.modules.detective import verified as pass_verified, weekly_refused
 from src.daily_flow.modules.pass_xp import WEEKLY_FULL, WEEKLY_LIMIT
 from src.daily_flow.modules import roam_paging
 from src.daily_flow.modules.roam import Arrival, ReceiptWatch, recheck_reason, receipt_same
-from src.daily_flow.modules.signin import READY, DONE, readable, recheck, template_loaded, unread_note
+from src.daily_flow.modules.signin import readable, recheck, template_loaded, unread_note
 
 
 _RETREAT = {
