@@ -5,6 +5,7 @@
 from functools import lru_cache
 from math import ceil, hypot
 import re
+from time import perf_counter
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter, QPen,
@@ -154,7 +155,8 @@ def tile(p, rect, r, name, size, on, dpr):
 
 
 class Ink:
-    """水波：从点下去的位置铺开，松手后淡掉。"""
+    """水波：从点下去的位置铺开，松手后淡掉。last 是刚才按的哪一块：对话框从那里长出来。"""
+    last = None, None, 0.
 
     def __init__(self, widget, spill=None):
         self.widget, self.spill, self.drops = widget, spill or widget.update, []
@@ -163,6 +165,9 @@ class Ink:
         if not animations() or clock.still:
             return
         rect = QRectF(rect or self.widget.rect())
+        menu = isinstance(self.widget, Menu)  # 点的是小菜单，就算在打开它的按钮上
+        who, spot = (self.widget.anchor, self.widget.anchor.rect()) if menu else (self.widget, rect)
+        Ink.last = who, QRectF(spot), perf_counter()
         pos = QPointF(pos)
         reach = hypot(max(pos.x() - rect.left(), rect.right() - pos.x()),
                       max(pos.y() - rect.top(), rect.bottom() - pos.y())) * 1.25

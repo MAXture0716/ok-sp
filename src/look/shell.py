@@ -8,7 +8,7 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QAbstractButton, QAbstractScrollArea, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from ok.ui.qt.kit import theme
-from src.look import glass, style
+from src.look import glass, popups, style
 from src.look.controls import (CENTER, VEIL, Ink, Menu, behind, blend, draw_switch, font, frosted, gradient,
                                soft_shadow, solid, symbol, tile, tone)
 from src.look.motion import LEAD, LIGHT, OUT, PAGE, POP, SLIDE, TRAIL, Spring, animations, clock, cut, mix
@@ -601,6 +601,20 @@ def header(win):
 
     for label in (dot, pill.dot):
         watch(label, dots)
+
+    def arrow(label, event):
+        """箭头和连接面板用同一个进度转。"""
+        if event.type() == QEvent.Paint:
+            bed = getattr(bar.popover, 'bed', None)
+            with QPainter(label) as p:
+                p.setRenderHints(SMOOTH)
+                symbol(p, 'down', tone('text_secondary'), 13, 7, 7, label.devicePixelRatioF(),
+                       turn=180 * cut(bed.grow.x) if bed else 0)
+            return True
+
+    watch(pill.chevron, arrow)
+    watch(pill, lambda _, event: popups.ready(bar.popover) if event.type() == QEvent.Enter else None)
+    bar.popover.heard = [pill.chevron.update]
     win.capsules = Capsules(win)
     for widget in (pill, live, launch):
         win.capsules.add(widget)
@@ -751,6 +765,10 @@ def undress(win):
         win.removeEventFilter(win.look_eye)
     for name in ('look_paint', 'ground', 'cover', 'capsules'):
         win.__dict__.pop(name, None)
+    for twin in win.findChildren(popups.Twin):
+        twin.finish()
+        twin.hide()
+        twin.deleteLater()
     nav, body = win.navigation, win.body.layout()
     nav.__dict__.pop('set_badge', None)
     pages = body.itemAt(body.count() - 1).layout()
@@ -1184,4 +1202,5 @@ def patches():
         (LogPage, 'showEvent', file_updates), (DiagnosisPage, 'showEvent', file_updates)]
     from src.look import settings
     more, later = settings.patches()
-    return change + more, after + later
+    more_change, more_after = popups.patches()
+    return change + more + more_change, after + later + more_after

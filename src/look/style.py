@@ -60,6 +60,7 @@ SettingRow[first="false"] {{ border-top: 1px solid {border}; }}
 OptionCard {{ border: 1px solid {hair}; border-radius: 18px; }}
 QFrame#noticeBanner, QLabel#errorBanner {{ border-radius: 18px; }}
 DialogPanel, Popover, QFrame#loadingPanel {{ background: {surface_alt}; border: 1px solid {edge}; border-radius: 26px; }}
+Popover[glass="true"] {{ background: transparent; border-color: transparent; }}
 Toast {{ background: {surface_alt}; border: 1px solid {edge}; border-radius: 20px; }}
 
 Button {{ background: {control}; border: 1px solid {hair}; border-radius: 17px; }}

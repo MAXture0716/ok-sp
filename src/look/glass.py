@@ -352,6 +352,16 @@ def plate(p, rect, kind, dpr, *, lit=0., at=None, spread=1., up=0., go=None, nea
             middle(path or shape(rect, r))
 
 
+def moving(p, rect, kind, dpr, radius):
+    """动着的一块玻璃：大小每帧都在变，拿标准大小的那张拉伸，不逐个重算。"""
+    from PySide6.QtGui import QPainter
+    whole, m = _whole(*SIZE[kind], radius, kind, dpr, state['set'], dark(), False)
+    smooth = bool(p.renderHints() & QPainter.SmoothPixmapTransform)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, False)  # 拉伸的都是纯色和直边，不用抹匀
+    _nine(p, whole, rect.adjusted(-m, -m, m, m), m + radius)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, smooth)
+
+
 def frost(paint, rect, dpr, radius=13):
     """把底下的东西画得很小、抹匀，再放大，就是毛玻璃透出来的样子。paint(p) 在同一坐标系里画底下的东西。"""
     import cv2
