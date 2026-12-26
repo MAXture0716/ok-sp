@@ -9,8 +9,10 @@
 """
 from dataclasses import dataclass
 from itertools import combinations
+import re
 from typing import Callable, Iterable
 
+from src.daily import DONE as OBS_DONE, READY as OBS_READY, ROAM as OBS_ROAM, TODO as OBS_TODO, UNKNOWN as OBS_UNKNOWN
 from src.daily_flow import daily_order, extras, reward_budget
 from src.daily_flow.contracts import ModuleStatus
 from src.daily_flow.daily_plan import (
@@ -458,6 +460,385 @@ def advise_topup(
         skipped_reasons=tuple(skipped),
         note=f'没有可安全执行的补足候选，当前仍缺 {deficit} 点。',
     )
+
+
+@dataclass(frozen=True)
+class FootprintResultAdvice:
+    """面向结果展示页（Overview）的只读足迹缺口建议。
+
+    只复用已有只读观察/报告数据：无法确认当前足迹时明确显示原因、绝不推测进度；
+    #374 共享预算联调前不启用消费补做。
+    """
+    status: str  # 'target_reached' | 'claim_ready' | 'gift_ready' | 'deficit_advice' | 'unconfirmed' | 'blocked_pending'
+    confirmed: bool
+    current_points: int | None
+    deficit: int | None
+    summary: str
+    suggestions: tuple[str, ...] = ()
+    note: str = ''
+
+
+_TIER_NAME_RE = re.compile(r'^足迹\s*(20|40|60|80|100)\s*档$')
+_TOTAL_VALUE_RE = re.compile(r'足迹合计\s*(\d{1,3}|\?)')
+_PLUS_POINTS_RE = re.compile(r'足迹\s*\+(\d{1,3})')
+_DAILY_TOTAL_RE = re.compile(r'足迹\s*(\d{1,3})(?!\s*档)')
+_DAILY_GAP_RE = re.compile(r'还差\s*(\d{1,3})\s*足迹|距\s*100\s*档还差\s*(\d{1,3})')
+_DAILY_GIFT_RE = re.compile(r'礼盒已领\s*(\d)/5')
+
+_ROAM_ROW_KEYWORDS = (
+    (('旅馆', '希尔伯特'), 'extra_hotel'),
+    (('地产', '收益'), 'estate'),
+    (('邮件',), 'mail'),
+    (('悬赏',), 'extra_bounty'),
+    (('礼物', '送礼', '好感'), 'gift'),
+    (('狼人', '街区'), 'extra_street'),
+    (('精力', '历练', '副本', '重案'), 'training'),
+    (('咖啡',), 'extra_coffee'),
+    (('红藤',), 'extra_vine'),
+    (('空闲行程', '速清'), 'extra_idle'),
+)
+
+_SPEND_LOCK_NOTE = '消费补做当前未启用（待 #374 共享预算联调），仅提供只读建议，不自动领取或消耗资源。'
+_FREE_GUIDE_ITEMS = (
+    ('estate', '城市地产', '免费'),
+    ('mail', '邮件', '免费'),
+    ('extra_bounty', '自动悬赏', '免费'),
+    ('gift', '每日送礼', '需关闭「礼物不够就去买」才算免费'),
+    ('extra_street', '自动刷狼人', '需将「领取次数」设为 0 才算免费'),
+)
+
+
+def _infer_roam_row_capability(name: str) -> str | None:
+    text = str(name or '')
+    for keywords, cap in _ROAM_ROW_KEYWORDS:
+        if any(word in text for word in keywords):
+            return cap
+    return None
+
+
+def _advise_from_roam_items(observation, *, pending: bool) -> FootprintResultAdvice | None:
+    items = tuple(getattr(observation, 'items', ()) or ())
+    tier_items = []
+    for item in items:
+        m = _TIER_NAME_RE.fullmatch(str(getattr(item, 'name', '')).strip())
+        if m and getattr(item, 'group', '') == '奖励':
+            tier_items.append((int(m.group(1)), item))
+
+    page = getattr(observation, 'page', '')
+    if page != OBS_ROAM and not tier_items:
+        return None
+
+    if pending:
+        return FootprintResultAdvice(
+            status='blocked_pending',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='存在待核验记录，暂不提供足迹补做建议，不推测当前进度。',
+            note='请先在游戏内核对并处理待核验记录。',
+        )
+
+    if not tier_items:
+        note = '当前画面未读到足迹档位与合计数字。'
+        obs_note = str(getattr(observation, 'note', '') or '')
+        if '奖励档位未可靠读出' in obs_note:
+            note = '漫游页奖励档位未可靠读出。'
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='未读到足迹档位与总数，无法确认当前足迹，不推测进度。',
+            note=note,
+        )
+
+    levels = [lvl for lvl, _ in tier_items]
+    if len(set(levels)) != len(levels):
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='足迹档位读数存在重复冲突，无法确认当前足迹，不推测进度。',
+            note='请以清晰完整的城中漫游画面为准。',
+        )
+
+    totals_seen = set()
+    unknown_tiers = []
+    ready_gifts = set()
+    done_gifts = set()
+    for lvl, item in tier_items:
+        val_m = _TOTAL_VALUE_RE.search(str(getattr(item, 'value', '')))
+        if not val_m or val_m.group(1) == '?':
+            return FootprintResultAdvice(
+                status='unconfirmed',
+                confirmed=False,
+                current_points=None,
+                deficit=None,
+                summary='足迹总数未读清（显示为 ? 或缺失），无法确认当前足迹，不推测进度。',
+                note='请等待数字稳定或核对完整漫游画面。',
+            )
+        totals_seen.add(int(val_m.group(1)))
+        state = getattr(item, 'state', OBS_UNKNOWN)
+        if state == OBS_READY:
+            ready_gifts.add(lvl)
+        elif state == OBS_DONE:
+            done_gifts.add(lvl)
+        elif state != OBS_TODO:
+            unknown_tiers.append(lvl)
+
+    if len(totals_seen) != 1:
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='不同档位读出的足迹总数不一致，无法确认当前足迹，不推测进度。',
+            note='请重新查看清晰稳定的漫游画面。',
+        )
+
+    missing_levels = sorted(set(TIERS) - set(levels))
+    if missing_levels:
+        miss_text = '、'.join(str(x) for x in missing_levels)
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary=f'仅读到部分足迹档位（缺少 {miss_text} 档），无法完整确认当前进度，不推测进度。',
+            note='需读全 20/40/60/80/100 五个档位后再核算缺口与礼盒状态。',
+        )
+
+    if unknown_tiers:
+        unk_text = '、'.join(str(x) for x in sorted(unknown_tiers))
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary=f'足迹礼盒状态未确认（{unk_text} 档未读清），无法确认当前进度，不推测进度。',
+            note='请核对礼盒亮度与勾选标记后再决定下一步。',
+        )
+
+    total = next(iter(totals_seen))
+    if (ready_gifts | done_gifts) != {t for t in TIERS if t <= total}:
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='足迹总数与礼盒档位状态存在矛盾，无法确认当前进度，不推测进度。',
+            note='请以游戏内最新稳定画面为准。',
+        )
+
+    deficit = max(0, TARGET_POINTS - total)
+    task_items = [item for item in items if getattr(item, 'group', '') == '任务']
+    ready_tasks = [item for item in task_items if getattr(item, 'state', '') == OBS_READY]
+    todo_tasks = [item for item in task_items if getattr(item, 'state', '') == OBS_TODO]
+
+    if ready_tasks:
+        gain = 0
+        for item in ready_tasks:
+            pm = _PLUS_POINTS_RE.search(str(getattr(item, 'value', '')))
+            if pm:
+                gain += int(pm.group(1))
+        gain_text = f'（当前可见合计约 +{gain} 足迹）' if gain else ''
+        return FootprintResultAdvice(
+            status='claim_ready',
+            confirmed=True,
+            current_points=total,
+            deficit=deficit,
+            summary=f'当前足迹 {total}/{TARGET_POINTS}（还差 {deficit}），发现 {len(ready_tasks)} 项已完成任务待领取{gain_text}。',
+            suggestions=('优先领取已完成任务，领完后以新画面重新核算缺口。',),
+            note=_SPEND_LOCK_NOTE,
+        )
+
+    if ready_gifts:
+        tiers_text = '、'.join(f'{t} 档' for t in sorted(ready_gifts, reverse=True))
+        return FootprintResultAdvice(
+            status='gift_ready',
+            confirmed=True,
+            current_points=total,
+            deficit=deficit,
+            summary=f'当前足迹 {total}/{TARGET_POINTS}（还差 {deficit}），已有可领足迹礼盒：{tiers_text}。',
+            suggestions=(f'优先领取已亮起礼盒（{tiers_text}）。',),
+            note=_SPEND_LOCK_NOTE,
+        )
+
+    if deficit == 0:
+        return FootprintResultAdvice(
+            status='target_reached',
+            confirmed=True,
+            current_points=total,
+            deficit=0,
+            summary=f'当前足迹已达 {total}/{TARGET_POINTS}，礼盒已领 {len(done_gifts)}/5，无需额外补做。',
+            note='已达 100 档，不安排额外补足任务。',
+        )
+
+    free_suggestions = []
+    cond_suggestions = []
+    paid_or_unknown = []
+    for item in todo_tasks:
+        name = str(getattr(item, 'name', '')).strip()
+        pm = _PLUS_POINTS_RE.search(str(getattr(item, 'value', '')))
+        pts_text = f'+{pm.group(1)} 足迹' if pm else '足迹分值未读清'
+        cap = _infer_roam_row_capability(name)
+        if cap in EXCLUDED_TASKS:
+            continue
+        if cap in ALWAYS_FREE_TASKS:
+            free_suggestions.append(f'优先免费项：{SUPPORTED_TOPUP_TASKS[cap]}（{pts_text}）')
+        elif cap in CONDITIONAL_FREE_TASKS:
+            cond_hint = '需关闭自动购买' if cap == 'gift' else '需领取次数设为 0'
+            cond_suggestions.append(f'条件免费参考：{SUPPORTED_TOPUP_TASKS[cap]}（{pts_text}；{cond_hint}）')
+        elif cap in PAID_TOPUP_TASKS:
+            paid_or_unknown.append(f'消费项未启用：{SUPPORTED_TOPUP_TASKS[cap]}（{pts_text}，待 #374 预算联调）')
+        else:
+            paid_or_unknown.append(f'费用未知（仅人工参考，不自动补做）：可见未完成任务（{pts_text}）')
+
+    suggestions = tuple(dict.fromkeys([*free_suggestions, *cond_suggestions, *paid_or_unknown]))
+    if not suggestions:
+        suggestions = ('当前可见列表未识别到可确认的免费补足任务；可核对未展示的列表项或手动完成。',)
+    return FootprintResultAdvice(
+        status='deficit_advice',
+        confirmed=True,
+        current_points=total,
+        deficit=deficit,
+        summary=f'当前足迹 {total}/{TARGET_POINTS}，还差 {deficit} 足迹（礼盒已领 {len(done_gifts)}/5）。',
+        suggestions=suggestions,
+        note='仅基于当前可见只读画面，未显示项目未检查；' + _SPEND_LOCK_NOTE,
+    )
+
+
+def _advise_from_daily_result(observation, *, pending: bool) -> FootprintResultAdvice:
+    items = tuple(getattr(observation, 'items', ()) or ())
+    if any(getattr(row, 'group', '') == '记录' and getattr(row, 'value', '') == 'uncertain' for row in items):
+        return FootprintResultAdvice(
+            status='blocked_pending',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='上轮操作尚未核验，本轮未开始，无法确认当前足迹，不推测进度。',
+            note='请先在游戏内核对并归档待核验记录后再查看足迹进度。',
+        )
+
+    roam_row = next((row for row in items if getattr(row, 'name', '') == '城中漫游/足迹'), None)
+    if roam_row is None or getattr(roam_row, 'value', '') in (
+        'not_authorized', 'pending', 'skipped_pending', 'not_implemented'
+    ):
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='本轮未执行漫游检查（未启用或未开始），无法确认当前足迹，不推测进度。',
+            note=_SPEND_LOCK_NOTE,
+        )
+
+    roam_status = str(getattr(roam_row, 'value', ''))
+    if pending or roam_status == 'uncertain':
+        return FootprintResultAdvice(
+            status='blocked_pending',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='存在待核验记录，无法确认当前足迹，请先核对后再决定是否补做。',
+            note='待核验状态解除前不推测进度，也不执行任何补做或消费。',
+        )
+
+    evidence = str(getattr(roam_row, 'evidence', '') or '')
+    if roam_status in ('failed', 'unconfirmed', 'not_returned'):
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='本轮漫游检查未完成，无法确认当前足迹，不推测进度。',
+            note='请重新查看城中漫游画面后再核算缺口。',
+        )
+
+    total_matches = [int(m.group(1)) for m in _DAILY_TOTAL_RE.finditer(evidence)]
+    unique_totals = set(total_matches)
+    if len(unique_totals) != 1:
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='本轮漫游结果未包含唯一明确的足迹读数，无法确认当前足迹，不推测进度。',
+            note='仅在读出明确足迹数字时才计算缺口。',
+        )
+
+    total = next(iter(unique_totals))
+    deficit = max(0, TARGET_POINTS - total)
+    gap_matches = [int(m.group(1) or m.group(2)) for m in _DAILY_GAP_RE.finditer(evidence)]
+    if gap_matches and any(g != deficit for g in gap_matches):
+        return FootprintResultAdvice(
+            status='unconfirmed',
+            confirmed=False,
+            current_points=None,
+            deficit=None,
+            summary='本轮漫游足迹读数与缺口说明不一致，无法确认当前进度，不推测进度。',
+            note='请重新核对游戏内城中漫游页。',
+        )
+
+    gift_match = _DAILY_GIFT_RE.search(evidence)
+    gifts_done = int(gift_match.group(1)) if gift_match else None
+
+    if deficit == 0:
+        if gifts_done is not None and gifts_done < len(TIERS):
+            return FootprintResultAdvice(
+                status='gift_ready',
+                confirmed=True,
+                current_points=total,
+                deficit=0,
+                summary=f'当前足迹已达 {total}/{TARGET_POINTS}，礼盒已领 {gifts_done}/5，请先核对并领取剩余礼盒。',
+                note='足迹已满 100，无需额外补做任务。',
+            )
+        gift_text = f'，礼盒已领 {gifts_done}/5' if gifts_done is not None else ''
+        return FootprintResultAdvice(
+            status='target_reached',
+            confirmed=True,
+            current_points=total,
+            deficit=0,
+            summary=f'当前足迹已达 {total}/{TARGET_POINTS}{gift_text}，无需额外补做。',
+            note='已达 100 档，不安排额外补足任务。',
+        )
+
+    # 结合本轮其余只读结果，优先列出未完成的免费参考项（不含旅馆，不启用消费补做）
+    status_by_name = {str(getattr(row, 'name', '')): str(getattr(row, 'value', '')) for row in items}
+    done_states = {'completed', 'skipped_no_work'}
+    suggestions = []
+    for _cap, label, cost_note in _FREE_GUIDE_ITEMS:
+        st = status_by_name.get(label)
+        if st in done_states:
+            continue
+        state_hint = '本轮未启用或未执行' if st in (None, 'not_authorized', 'pending', 'skipped_pending') else '本轮未完成'
+        suggestions.append(f'{label}（{cost_note}；{state_hint}）')
+    if not suggestions:
+        suggestions.append('常见免费日常项本轮均已处理，请核对游戏内剩余漫游任务后手动决定。')
+
+    gift_text = f'，礼盒已领 {gifts_done}/5' if gifts_done is not None else ''
+    return FootprintResultAdvice(
+        status='deficit_advice',
+        confirmed=True,
+        current_points=total,
+        deficit=deficit,
+        summary=f'当前足迹 {total}/{TARGET_POINTS}，还差 {deficit} 足迹{gift_text}。',
+        suggestions=tuple(suggestions),
+        note=_SPEND_LOCK_NOTE + ' 未读取的漫游任务列表不作推测。',
+    )
+
+
+def advise_from_observation(observation, *, pending: bool = False) -> FootprintResultAdvice | None:
+    """从现有只读结果（一键日常结果或城中漫游/一轮日常总览）派生只读足迹缺口建议。"""
+    if observation is None:
+        return None
+    page = getattr(observation, 'page', '')
+    if page == '一键日常':
+        return _advise_from_daily_result(observation, pending=pending)
+    if page in (OBS_ROAM, '一轮日常'):
+        return _advise_from_roam_items(observation, pending=pending)
+    return None
 
 
 def make_extras_runner(

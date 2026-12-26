@@ -280,6 +280,195 @@ class RoamTopupTests(unittest.TestCase):
         self.assertEqual(adv_safe.status, 'recommend_free')
         self.assertEqual(adv_safe.next_step.key, 'task:gift')
 
+    def test_result_view_footprint_advice_from_roam_observation_and_unconfirmed_reasons(self):
+        from src.daily import DONE, READY, ROAM, TODO, UNKNOWN, Item, Observation
+        from src.daily_flow.roam_topup import advise_from_observation
+
+        # 1. 清晰读出 60/100 缺口：优先列免费项、标清条件免费与消费项未启用、排除旅馆
+        obs_deficit = Observation(
+            ROAM,
+            (
+                Item('领取城市地产收益', '0/1 · 足迹 +20', '前往', TODO, '任务'),
+                Item('向任意角色送出1份礼物', '0/1 · 足迹 +20', '前往', TODO, '任务'),
+                Item('消耗120点精力', '0/1 · 足迹 +40', '前往', TODO, '任务'),
+                Item('完成一次希尔伯特旅馆', '0/1 · 足迹 +20', '前往', TODO, '任务'),
+                Item('足迹 100 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
+                Item('足迹 80 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
+                Item('足迹 60 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+                Item('足迹 40 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+                Item('足迹 20 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+            ),
+            '模板 + OCR',
+        )
+        adv = advise_from_observation(obs_deficit)
+        self.assertIsNotNone(adv)
+        self.assertTrue(adv.confirmed)
+        self.assertEqual((adv.status, adv.current_points, adv.deficit), ('deficit_advice', 60, 40))
+        joined = '\n'.join(adv.suggestions)
+        self.assertIn('优先免费项：城市地产', joined)
+        self.assertIn('条件免费参考：每日送礼', joined)
+        self.assertIn('消费项未启用：自动历练', joined)
+        self.assertNotIn('旅馆', joined)
+        self.assertIn('#374', adv.note)
+
+        # 2. 有待领取已完成任务时，优先建议先领取再重算
+        obs_claim = Observation(
+            ROAM,
+            (
+                Item('收取邮件', '1/1 · 足迹 +20', '领取', READY, '任务'),
+                *obs_deficit.items[4:],
+            ),
+            '模板 + OCR',
+        )
+        adv_claim = advise_from_observation(obs_claim)
+        self.assertEqual((adv_claim.status, adv_claim.confirmed, adv_claim.deficit), ('claim_ready', True, 40))
+
+        # 3. 满 100 且五档已领：提示无需补做
+        obs_full = Observation(
+            ROAM,
+            tuple(Item(f'足迹 {t} 档', '足迹合计 100', '勾选模板', DONE, '奖励') for t in (100, 80, 60, 40, 20)),
+            '模板 + OCR',
+        )
+        adv_full = advise_from_observation(obs_full)
+        self.assertEqual((adv_full.status, adv_full.confirmed, adv_full.deficit), ('target_reached', True, 0))
+        self.assertIn('无需额外补做', adv_full.summary)
+
+        # 4. 无法确认当前足迹的各类反例：全部明确显示原因，不推测进度
+        unconfirmed_cases = (
+            ('无档位', Observation(ROAM, (Item('领取地产', '0/1 · 足迹 +20', '前往', TODO, '任务'),), 'OCR', '公测列表 · 奖励档位未可靠读出')),
+            ('总数为问号', Observation(ROAM, tuple(Item(f'足迹 {t} 档', '足迹合计 ?', '总数缺失或标记冲突', UNKNOWN, '奖励') for t in (100, 80, 60, 40, 20)), 'OCR')),
+            ('总数冲突', Observation(ROAM, (
+                Item('足迹 100 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
+                Item('足迹 80 档', '足迹合计 80', '勾选模板', DONE, '奖励'),
+                Item('足迹 60 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+                Item('足迹 40 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+                Item('足迹 20 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+            ), 'OCR')),
+            ('档位不全', Observation(ROAM, (
+                Item('足迹 100 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
+                Item('足迹 80 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
+                Item('足迹 60 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+            ), 'OCR')),
+            ('礼盒状态未知', Observation(ROAM, (
+                Item('足迹 100 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
+                Item('足迹 80 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
+                Item('足迹 60 档', '足迹合计 60', '未确认礼盒标记', UNKNOWN, '奖励'),
+                Item('足迹 40 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+                Item('足迹 20 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+            ), 'OCR')),
+        )
+        for label, bad_obs in unconfirmed_cases:
+            with self.subTest(label=label):
+                bad_adv = advise_from_observation(bad_obs)
+                self.assertEqual(bad_adv.status, 'unconfirmed')
+                self.assertFalse(bad_adv.confirmed)
+                self.assertIsNone(bad_adv.current_points)
+                self.assertIsNone(bad_adv.deficit)
+                self.assertIn('不推测进度', bad_adv.summary)
+
+        # 5. 待核验阻塞
+        adv_pending = advise_from_observation(obs_deficit, pending=True)
+        self.assertEqual(adv_pending.status, 'blocked_pending')
+        self.assertFalse(adv_pending.confirmed)
+
+        # 6. 非漫游/日常页面不显示足迹建议
+        self.assertIsNone(advise_from_observation(Observation('城市地产', (), 'OCR')))
+
+    def test_result_view_footprint_advice_from_daily_report_and_overview_offscreen(self):
+        import importlib.util
+        import os
+        from src.daily_flow.contracts import ModuleResult, ModuleStatus
+        from src.daily_flow.report import DailyReport
+        from src.daily_flow.roam_topup import advise_from_observation
+
+        # 1. 一键日常部分完成（还差 40 足迹）
+        rep_gap = DailyReport.create()
+        rep_gap.modules = [
+            ModuleResult('estate', ModuleStatus.COMPLETED, '城市地产', note='已核验'),
+            ModuleResult('mail', ModuleStatus.SKIPPED_NO_WORK, '邮件', note='领取全部未亮'),
+            ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹',
+                         note='还差 40 足迹，可见区域没有可领取的项目，已查到末尾；初始 20，足迹 60，距 100 档还差 40，礼盒已领 3/5'),
+        ]
+        rep_gap.finish('partial')
+        obs_gap = rep_gap.to_observation()
+        adv_gap = advise_from_observation(obs_gap)
+        self.assertTrue(adv_gap.confirmed)
+        self.assertEqual((adv_gap.status, adv_gap.current_points, adv_gap.deficit), ('deficit_advice', 60, 40))
+        sug_text = '\n'.join(adv_gap.suggestions)
+        self.assertIn('自动悬赏', sug_text)
+        self.assertNotIn('城市地产', sug_text)
+        self.assertNotIn('邮件', sug_text)
+        self.assertNotIn('旅馆', sug_text)
+        self.assertIn('#374', adv_gap.note)
+
+        # 2. 一键日常未启用/未读清/缺读数/数值冲突 -> 明确原因，不推测进度
+        rep_no_roam = DailyReport.create()
+        rep_no_roam.modules = [ModuleResult('estate', ModuleStatus.COMPLETED, '城市地产', note='已核验')]
+        rep_no_roam.finish('completed')
+        adv_no_roam = advise_from_observation(rep_no_roam.to_observation())
+        self.assertEqual((adv_no_roam.status, adv_no_roam.confirmed), ('unconfirmed', False))
+        self.assertIn('不推测进度', adv_no_roam.summary)
+
+        rep_conflict = DailyReport.create()
+        rep_conflict.modules = [
+            ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹',
+                         note='还差 20 足迹；初始 20，足迹 60，礼盒已领 3/5'),
+        ]
+        rep_conflict.finish('partial')
+        adv_conflict = advise_from_observation(rep_conflict.to_observation())
+        self.assertEqual((adv_conflict.status, adv_conflict.confirmed), ('unconfirmed', False))
+        self.assertIn('不一致', adv_conflict.summary)
+
+        # 3. 离屏 Overview 渲染验证（含一键日常与城中漫游观察页）
+        if importlib.util.find_spec('PySide6') and importlib.util.find_spec('ok'):
+            os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+            from PySide6.QtWidgets import QApplication
+            from src.overview import Overview
+            app = QApplication.instance() or QApplication([])
+            view = Overview()
+            self.addCleanup(view.deleteLater)
+            view.show_observation(obs_gap)
+            app.processEvents()
+            rendered = view.toPlainText()
+            self.assertIn('足迹缺口建议（只读）', rendered)
+            self.assertIn('当前足迹 60/100，还差 40 足迹', rendered)
+            self.assertIn('消费补做当前未启用', rendered)
+
+            view.show_observation(rep_no_roam.to_observation())
+            app.processEvents()
+            rendered_unconf = view.toPlainText()
+            self.assertIn('足迹缺口建议（只读）', rendered_unconf)
+            self.assertIn('无法确认当前足迹，不推测进度', rendered_unconf)
+
+            # 同步验证城中漫游单页观察在 Overview 中的只读渲染（缺口与未确认）
+            from src.daily import DONE, ROAM, TODO, UNKNOWN, Item, Observation
+            roam_obs = Observation(
+                ROAM,
+                (
+                    Item('领取城市地产收益', '0/1 · 足迹 +20', '前往', TODO, '任务'),
+                    Item('足迹 100 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
+                    Item('足迹 80 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
+                    Item('足迹 60 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+                    Item('足迹 40 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+                    Item('足迹 20 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
+                ),
+                '模板 + OCR',
+            )
+            view.show_observation(roam_obs)
+            app.processEvents()
+            rendered_roam = view.toPlainText()
+            self.assertIn('足迹缺口建议（只读）', rendered_roam)
+            self.assertIn('优先免费项：城市地产', rendered_roam)
+
+            roam_unknown = Observation(
+                ROAM,
+                (Item('足迹 100 档', '足迹合计 ?', '总数缺失或标记冲突', UNKNOWN, '奖励'),),
+                'OCR',
+            )
+            view.show_observation(roam_unknown)
+            app.processEvents()
+            self.assertIn('足迹总数未读清', view.toPlainText())
+
 
 if __name__ == '__main__':
     unittest.main()

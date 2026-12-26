@@ -15,6 +15,7 @@ from src.daily_flow.journal import (ARCHIVE_DIR_NAME, PendingArchiveError, archi
                                     KEPT, blocking_records, classify_block, list_pending_records, read_error_text)
 from src.daily_flow.failure import ResultView
 from src.daily_flow.report import record_summary
+from src.daily_flow.roam_topup import advise_from_observation
 
 PENDING_LINK = 'ok-sp:pending-records'
 DETAIL_LINK, COPY_LINK = 'ok-sp:toggle-detail', 'ok-sp:copy-detail'  # #149：展开、复制脱敏详情
@@ -815,6 +816,19 @@ class Overview(QTextEdit):
         self._result, self._expanded, self._copied = result, False, False
         self._show(result)
 
+    def _footprint_advice_html(self, result, *, pending: bool = False) -> str:
+        """在结果展示中附加只读足迹缺口建议（#377）：只复用已有只读数据，不推测未知进度，不启用消费补做。"""
+        advice = advise_from_observation(result, pending=pending)
+        if advice is None:
+            return ''
+        parts = [f'<p><b>足迹缺口建议（只读）</b><br>{escape(advice.summary)}']
+        for line in advice.suggestions:
+            parts.append(f'<br>· {escape(line)}')
+        if advice.note:
+            parts.append(f'<br><small>{escape(advice.note)}</small>')
+        parts.append('</p>')
+        return '<hr>' + ''.join(parts)
+
     def _show(self, result):
         if isinstance(result, ResultView) and result.page != '一键日常':  # 独立活动（#149）
             lines = [f'<h3>{escape(result.page)}</h3>', *self._head(result), *self._record_link(result.record)]
@@ -871,8 +885,12 @@ class Overview(QTextEdit):
                         continue
                     lines.append(f'<p><a href="{PENDING_LINK}#{escape(record.file_name)}">'
                                  f'{escape(record.short_reason)}</a><br><small>影响：{escape(record.scope)}</small></p>')
-            if (any(row.value == 'uncertain' for row in result.items)
-                    or pending_count(self.pending_journal) != 0):
+            has_pending = (any(row.value == 'uncertain' for row in result.items)
+                           or pending_count(self.pending_journal) != 0)
+            advice_html = self._footprint_advice_html(result, pending=blocked or has_pending)
+            if advice_html:
+                lines.append(advice_html)
+            if has_pending:
                 lines.append('<hr>' + self._pending_entry())
             self.setHtml(''.join(lines))
             return
@@ -898,4 +916,7 @@ class Overview(QTextEdit):
         if result.source == '地产专查':
             footer = '左右两栏用 / 分隔，? 表示缺少读数。已领取仅表示画面核验通过。'
         lines.append('</table><small>' + footer + '</small>')
+        advice_html = self._footprint_advice_html(result, pending=pending_count(self.pending_journal) != 0)
+        if advice_html:
+            lines.append(advice_html)
         self.setHtml(''.join(lines))
