@@ -100,6 +100,10 @@ class TrainingReceipt:
     exited: bool = False  # 已退出该场结算页；可回到大世界或进入已验证的新一场。
     restarted: bool = False
     energy_before: int | None = None
+    # 新消耗计划（次数消耗/全部消耗）：领奖页实读余额决定的本次实扣（60 双倍 / 30 单倍），未领奖为 None。
+    charged: int | None = field(default=None, compare=False)
+    # 次数消耗：为下一场计划预扣的费用（独立官方路径的「再来一次」不使用此字段）。
+    retry_cost: int | None = field(default=None, compare=False)
     planned_runs: int | None = 1  # 独立入口在读出策略前为 None
     later_rounds: list['TrainingReceipt'] = field(default_factory=list)
     # 已核验的场次后，因预算、预计余额或预留不足而正常停止（不是异常）。只记在首场回执上。
@@ -119,6 +123,7 @@ EFFECTIVE = '历练有效场数'
 TAKEOVER_HINT = f'若只想接手当前战斗，请关闭「{ALLOW}」'
 VERIFIED = '本轮核对场数'
 STOP = '历练停止原因'
+AUTO_DAILY_RUNS = 999  # 一键日常不设固定场数：逐场结算后按实际余额决定是否还够下一场
 
 
 def configure(task, *, daily=False):
@@ -243,6 +248,34 @@ def migrate_daily(raw, config):
     return notes
 
 
+def _new_lists_blank(config):
+    from src.daily_flow import consumption_plan as consumption
+    for key in (consumption.TRAIN_COUNT_PLAN_KEY, consumption.TRAIN_ALL_PLAN_KEY):
+        raw = consumption._read_list(config.get(key, '[]'))
+        if raw is None or raw:
+            return False
+    return True
+
+
+def new_plan_active(config):
+    """新消耗计划（次数消耗 / 全部消耗）只在「自动历练」已开启时生效。
+
+    「未选择」「旧版预算」都不是新计划：分别沿用原提示与官方旧的单目标预算策略
+    （旧配置迁移后为「旧版预算」，旧预算/倍率/预留/授权原样生效）。
+    兼容旧式普通设置（尚未迁移的内存配置或旧版本保存的配置）：自动历练开启、
+    仍选了具体的旧目标、而两种新清单都还是空的，就继续按旧倍率/预算/预留/授权执行。"""
+    from src.daily_flow import consumption_plan as consumption
+    if config.get(training_options.AUTO) is not True or consumption.TRAIN_MODE_KEY not in config:
+        return False
+    mode = config.get(consumption.TRAIN_MODE_KEY)
+    if mode not in (consumption.MODE_COUNT, consumption.MODE_ALL, consumption.MODE_NONE):
+        return False
+    if (mode == consumption.MODE_ALL and _new_lists_blank(config)
+            and training_options.selected(config, daily=True) in TARGETS):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class RunPolicy:
     cost: int | None
@@ -254,6 +287,20 @@ class RunPolicy:
 
     @classmethod
     def read(cls, task, *, daily=False):
+        from src.daily_flow import consumption_plan as consumption
+        if daily and new_plan_active(task.config):
+            # 新的消耗计划：实际场次与扣费序列由 run_training / 逐场余额决定；
+            # 这里只给出不触发官方旧「预算/倍率」校验的宽松策略（预留仍按真实设置校验）。
+            fee = cost(task)
+            reserve = cls._reserve(task)
+            mode = task.config.get(consumption.TRAIN_MODE_KEY)
+            if mode == consumption.MODE_COUNT:
+                entries = consumption.training_count_entries_from_config(task.config) or ()
+                planned = sum(energy for _target, energy in entries)
+                return cls(fee, AUTO_DAILY_RUNS, planned, reserve, True)
+            if mode == consumption.MODE_ALL:
+                return cls(30, AUTO_DAILY_RUNS, 30 * AUTO_DAILY_RUNS, reserve, True)
+            return cls(fee, 1, fee, reserve, True)
         fee = cost(task)
         if not daily and not authorized(task):
             return cls(fee, 1, fee)  # 未授权不消费；场数设置不影响原有的战斗接手。
@@ -318,8 +365,11 @@ class CostEstimate:
     reason: str | None = None
     reserve: int = 0
     daily: bool = False  # 一键日常不设场数，只按预算显示
+    summary: str | None = None
 
     def text(self):
+        if self.summary:
+            return self.summary
         if self.reason:
             return f'不消耗精力：{self.reason}'
         rate = '单倍' if self.rate == SINGLE else '双倍'
@@ -338,6 +388,18 @@ class CostEstimate:
 
 def estimate(config, *, daily=False):
     """按与实际执行相同的 RunPolicy 计算本轮最多付费场数和精力；只读配置，不触碰游戏。"""
+    if daily:
+        from src.daily_flow import consumption_plan as consumption
+        if new_plan_active(config):
+            mode = config.get(consumption.TRAIN_MODE_KEY)
+            if mode == consumption.MODE_NONE:
+                return CostEstimate(reason='未选择精力消耗方式；未选择不会自动历练。')
+            if mode not in (consumption.MODE_COUNT, consumption.MODE_ALL):
+                return CostEstimate(reason='历练精力消耗方式无效；请重新选择。')
+            plan = consumption.training_plan(config)
+            if not plan.ok:
+                return CostEstimate(reason=plan.error or plan.text)
+            return CostEstimate(reason=plan.text, summary=plan.text)
     target = training_options.selected(config, daily=daily)
     if daily and target == OFF:
         return CostEstimate(reason='历练未启用')
@@ -577,7 +639,8 @@ def _confirm_reward(journal, receipt, plan, label, *, check_budget, submit, wait
 
 def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, receipt=None,
             direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None, from_restart=False,
-            retry_next=False, reserve=0, on_entry=None, remaining_authorization=None):
+            retry_next=False, reserve=0, on_entry=None, remaining_authorization=None, auto_rate=False, single_only=False,
+            charge_limit=None, reentered=False):
     if target not in TARGETS:
         raise RuntimeError('未选择可执行的历练目标')
     if receipt is None:
@@ -594,7 +657,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             if picked[0]:
                 raise
             raise TrainingSkip(str(error)) from error  # 未在本项列表点击后出现：来源不明，不算本项不可用
-    limit = cost(task)
+    # 次数消耗：本场按计划里的固定扣费 limit（30/60）；全部消耗/自动倍率：最低门槛按单倍 30，领奖页再定。
+    limit = charge_limit if charge_limit is not None else (30 if auto_rate else cost(task))
     allowed = authorized(task)
     shared = reward_budget.shared_resource(task, 'energy') if direct_only else None
     if remaining_authorization is None:
@@ -637,7 +701,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         raise RuntimeError(reason)
 
     def can_pay():
-        return allowed and authorized(task) and cost(task) == limit
+        # 次数消耗的 60 场和自动倍率下一场的 60/30 都按实读余额改 limit；不拿旧配置费率再比一次。
+        return allowed and authorized(task) and (auto_rate or charge_limit is not None or cost(task) == limit)
 
     def check_budget():
         guard()
@@ -1234,7 +1299,10 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             return skip('已续战，但预计剩余精力或授权不足，未领奖')
         receipt.energy_before = baseline
     if expected_energy is not None and not from_restart and view.page not in ('gate_walk', 'open_prompt', 'difficulty', 'enter'):
-        return skip('连续挑战未回到本副本入口，不重新传送或接管战斗')
+        # reentered：本场已经由 run_rounds 用 prepare 正常导航重新入场，起点可能是历练列表/分类/滚动页；
+        # 既有的 prep/list→travel→entry 分支会继续核对目标、余额与授权。未经导航的入口接续仍按旧白名单拒绝。
+        if not (reentered and view.page in ('prep', 'scroll', 'list')):
+            return skip('连续挑战未回到本副本入口，不重新传送或接管战斗')
     if view.page in ('prep', 'scroll', 'list'):
         check_shared(view.energy)
     if view.page == 'prep':
@@ -1244,7 +1312,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             return skip('精力或授权不足，未切换历练分类')
         send(view, True)
         view = wait({'list','scroll'})
-        if not regenerated(baseline, view.energy):
+        if view.energy is None or (view.energy < baseline if auto_rate else not regenerated(baseline, view.energy)):
             return skip('切换历练分类时精力读数变化，未前往')
         baseline = view.energy
     if view.page == 'scroll':
@@ -1254,7 +1322,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             return skip('精力或授权不足，未翻动列表')
         send(view, True)
         view = wait({'list'}, 4, reason='下翻一次后未确认副本按钮')
-        if not regenerated(baseline, view.energy):
+        if view.energy is None or (view.energy < baseline if auto_rate else not regenerated(baseline, view.energy)):
             return skip('翻页时精力读数变化，未前往')
         baseline = view.energy
     if view.page == 'list':
@@ -1278,11 +1346,20 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     if view.page == 'open_prompt':
         send(view)
         view = wait({'difficulty','enter'}, 5, reason='未确认最高已解锁难度或标价')
-    if expected_energy is not None and view.page in ('difficulty', 'enter') and view.energy != expected_energy:
-        return skip(f'精力读数和上场扣减不符（应剩 {expected_energy}），不继续挑战')
+    if expected_energy is not None and view.page in ('difficulty', 'enter'):
+        if auto_rate or charge_limit is not None:
+            # 自动倍率/固定倍率的次数消耗都按领奖页实读余额记基线；局间自然恢复只允许少量增加（保守上界
+            # ENERGY_REGEN_MAX），少读则说明上场扣减不符。固定倍率下本场仍按 charge_limit 扣费，
+            # 回复量不会放宽可支付判断（run_rounds 仍按未回血的预计值停止）。
+            if view.energy is None or view.energy < expected_energy:
+                return skip(f'精力读数低于上场扣减后的预计余额（应至少剩 {expected_energy}），不继续挑战')
+            if view.energy > expected_energy + ENERGY_REGEN_MAX:
+                return skip(f'上场扣减不符：预计至少剩 {expected_energy}，实读 {view.energy}，不继续挑战')
+        elif view.energy != expected_energy:
+            return skip(f'精力读数和上场扣减不符（应剩 {expected_energy}），不继续挑战')
     if view.page == 'difficulty':
         if (not can_pay() or view.energy is None or view.energy < limit
-                or (baseline is not None and not regenerated(baseline, view.energy))):
+                or (baseline is not None and (view.energy < baseline if auto_rate else not regenerated(baseline, view.energy)))):
             return skip('切换难度前精力或授权不足')
         if below_reserve(view.energy):  # 读数冲突已在上面按原因停止
             return skip(reserve_reason(view.energy, '未切换难度'), LimitReached)
@@ -1294,7 +1371,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             return skip('选中难度与最高已解锁档不符')
     if view.page == 'enter':
         if (not can_pay() or view.energy is None or view.energy < limit
-                or (baseline is not None and not regenerated(baseline, view.energy))):
+                or (baseline is not None and (view.energy < baseline if auto_rate else not regenerated(baseline, view.energy)))):
             return skip('入场前未确认精力与授权，未进入')
         # 与先前读数（列表、难度页或上场扣减后的预计值）一致，或只比列表、难度页多出自然恢复，才称核实；直接从入场页起步只是单次读数。
         confirmed = baseline is not None and (start_page != 'enter' or expected_energy is not None)
@@ -1341,19 +1418,32 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         view = approach(view, 'reward_walk', 'reward_prompt')
     send(view, True)
     view = wait({'single','double'})
-    if view.energy != baseline and regenerated(baseline, view.energy):
-        task.info_set('历练精力', f'战斗期间自然恢复 {view.energy-baseline} 点，按 {view.energy} 核对')
-        baseline = receipt.energy_before = view.energy
-    if view.energy != baseline:
-        return f'战后精力与预算基线不一致（应剩 {baseline}，实读 {view.energy}），未提交领取'
+    if view.energy is None:
+        return '领奖页未读清当前精力，未提交领取'
+    if not auto_rate:
+        # 官方行为：战后只容许自然恢复的 +1/+2，其他任何精力出入都停止。
+        if view.energy != baseline and regenerated(baseline, view.energy):
+            task.info_set('历练精力', f'战斗期间自然恢复 {view.energy-baseline} 点，按 {view.energy} 核对')
+            baseline = receipt.energy_before = view.energy
+        if view.energy != baseline:
+            return f'战后精力与预算基线不一致（应剩 {baseline}，实读 {view.energy}），未提交领取'
+    else:
+        # 全部消耗只认领奖页此刻的实际余额：60 以上双倍，30–59 单倍，不足 30 停止；
+        # 本场之后的预计值也从这帧实测余额起算。
+        baseline = view.energy
+        receipt.energy_before = baseline
+        if baseline < 30:
+            raise TrainingSkip(f'领奖页当前精力 {baseline}，不足单倍 30，已停止')
+        limit = 30 if single_only else (60 if baseline >= 60 else 30)
     desired, label = ('single', '单倍') if limit == 30 else ('double', '双倍')
     if view.page != desired:
         send(view, True)
         view = wait({desired})
-        if regenerated(baseline, view.energy):
+        if view.energy is not None and regenerated(baseline, view.energy):
             baseline = receipt.energy_before = view.energy
     check_budget()
-    if (view.energy != baseline or not view.point
+    if ((view.energy is None or (view.energy < baseline if auto_rate else view.energy != baseline))
+            or not view.point
             or not (1040 <= view.point[0] < 1223 and 711 <= view.point[1] < 813)
             or sample(reward) != view):
         raise RuntimeError(f'领奖前未确认精力、{label}选项和领取按钮')
@@ -1386,13 +1476,20 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         if shared is not None and not shared.confirm_charge(token, limit, verified=True):
             raise RuntimeError('历练共享预算扣费未核验，不重试')
 
+    def submit_reward():
+        if auto_rate or charge_limit is not None:
+            receipt.charged = limit
+        native.click_client('training_confirm', view.point, confirm_guard)
+
     result = _confirm_reward(
         journal, receipt, plan, label, check_budget=check_budget, wait=wait, hold=hold, charge=charge,
-        submit=lambda: native.click_client('training_confirm', view.point, confirm_guard),
+        submit=submit_reward,
     )
-    # 结算页读不到余额：预留生效或一键日常时不凭预计值原地续战，退回入口核实后再进。
-    if (retry_next and shared is None and not reserve and baseline-limit >= limit
-            and result.retry_point and result.retry_label_cost == 30):
+    # 结算页读不到余额：独立历练只在预计余额还够下一场最低单倍 30 时原地续战；全部消耗允许按下一场实际门槛 30 继续。
+    next_floor = 30 if auto_rate else limit
+    retry_price_ok = result.retry_label_cost == 30
+    if (retry_next and shared is None and not reserve and baseline-limit >= next_floor
+            and result.retry_point and retry_price_ok):
         check_budget()
         journal.assert_clear()
         if sample(True) != result:
@@ -1410,6 +1507,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             journal.mark_uncertain(retry_token,'续战结果未明，未重复点击；请核对实际精力和游戏状态')
             raise
         receipt.restarted = receipt.exited = True
+        if not auto_rate:
+            receipt.retry_cost = result.retry_label_cost
         task.info_set('历练导航','已通过再来一次原地续战')
         return f'已核验{label}奖励，通过「再来一次」进入下一场'
     reward = False
@@ -1423,7 +1522,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     return '历练成功，已显示双倍奖励并退出。未核对库存或剩余精力'
 
 
-def open_session(task, native, lease, *, target, settings, navigable=False):
+def open_session(task, native, lease, *, target, settings, navigable=False, auto_rate=False):
     """一次连续挑战的取帧与守卫。settings() 在设置变化时抛出；队列每项各开一次，识别与守卫不复制。
 
     返回的 sample(reward=False, *, leaving=False)：leaving 只供独立队列在每次换副本（含第 1 项）和读培养目标列表的导航阶段使用，
@@ -1543,56 +1642,126 @@ def open_session(task, native, lease, *, target, settings, navigable=False):
     return SimpleNamespace(sample=sample, guard=guard, turn_probe=arm_turn_probe, measure_turn=measure_turn)
 
 
+
 def run_training(task, native, lease, journal, prepare=None, *, target=EXERCISE, receipt=None, direct_only=False,
-                 chosen=None, potions=None):
+                 chosen=None, potions=None, auto_rate=False, planned_runs=None, all_plan_targets=None,
+                 single_only=False, single_last=False, charge_limits=None):
     """chosen()：副本不来自下拉框时（如按培养目标选择），返回当前仍有效的目标，供运行中核对设置。
-    potions：本次运行已用的体力药，换副本再调用时传同一份。"""
+    potions：本次运行已用的体力药，换副本再调用时传同一份。
+    charge_limits：次数消耗清单为本次连续挑战预设的逐场扣费序列（30/60）。
+    all_plan_targets：全部消耗首次分组时传入所选副本；随后各分组只传 planned_runs/single_last。"""
     if target not in TARGETS:
         raise RuntimeError('当前历练目标未适配，未执行')
     task.info_set(TARGET, target)
+    charges = tuple(charge_limits) if charge_limits is not None else None
+    if charges is not None and (not charges or auto_rate or any(type(fee) is not int or fee <= 0 for fee in charges)):
+        raise TrainingSkip('历练限次扣费计划无效')
+    explicit = planned_runs is not None or all_plan_targets is not None or charges is not None
 
     shared = reward_budget.shared_resource(task, 'energy') if direct_only else None
 
     def settings():
         if shared is not None and reward_budget.shared_resource(task, 'energy') is not shared:
             raise RuntimeError('共享精力预算已变化，已停止历练')
-        if (chosen() if chosen else training_options.selected(task.config, daily=direct_only)) != target:
+        chosen_target = chosen() if chosen else training_options.selected(task.config, daily=direct_only)
+        if not explicit and chosen_target != target:
             raise RuntimeError('历练目标已变化，本轮停止')
         if cost(task) != original_rate or authorized(task) != original_allow:
             raise RuntimeError('历练倍率或授权变化，本轮停止')
-        if RunPolicy.read(task, daily=direct_only) != policy:
-            raise RuntimeError('历练场数、预算或预留精力变化，本轮停止')
+        if not explicit and RunPolicy.read(task, daily=direct_only) != policy:
+            raise RuntimeError('历练配置已变化，本轮停止' if direct_only else '历练场数、预算或预留精力变化，本轮停止')
 
     # 与拆分前相同的顺序：先取总超时和模板集，再读策略。
-    session = open_session(task, native, lease, target=target, settings=settings,
-                           navigable=prepare is not None)
+    open_kwargs = {'navigable': prepare is not None}
+    if auto_rate:  # 旧路径不传新参数，保持已有替身/调用方签名兼容
+        open_kwargs['auto_rate'] = True
+    session = open_session(task, native, lease, target=target, settings=settings, **open_kwargs)
     original_rate = cost(task)
     original_allow = authorized(task)
     policy = RunPolicy.read(task, daily=direct_only)
+    if all_plan_targets is None and charges is None:
+        if receipt is not None:
+            receipt.planned_runs = policy.runs
+        if original_allow and not policy.allows(0):
+            raise TrainingSkip('当前实际精力不足以支付单场，未入场' if direct_only
+                               else '本轮精力预算低于单场费用，未入场；'+TAKEOVER_HINT)
+    if prepare:
+        prepare(task, native, lease, journal, session.sample, session.guard)
+    if all_plan_targets is not None:
+        # 全部消耗的体力药只能在首次分组前使用一次：补到余额能支付更多场（每瓶+60＝多2份），
+        # 之后按更新后的余额分配；后续分组 potions=None。
+        if original_allow and potions is not None:
+            refill_policy = policy
+            if shared is not None:
+                runs = 0 if shared.pending or shared.journal_locked else min(policy.runs, shared.remaining // policy.cost)
+                refill_policy = replace(policy, runs=runs)
+            if refill_policy.runs:
+                energy_refill.before_training(task, native, journal, session.sample, session.guard,
+                                              refill_policy, potions, all_energy=True,
+                                              shared_reserve=shared.reserve if shared is not None else 0)
+        # 全部消耗：在真正开始历练、拿到第一手余额后才分配；不足30不进场。
+        from src.daily_flow import consumption_plan as consumption
+        view = session.sample()
+        energy = getattr(view, 'energy', None)
+        if energy is None:
+            raise TrainingSkip('未读到当前精力，未安排全部消耗场次')
+        allocations = consumption.split_training_runs(tuple(all_plan_targets), energy)
+        battles = tuple((name, (count + 1) // 2, bool(count % 2)) for name, count in allocations)
+        schedule = tuple(name for name, count, _odd in battles for _ in range(count))
+        task._daily_all_allocations = allocations
+        task._daily_all_battles = battles
+        task._daily_all_schedule = schedule
+        parts = []
+        for name, count in allocations:
+            detail = f'{count // 2} 次双倍' + ('＋1 次单倍' if count % 2 else '') if count else '0 场'
+            parts.append(f'{name} {detail}')
+        task.info_set('历练分配', '；'.join(parts)
+                      + f'（开始任务时精力 {energy} → {energy // 30} 份单倍等效次数，不足30的 {energy % 30} 不计）')
+        if schedule:
+            task.info_set('历练顺序', ' → '.join(schedule))
+        if not schedule:
+            raise TrainingSkip(f'当前精力 {energy}，不足单倍 30，未安排全部消耗场次')
+        # 同一副本的场次连续成组，由结算页「再来一次」接续；只有切换副本时才回到历练列表重新选目标。
+        planned_runs = next((count for _target, count, _odd in battles if count), 0)
+        # 末场是否强制单倍只属于本次分配出的这一组，不写到 task 上按目标名复用。
+        single_last = next((odd for name, count, odd in battles if name == target and count), False)
+    if charges is not None:
+        # 次数消耗：逐场按该副本的扣费序列执行；固定倍率每场同价，自动选择可为 60/30 序列。
+        planned_runs = len(charges)
+        policy = RunPolicy(max(charges), planned_runs, sum(charges), policy.reserve, True)
+    elif planned_runs is not None:
+        if type(planned_runs) is not int or planned_runs < 0:
+            raise TrainingSkip('历练分配场次无效')
+        policy = RunPolicy(30, planned_runs, 30 * planned_runs, policy.reserve, True)
     if receipt is not None:
         receipt.planned_runs = policy.runs  # 入场前停止时也显示计划场数
     if original_allow and not policy.allows(0):
-        raise TrainingSkip('本轮精力预算低于单场费用，未入场' + ('' if direct_only else '；'+TAKEOVER_HINT))
-    if prepare:
-        prepare(task, native, lease, journal, session.sample, session.guard)
-    if original_allow:
+        raise TrainingSkip('当前实际精力不足以支付单场，未入场' if direct_only
+                           else '本轮精力预算低于单场费用，未入场；'+TAKEOVER_HINT)
+    if all_plan_targets is None and original_allow:
         refill_policy = policy
         if shared is not None:
             # 不为共享额度以外的场次用药。
             runs = 0 if shared.pending or shared.journal_locked else min(policy.runs, shared.remaining // policy.cost)
             refill_policy = replace(policy, runs=runs)
         if refill_policy.runs:
+            kwargs = {'costs': charges} if charges is not None else {}
             energy_refill.before_training(task, native, journal, session.sample, session.guard, refill_policy, potions,
-                                          shared_reserve=shared.reserve if shared is not None else 0)
+                                          shared_reserve=shared.reserve if shared is not None else 0, **kwargs)
     return run_rounds(policy, task, native, lease, journal, session.sample, session.guard, target=target,
-                      receipt=receipt, direct_only=direct_only, turn_probe=session.turn_probe, measure_turn=session.measure_turn)
+                      receipt=receipt, direct_only=direct_only, auto_rate=auto_rate, single_only=single_only,
+                      single_last=single_last, charge_limits=charges,
+                      turn_probe=session.turn_probe, measure_turn=session.measure_turn,
+                      prepare=prepare)
 
 
 def run_rounds(policy, task, native, lease, journal, sample, guard, *,
-               target, receipt=None, direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None):
+               target, receipt=None, direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None,
+               auto_rate=False, prepare=None, single_only=False, single_last=False, charge_limits=None):
     """expected_energy：队列中相邻同一副本接续时，上一项末场入场前余额减本场费用；首场即按退回入口再进核对。"""
     if receipt is not None:
         receipt.planned_runs = policy.runs
+    shared = reward_budget.shared_resource(task, 'energy') if direct_only else None
     results = []
     expected = expected_energy
     from_restart = False
@@ -1609,17 +1778,28 @@ def run_rounds(policy, task, native, lease, journal, sample, guard, *,
         for index in range(policy.runs):
             guard()
             journal.assert_clear()
-            if index and not (authorized(task) and cost(task) == policy.cost):
+            from src.daily_flow import consumption_plan as _consumption
+            new_ui = new_plan_active(task.config)
+            if index and not (authorized(task) and (cost(task) == policy.cost or (direct_only and new_ui))):
                 results.append('精力授权或倍率已变化，未开始下一场')
                 break
-            if index and (not policy.allows(index) or expected < policy.cost):
-                results.append('预算或剩余精力不足以领取下一场，已停止')
+            this_limit = charge_limits[index] if charge_limits is not None else None
+            fee = this_limit if this_limit is not None else policy.cost
+            if index and ((charge_limits is None and not policy.allows(index)) or expected < fee):
+                results.append('剩余精力不足以领取下一场，已停止' if (auto_rate or charge_limits is not None)
+                               else '预算或剩余精力不足以领取下一场，已停止')
                 if receipt is not None:
                     receipt.limit_reached = True
                 break
-            if index and not policy.keeps_reserve(expected):
+            reentered = False
+            if index and not from_restart and prepare is not None and (auto_rate or charge_limits is not None):
+                # 上一场是主动从结算页退出（不是原地续战）：此时可能已回到大世界／主菜单，
+                # 不能要求它还停在副本入口。一键日常按真实余额够下一场时，走正常导航重新入场。
+                prepare(task, native, lease, journal, sample, guard)
+                reentered = True
+            if index and expected - fee < policy.reserve:
                 # 预计值只用来停止；继续时下一场入场前还会核实实际余额。
-                results.append(f'预计剩余精力 {expected}（未核实）扣除下一场 {policy.cost} 后低于预留 {policy.reserve}，已停止')
+                results.append(f'预计剩余精力 {expected}（未核实）扣除下一场 {fee} 后低于预留 {policy.reserve}，已停止')
                 if receipt is not None:
                     receipt.limit_reached = True
                 break
@@ -1630,11 +1810,14 @@ def run_rounds(policy, task, native, lease, journal, sample, guard, *,
             on_entry = (lambda balance, confirmed, paid=index: show_effective(balance, confirmed, paid)) if policy.reserve else None
             remaining = policy.budget-index*policy.cost if policy.allows(index) else 0
             try:
+                force_single = single_only or (single_last and index == policy.runs - 1)
                 message = execute(task, native, lease, journal, sample, guard, target=target, receipt=current,
-                                  direct_only=direct_only, expected_energy=expected, turn_probe=turn_probe,
-                                  from_restart=from_restart, measure_turn=measure_turn,
-                                  retry_next=bool(index+1 < policy.runs and policy.allows(index+1)
-                                                  and not policy.reserve and not policy.verify_each),
+                                  direct_only=direct_only, auto_rate=auto_rate, single_only=force_single,
+                                  charge_limit=this_limit, expected_energy=expected, turn_probe=turn_probe,
+                                  from_restart=from_restart, measure_turn=measure_turn, reentered=reentered,
+                                  retry_next=bool(shared is None and charge_limits is None and index+1 < policy.runs
+                                                  and policy.allows(index+1) and not policy.reserve
+                                                  and (auto_rate or not policy.verify_each)),
                                   reserve=policy.reserve, on_entry=on_entry,
                                   remaining_authorization=remaining)
             except TrainingSkip as error:
@@ -1650,7 +1833,13 @@ def run_rounds(policy, task, native, lease, journal, sample, guard, *,
             results.append(f'第 {index+1} 场：{message}')
             if not done:
                 break
-            expected = current.energy_before - policy.cost
+            charged = current.charged if current.charged is not None else policy.cost
+            if auto_rate or charge_limits is not None:
+                # 一键日常以每场领奖页的实读精力为准，不把「再来一次」的标价预扣。
+                expected = current.energy_before - charged
+            else:
+                # 独立入口保持官方估计：领奖后点「再来一次」已预付下一场费用（policy.cost）。
+                expected = current.energy_before - policy.cost
             from_restart = current.restarted
             task.info_set(VERIFIED, index+1)
             if current.shared_stop and index+1 < policy.runs:

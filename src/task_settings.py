@@ -166,6 +166,16 @@ def install():
         return True
 
     def create(form, key, value):
+        # 消耗清单不再另开弹窗：由本页内嵌编辑器接管，保存仍走 OK 原生设置。
+        try:
+            from src import consumption_ui
+
+            inline = consumption_ui.create_inline_widget(form, key)
+            if inline is not None:
+                decorate(inline, getattr(form, 'task', None), key)
+                return inline
+        except Exception:
+            pass  # 其他设置项仍保持原生行为
         widget = original(form, key, value)
         try:
             decorate(widget, getattr(form, 'task', None), key)

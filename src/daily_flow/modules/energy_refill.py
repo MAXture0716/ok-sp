@@ -72,10 +72,11 @@ def bottles(balance, cost, runs, reserve, limit):
     return best
 
 
-def before_training(task, native, journal, sample, guard, policy, used=None, *, shared_reserve=0):
+def before_training(task, native, journal, sample, guard, policy, used=None, costs=None, *, all_energy=False, shared_reserve=0):
     """历练开始前在列表页或入场页按计划场数补精力。上限 0、余额够用或读不到余额时什么都不做。
 
-    used：本次运行已提交的用药，换副本时沿用同一份，合计不超过上限。"""
+    used：本次运行已提交的用药，换副本时沿用同一份，合计不超过上限。
+    costs：次数消耗计划逐场扣费序列；给出时按它计算能多打一场的最少瓶数。"""
     used = [] if used is None else used
     limit = allowed(task.config) - len(used)
     if limit <= 0 or policy.cost is None or policy.budget is None:
@@ -89,11 +90,16 @@ def before_training(task, native, journal, sample, guard, policy, used=None, *, 
         task.sleep(.1)
     else:
         return
-    runs = min(policy.runs, policy.budget // policy.cost)
-    count = bottles(view.energy, policy.cost, runs, policy.reserve, limit)
-    if count and shared_reserve > policy.reserve:
-        # 共享预留只能减少用药，不能为了达到更高的预留额而额外用药。
-        count = bottles(view.energy, policy.cost, runs, shared_reserve, count)
+    if costs is None:
+        runs = min(policy.runs, policy.budget // policy.cost)
+        count = bottles(view.energy, policy.cost, runs, policy.reserve, limit)
+        if count and shared_reserve > policy.reserve:
+            count = bottles(view.energy, policy.cost, runs, shared_reserve, count)
+    else:
+        runs = len(costs)
+        count = bottles_for_costs(view.energy, costs, policy.reserve, limit)
+        if count and shared_reserve > policy.reserve:
+            count = bottles_for_costs(view.energy, costs, shared_reserve, count)
     if not count:
         return
     from src.daily_flow.frame_gate import FrameGate
@@ -107,7 +113,8 @@ def before_training(task, native, journal, sample, guard, policy, used=None, *, 
                 or native.hwnd_window.hwnd != native.target):
             raise RuntimeError('补充精力时窗口或客户区变化')
         return value
-    task.info_set('体力药', f'精力 {view.energy}，计划 {runs} 场，准备用 {count} 瓶')
+    plan_text = '按全部可支付精力' if all_energy else f'计划 {runs} 场'
+    task.info_set('体力药', f'精力 {view.energy}，{plan_text}，准备用 {count} 瓶')
     refill(task, native, journal, frame, guard, PLUS[view.page], view.energy, count, used)
 
 
