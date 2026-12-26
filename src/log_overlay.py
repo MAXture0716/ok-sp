@@ -72,7 +72,7 @@ def translate(source, text, level=logging.INFO):
         first = re.sub(r' exception stopped.*', ' 出错，已停止', text.splitlines()[0]) if text else ''
         return BAD, first if _CHINESE.search(first) else '出错：' + first
     # 其余只要任务自己写的中文说明，不要框架的英文启动日志
-    if source.endswith('Task') and _CHINESE.search(text) and '识别诊断' not in text:
+    if source.endswith('Task') and _CHINESE.search(text) and not text.startswith('vine_score_audit') and '识别诊断' not in text:
         return (WARN if level >= logging.WARNING else INFO), re.sub(r'\s*hwnd=\d+', '', text.splitlines()[0])
     return None
 

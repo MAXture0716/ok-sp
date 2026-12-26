@@ -41,7 +41,7 @@ class Team:
         if team != old:
             self.task._hotel_team = team
             names = ' / '.join(zh_name(m) for m in team.members if m) + ('' if team.complete else '，其余没认出')
-            self.task.info_set('旅馆队伍', f'主控={zh_name(team.active)}（{names}，来源={team.source}）')
+            self.task.info_set('旅馆队伍', f'主控={zh_name(team.active)}（{names}）')
 
     def read_tier(self, frame):
         self._read(frame, HOTEL_TIER_CENTERS, 'hotel_tier')

@@ -18,6 +18,7 @@ class LogOverlayTests(unittest.TestCase):
                 ('info_set 结果 自动悬赏 · 走路｜原因未确定：卡住了', (lo.INFO, '结果：自动悬赏 · 走路｜原因未确定：卡住了')),
                 ('info_set 状态 没点上，请移动一下鼠标，动了会自动继续', (lo.WARN, '状态：没点上，请移动一下鼠标，动了会自动继续')),
                 ('info_set 状态 先让开：检测到手动操作键盘或鼠标', (lo.WARN, '状态：先让开：检测到手动操作键盘或鼠标')),
+                ('vine_score_audit {"action": "play", "kind": "同族"}', None),
                 ('info_set 识别页面 world', None), ('info_set 技能回执 x', None), ('screen captured', None)):
             with self.subTest(text=text):
                 self.assertEqual(lo.translate('DailyUnifiedTask', text), expected)

@@ -732,7 +732,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                     break
                 if fresh.page in candidates and _same_view(previous, fresh):
                     search.reason = f'连续两帧确认 {fresh.page}，交给接近流程'
-                    task.info_set('历练导航', f"累计补找 {search.turns} 次后确认新指引：{fresh.page}")
+                    task.info_set('历练导航', f'累计补找 {search.turns} 次后看到宝箱')
                     return fresh
                 if fresh.page not in candidates | fallback | {'unknown'}:
                     search.reason = f'离开战后画面：{fresh.page}'
@@ -852,7 +852,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                         exit_reason = f'已交回转向 {near.handoffs} 次，目标仍反复离开近点'
                         break
                     near.handoffs += 1
-                    task.info_set('历练导航', f'{near.stage}：目标稳定变为 {fresh.page}，交回转向复核')
+                    task.info_set('历练导航', f'{near.stage}：宝箱已离开近处，重新对准')
                     return fresh
                 direction = same_target(fresh) if movement(fresh) else None
                 if direction:
@@ -1024,7 +1024,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                         break
                     if fresh.page in routes and _same_view(previous, fresh):
                         search.reason = f'转向后原地重读，连续两帧确认 {fresh.page}'
-                        task.info_set('历练导航', f'转向后原地重读确认指引：{fresh.page}')
+                        task.info_set('历练导航', '转向后重新看到宝箱')
                         return fresh
                     if fresh.page not in routes | search_pages | {'unknown'}:
                         search.reason = f'重读时离开战后画面：{fresh.page}'
