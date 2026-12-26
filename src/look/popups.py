@@ -16,6 +16,7 @@ from ok.ui.qt.kit.theme import set_style_property
 from src.look import glass
 from src.look.controls import VEIL, Ink, Menu, tone
 from src.look.motion import CLOSE, LIGHT, OUT, PAGE, WINDOW, Spring, animations, clock, cut, mix
+from src.look.patching import log
 
 SMOOTH = QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform
 LATE = (.40, 1.)
@@ -560,8 +561,7 @@ def quietly(call, *args):
     try:
         return call(*args)
     except Exception as error:
-        from src.look import _log
-        _log('弹出的过渡没有做成', error)
+        log('弹出的过渡没有做成', error)
 
 
 def opening(original):

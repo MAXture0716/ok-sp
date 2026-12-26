@@ -12,19 +12,13 @@ from src.look import glass, popups, style
 from src.look.controls import (CENTER, VEIL, Ink, Menu, behind, blend, draw_switch, font, frosted, gradient,
                                soft_shadow, solid, symbol, tile, tone)
 from src.look.motion import LEAD, LIGHT, OUT, PAGE, POP, SLIDE, TRAIL, Spring, animations, clock, cut, mix
+from src.look.patching import restore
 
 NAV = (('任务', 'grid'), ('日志', 'log'), ('待核验', 'shield'), ('打轴', 'bars'), ('抽卡', 'star'), ('路线', 'pin'),
        ('工坊', 'box'), ('设置', 'gear'), ('更多', 'dots'))
 FOOT = '设置', '更多'
 LIST = 270
 SMOOTH = QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform
-
-
-def restore(widget, undo):
-    """还原时，已建好的控件也要撤掉实例上的改动。"""
-    from shiboken6 import isValid
-    from src import look
-    look._undo.append(lambda: undo() if isValid(widget) else None)
 
 
 def watch(widget, callback):
@@ -1445,8 +1439,4 @@ def patches():
         (MainWindow, '_start_background_checks', started),
         (Label, '__init__', lambda _: clock.breathe()),
         (LogPage, 'showEvent', file_updates), (DiagnosisPage, 'showEvent', file_updates)]
-    from src.look import pages, settings
-    for more, later in (settings.patches(), popups.patches(), pages.patches()):
-        change += more
-        after += later
     return change, after

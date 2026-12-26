@@ -18,6 +18,25 @@ from src.daily_flow import daily_order
 QT = all(importlib.util.find_spec(name) for name in ('PySide6', 'ok', 'numpy'))
 
 
+class LookImports(unittest.TestCase):
+    def test_components_have_no_import_cycle_even_inside_functions(self):
+        from graphlib import TopologicalSorter
+        from tests.test_architecture import ROOT, module_edges
+
+        modules = dict(module_edges(path.relative_to(ROOT), path.read_bytes())
+                       for path in (ROOT / 'src/look').glob('*.py'))
+        graph = TopologicalSorter()
+        for source, (_, edges) in modules.items():
+            for _, target in edges:
+                if not target.startswith('src.look.') and target != 'src.look':
+                    continue
+                # from src.look import shell 指向子模块，导入函数则指向定义它的模块。
+                while target and target not in modules:
+                    target = target.rpartition('.')[0]
+                graph.add(source, target)
+        graph.prepare()
+
+
 @unittest.skipUnless(QT, '需要 OK 和 Qt')
 class LookTests(unittest.TestCase):
     @classmethod
@@ -31,8 +50,7 @@ class LookTests(unittest.TestCase):
         from ok.ui.qt.kit.theme import DARK_TOKENS, LIGHT_TOKENS
         from ok.ui.qt.MainWindow import MainWindow
         from ok.ui.qt.tasks.tasks_page import TasksPage
-        from src.look import shell
-        changes, after = shell.patches()
+        changes, after = look._patches()
         self.spots = [(qss, '_TEMPLATE'), (theme, 'accent'), (theme, 'color'), (TasksPage, '__init__'),
                       *((MainWindow, name) for name in ('__init__', 'add_page', 'remove_page', 'switch_to')),
                       *((owner, name) for owner, name, _ in (*changes, *after))]
@@ -72,9 +90,15 @@ class LookTests(unittest.TestCase):
         log.assert_called_once()
         self.assertUntouched()
 
+    def test_installation_preserves_component_order_in_both_groups(self):
+        from src.look import pages, popups, settings, shell
+        expected = [part.patches() for part in (shell, settings, popups, pages)]
+        for actual, groups in zip(look._patches(), zip(*expected, strict=True), strict=True):
+            self.assertEqual([(owner, name) for owner, name, _ in actual],
+                             [(owner, name) for group in groups for owner, name, _ in group])
+
     def test_failure_half_way_restores_everything(self):
-        from src.look import shell
-        changes, after = shell.patches()
+        changes, after = look._patches()
         seen = []
 
         def fail(_):
@@ -82,7 +106,7 @@ class LookTests(unittest.TestCase):
             raise RuntimeError('接到一半')
 
         broken = [*changes, (changes[0][0], 'paintEvent', fail)]
-        with patch.object(shell, 'patches', return_value=(broken, after)), patch.object(look, '_log'):
+        with patch.object(look, '_patches', return_value=(broken, after)), patch.object(look, '_log'):
             self.assertFalse(look.install())
         self.assertNotEqual(seen[0][0], self.before[0])  # 出错之前确实已经换了一批
         self.assertUntouched()
@@ -108,6 +132,24 @@ class LookTests(unittest.TestCase):
         seen.clear()
         box.grab()
         self.assertEqual(set(seen), {'原来的'})
+
+    def test_rollback_skips_deleted_widgets_and_keeps_reverse_order(self):
+        from PySide6.QtWidgets import QWidget
+        from shiboken6 import delete
+        from src.look.shell import restore
+
+        live, gone = QWidget(), QWidget()
+        self.addCleanup(live.deleteLater)
+        calls = []
+        restore(live, lambda: calls.append('first'))
+        restore(gone, lambda: calls.append('deleted'))
+        restore(live, lambda: calls.append('last'))
+        delete(gone)
+        with patch.object(look, '_log'):
+            look.uninstall()
+            look.uninstall()
+        self.assertEqual(calls, ['last', 'first'])
+        self.assertUntouched()
 
     def test_header_shows_the_icon_of_the_program(self):
         from PySide6.QtGui import QColor, QIcon, QPixmap

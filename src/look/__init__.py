@@ -3,9 +3,11 @@ from importlib import import_module
 import json
 from pathlib import Path
 
+from .patching import log as _log, patch as _patch, undo_stack as _undo
+
 OPTION, SWITCH = '界面', '新界面'
 VERSION = '3.0.26'  # 只在核对过的框架版本上装
-_undo, _wins, _desks, _using, _kept = [], [], [], [], []
+_wins, _desks, _using = [], [], []
 
 
 def option():
@@ -23,23 +25,15 @@ def wanted(folder):
         return True
 
 
-def _log(text, error=None):
-    from ok import Logger
-    logger = Logger.get_logger(__name__)
-    logger.error(text, error) if error else logger.warning(text)
-
-
-def _patch(owner, name, change):
-    """换掉一处，记下怎么还原。"""
-    had, raw, old = name in vars(owner), vars(owner).get(name), getattr(owner, name)
-    new = now = change(old)
-    if callable(new) and callable(old):
-        def now(*args, **kwargs):
-            return (new if _undo else old)(*args, **kwargs)
-        # Qt 会记住控件用过的函数，还原以后仍去找它。所以换上去的一直留着不回收，还原以后改走原来的。
-        _kept.append(now)
-    setattr(owner, name, now)
-    _undo.append(lambda: setattr(owner, name, raw) if had else delattr(owner, name))
+def _patches():
+    """安装入口统一收集各组件的改动，先替换全部方法，再追加行为。"""
+    from src.look import pages, popups, settings, shell
+    changes, afters = [], []
+    for component in (shell, settings, popups, pages):
+        change, after = component.patches()
+        changes.extend(change)
+        afters.extend(after)
+    return changes, afters
 
 
 def _after(owner, name, more):
@@ -114,7 +108,7 @@ def install():
         _patch(theme, '_refresh', style.lazily)
         _patch(theme, 'accent', lambda _: lambda: theme.color('accent_fixed'))
         _patch(theme, 'color', lambda old: lambda name: old('on_go' if name == 'on_accent' else name))
-        changes, afters = shell.patches()
+        changes, afters = _patches()
         for item in changes:
             _patch(*item)
         for item in afters:

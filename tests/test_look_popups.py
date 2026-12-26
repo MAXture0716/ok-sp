@@ -194,6 +194,18 @@ class PopupTests(unittest.TestCase):
         self.assertIsNone(card.graphicsEffect())
         self.assertFalse(card.property('glass'))
 
+    def test_optional_transition_failure_keeps_the_original_logger(self):
+        from src.look import popups
+        error = RuntimeError('过渡失败')
+
+        def fail():
+            raise error
+
+        with patch('ok.Logger.get_logger') as logger:
+            self.assertIsNone(popups.quietly(fail))
+        logger.assert_called_once_with('src.look')
+        logger.return_value.error.assert_called_once_with('弹出的过渡没有做成', error)
+
     def test_page_change_and_smaller_window_do_not_leave_an_old_picture(self):
         card = self.card()
         card.popup(self.button, above=False)
