@@ -4,8 +4,9 @@ from decimal import Decimal
 import re
 
 from src.daily_flow.contracts import ActionPlan
+from src.daily_flow.idle_balance import read_idle_balance as _energy
 from src.daily_flow.reward_budget import claim_allowed
-from src.daily_flow.modules.riding_reward import _energy
+from src.daily_flow.reward_result import NOT_SUBMITTED, PENDING, VERIFIED, Claim
 
 NEEDS = ('vine_reward_claim', 'vine_reward_preview', 'vine_reward_coin')
 COST = 5            # 每份奖励的空闲行程。「领取次数」按份数授权，一次可领多份（#230）
@@ -25,9 +26,7 @@ UNREAD_FRAMES = 8
 ADJUST_READS = 10
 OUTCOMES = ('竞秘失败', '竞秘胜利', '竞秘成功')
 
-# 三种结果。未提交：未写待核记录、未发送；已提交待核验：已写记录并交给输入驱动，结果不明；
-# 已核验：连续两帧新画面确认道具到账且行程按单笔扣减。
-NOT_SUBMITTED, PENDING, VERIFIED = '未提交', '已提交待核验', '已核验'
+# 红藤的已核验需要连续两帧新画面确认道具到账且行程按单笔扣减。
 REASONS = {
     'unauthorised': '未开启红藤领奖或本轮行程上限不足',
     'round_win': '当前是回合胜利，不是整局结算',
@@ -71,19 +70,6 @@ class Reward:
     @property
     def cost(self):
         return self.shares * COST
-
-
-class Claim(int):
-    """单次领奖结果。按整数比较时与原接口相同（核验消耗点数），另带阶段和原因供提示。"""
-
-    def __new__(cls, cost, stage, reason=None, text=''):
-        value = super().__new__(cls, cost)
-        value.stage, value.reason, value.text = stage, reason, text
-        return value
-
-    def __reduce__(self):
-        # 复制和序列化时保留阶段与原因；默认的 int 归约会丢掉 __new__ 的必需参数。
-        return (type(self), (int(self), self.stage, self.reason, self.text))
 
 
 class RewardUncertain(RuntimeError):

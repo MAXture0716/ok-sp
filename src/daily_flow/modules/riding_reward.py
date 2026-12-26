@@ -1,8 +1,8 @@
 """皇家骑术竞技赛的单次结算。行程扣减和道具页是两段先后出现的回执。"""
 from dataclasses import dataclass
-import re
 
 from src.daily_flow.contracts import ActionPlan
+from src.daily_flow.idle_balance import read_idle_balance as _energy
 from src.daily_flow.reward_budget import claim_allowed
 
 NEEDS = ('ride_reward_claim', 'ride_reward_coin')
@@ -16,16 +16,6 @@ class Reward:
     energy: int | None = None
     point: tuple[int, int] | None = None
     amount: int = 0
-
-
-def _energy(frame, task):
-    # 扣减后的行程在录像中只出现 9 帧，沿用漫游单行识别，跳过整图文字检测。
-    answers = task.executor.ocr_lib('default').ocr(frame[40:83, 1736:1842, :3], det=False)[0]
-    if not answers or len(answers) != 1:
-        return None
-    text, score = answers[0]
-    match = re.fullmatch(r'([0-9]{1,3})/300', text.strip())
-    return int(match[1]) if match and score >= .90 and int(match[1]) <= 300 else None
 
 
 def read_reward(frame, task, hit, *, debit_only=False):

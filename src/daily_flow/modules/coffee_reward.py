@@ -6,9 +6,9 @@ from dataclasses import dataclass
 import re
 
 from src.daily_flow.contracts import ActionPlan
-from src.daily_flow.modules.vine_reward import NOT_SUBMITTED, Claim
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.reward_budget import claim_allowed, idle_limit
+from src.daily_flow.reward_result import NOT_SUBMITTED, Claim
 from src.daily_flow.window_retry import WindowRetry, read_guarded
 
 COSTS = 4, 6, 15, 20    # 各关领奖要的空闲行程，每点换 1000 古董币
