@@ -320,8 +320,10 @@ def show_resume_preview(
     复用 #375 的运行中保护，仅提供只读预览与明确确认（清除旧进度准备新一轮 / 确认预览），
     不自动开跑、不发送游戏输入、不清除待核验记录、缺少依据时禁止执行消费操作。
     """
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QCheckBox, QTextBrowser
+    from queue import SimpleQueue
+    from threading import Event
+    from PySide6.QtCore import Qt, QThreadPool, QTimer
+    from PySide6.QtWidgets import QCheckBox, QPushButton, QTextBrowser
     from ok.ui.qt.kit import Dialog, Label
     from src.daily_preset_dialog import busy
 
@@ -334,20 +336,18 @@ def show_resume_preview(
     cp_path = checkpoint_path_for(task) if store is None else store.path
     active_store = store or resume.CheckpointStore(cp_path)
     active_journal = journal or journal_for(cp_path)
-    task_config = getattr(task, 'config', None)
-    order, digest = current_order_and_digest(task_config, task=task)
 
-    model = inspect_resume(
-        active_store,
-        current_order=order,
-        current_config_digest=digest,
-        current_config=task_config,
-        current_cycle_key=current_cycle_key,
-        current_account_digest=current_account_digest,
-        current_budget=current_budget,
-        journal=active_journal,
-        in_progress=False,
-    )
+    def inspect(cycle, account):
+        config = getattr(task, 'config', None)
+        order, digest = current_order_and_digest(config, task=task)
+        return inspect_resume(
+            active_store, current_order=order, current_config_digest=digest, current_config=config,
+            current_cycle_key=cycle, current_account_digest=account, current_budget=current_budget,
+            journal=active_journal, in_progress=busy(task),
+        )
+
+    model = inspect(current_cycle_key, current_account_digest)
+    verify = getattr(task, 'preview_checkpoint_identity', None)
 
     class ResumeDialog(Dialog):
         def __init__(self):
@@ -368,6 +368,18 @@ def show_resume_preview(
                 )
             self.body.addWidget(self.summary)
 
+            self.check_account = QPushButton('核对当前账号和刷新周期')
+            self.check_account.setObjectName('checkDailyAccount')
+            self.check_account.setToolTip('仅读取已连接的国服普通桌面窗口。保持左下角 UID 可见。不会启动游戏或执行任务。')
+            self.check_account.setVisible(model.has_checkpoint and model.reason_code != 'corrupt' and callable(verify))
+            self.check_account.clicked.connect(self._check_account)
+            self.body.addWidget(self.check_account)
+            self.poll = QTimer(self)
+            self.poll.setInterval(60)
+            self.poll.timeout.connect(self._show_check)
+            self.results = SimpleQueue()
+            self.closed_check = Event()
+
             self.confirm_box = QCheckBox('我已核对以上进度、待核验限制及依据（此操作仅清除旧进度文件，不自动开跑、不解除待核验锁）')
             self.confirm_box.toggled.connect(self._sync_ok)
             self.confirm_box.setVisible(model.has_checkpoint)
@@ -382,6 +394,56 @@ def show_resume_preview(
             self.body.addWidget(self.status)
             self._sync_ok()
 
+        def _check_account(self):
+            if self.poll.isActive() or busy(task):
+                self.status.setText('请等当前任务结束后再核对。')
+                return
+            self.confirm_box.setChecked(False)
+            self.confirm_box.setEnabled(False)
+            self.check_account.setEnabled(False)
+            self.status.setText('正在核对两张新画面。请保持游戏窗口和账号不变。')
+            results = self.results
+            cancelled = self.closed_check.is_set
+
+            def read():
+                # 后台只读截图，不接触窗口控件。对话框关闭时自然丢弃未送达的结果。
+                try:
+                    result = verify(cp_path, cancelled)
+                except Exception:
+                    result = None
+                results.put(result)
+
+            self.poll.start()
+            QThreadPool.globalInstance().start(read)
+
+        def _show_check(self):
+            if self.results.empty():
+                return
+            self.poll.stop()
+            evidence = self.results.get()
+            self.check_account.setEnabled(True)
+            if busy(task):
+                self.status.setText('任务已启动，核对结果已丢弃。请结束任务后重新打开。')
+                return
+            self.confirm_box.setEnabled(True)
+            account = getattr(evidence, 'account_digest', '')
+            cycle = getattr(evidence, 'cycle_key', '')
+            self.model = inspect(cycle, account)
+            if not self.model.has_checkpoint:
+                self.summary.setPlainText(self.model.headline)
+                self.confirm_box.hide()
+                self.check_account.hide()
+                self._sync_ok()
+                self.status.setText('进度已发生变化，请重新打开预览。')
+                return
+            self.summary.setHtml(format_resume_html(self.model))
+            if not account or not cycle:
+                self.status.setText('未能核对。请保持国服普通桌面窗口可见、UID 清晰。北京时间 04:00 至 05:00 暂不核对。')
+            elif self.model.can_resume:
+                self.status.setText('本次核对一致。这里只预览剩余任务，不会开跑。')
+            else:
+                self.status.setText('当前画面已读取。请查看上方无法沿用进度的原因。')
+
         def _sync_ok(self):
             if not self.model.has_checkpoint:
                 self.ok_button.setEnabled(True)
@@ -391,7 +453,7 @@ def show_resume_preview(
         def validate(self):
             if not self.model.has_checkpoint:
                 return True
-            if not self.confirm_box.isChecked():
+            if self.poll.isActive() or not self.confirm_box.isChecked():
                 return False
             try:
                 clear_checkpoint_only(active_store, task=task)
@@ -404,8 +466,10 @@ def show_resume_preview(
     dialog = ResumeDialog()
     try:
         accepted = dialog.exec()
-        if accepted and model.has_checkpoint:
+        if accepted and dialog.model.has_checkpoint:
             desk.hint('已清除上轮断点进度（待核验记录保持原样，未自动开跑）')
-        return model
+        return dialog.model
     finally:
+        dialog.closed_check.set()
+        dialog.poll.stop()
         dialog.deleteLater()

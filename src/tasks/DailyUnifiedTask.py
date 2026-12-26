@@ -254,6 +254,10 @@ class DailyUnifiedTask(BaseSPTask):
             self.info_set('窗口打断', f'停止等待：{error}')
             return False
 
+    def preview_checkpoint_identity(self, path, cancelled):
+        from src.daily_checkpoint_context import preview_identity
+        return preview_identity(self, path, cancelled)
+
     def run(self):
         config = dict(getattr(self, 'config', None) or self.default_config)
         # 一次性手动任务。显式禁用始终优先，旧设置无需迁移。
@@ -269,11 +273,21 @@ class DailyUnifiedTask(BaseSPTask):
         last_report = None
         journal = None
 
+        def _started():
+            # 主流程与仅追加玩法共用这次核对。必须先取得各自的窗口租约、通过待核检查。
+            if recorder.activated:
+                return
+            from src.daily_checkpoint_context import read_bound_identity
+            recorder.activate()
+            identity = read_bound_identity(self, recorder.store.path, create=True)
+            recorder.account_digest = identity.account_digest
+            recorder.cycle_key = identity.cycle_key
+
         def _on_progress(rep, stage, exc=None):
             nonlocal last_report
             last_report = rep
             if stage == 'acquired':
-                recorder.activate()
+                _started()
                 return
             if self.shared_budget is not None:
                 self.shared_budget.check_records(journal)
@@ -294,7 +308,7 @@ class DailyUnifiedTask(BaseSPTask):
                     config, daily=self, fallback_order=[m.module_id for m in modules])
             self.checkpoint_journal = journal
             self._checkpoint_progress = _on_progress
-            self._extra_started = recorder.activate
+            self._extra_started = _started
             orchestrator = DailyOrchestrator(
                 self, modules, gateway, config=config,
                 propagate_exceptions=(FinishedException, TaskDisabledException),
