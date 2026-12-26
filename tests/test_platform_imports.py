@@ -33,6 +33,7 @@ NEEDS_PLATFORM = {
     'src.look.controls': 'Qt',
     'src.look.desk': 'Qt',
     'src.look.melt': 'Qt',
+    'src.look.pages': 'Qt',
     'src.look.popups': 'Qt',
     'src.look.settings': 'Qt',
     'src.look.shell': 'Qt',

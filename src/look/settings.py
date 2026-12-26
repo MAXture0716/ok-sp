@@ -4,11 +4,11 @@ from PySide6.QtGui import QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
 from ok.ui.qt.kit import theme
-from src.look import glass
+from src.look import glass, style
 from src.look.controls import LEFT, Ink, blend, font, short, solid, tone
-from src.look.melt import Strips
 from src.look.motion import LEAD, LIGHT, OUT, POP, TRAIL, Spring, animations, clock, cut
-from src.look.shell import SMOOTH, watch
+from src.look.melt import Strips
+from src.look.shell import SMOOTH, restore, spread, watch
 
 
 class Mark:
@@ -43,9 +43,9 @@ class Rail:
         self.hover = {item: Spring(0, LIGHT, .004, [item.update]) for item in self.items}
         self.size = {item: Spring(1, POP, .0005, [item.update]) for item in self.items}
         self.ink = {item: Ink(page, self.update) for item in self.items}
+        self.eyes = {item: watch(item, self.event) for item in self.items}
         for item in self.items:
             item.rail = self
-            watch(item, self.event)
         page.anchor_group.buttonToggled.connect(self.follow)
 
     def update(self):
@@ -221,7 +221,18 @@ class Reel(QWidget):
 
 def dress(page):
     if page.anchors:
-        page.rail = Rail(page)
+        rail = page.rail = Rail(page)
+
+        def undo():
+            rail.reel.finish()
+            rail.reel.deleteLater()
+            page.anchor_group.buttonToggled.disconnect(rail.follow)
+            for item, eye in rail.eyes.items():
+                item.removeEventFilter(eye)
+                del item.rail
+            del page.rail
+
+        restore(page, undo)
 
 
 def page_paint(original):
@@ -255,8 +266,21 @@ def follow(original):
     return run
 
 
+def recolor(original):
+    """「浅色」「深色」也像右上角的「外观」那样，从点的地方铺开。"""
+    def run(page, key):
+        from ok.ui.qt.common.config import cfg
+        win, tabs = page.window(), page.theme_tabs
+        if key == cfg.theme_mode or not hasattr(win, 'look_paint'):
+            return original(page, key)
+        change = (lambda: original(page, key)) if key == 'auto' else lambda: style.choose(glass.state['set'], key == 'dark')
+        spread(win, change, tabs.mapTo(win, tabs.item(key).geometry().center()))
+    return run
+
+
 def patches():
     from ok.ui.qt.settings.settings_page import AnchorItem, SettingsPage
     change = [(SettingsPage, 'paintEvent', page_paint), (AnchorItem, 'paintEvent', entry_paint),
-              (SettingsPage, 'scroll_to', scroll_to), (SettingsPage, '_sync_anchor', follow)]
+              (SettingsPage, 'scroll_to', scroll_to), (SettingsPage, '_sync_anchor', follow),
+              (SettingsPage, '_set_theme', recolor)]
     return change, [(SettingsPage, '__init__', dress)]

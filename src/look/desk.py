@@ -3,11 +3,12 @@
 启动、停止、读写设置都用框架原来的函数，这里只管样子和操作。框架自带的列表和详情仍在，只是藏起来。
 """
 from functools import lru_cache
+from itertools import groupby
 from math import hypot
 from time import monotonic
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QFontMetricsF, QLinearGradient, QPainter, QPixmap
+from PySide6.QtGui import QFont, QFontMetricsF, QLinearGradient, QPainter, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QFrame, QScrollArea, QTextBrowser, QWidget
 
 from ok import og
@@ -18,6 +19,7 @@ from src.daily_flow import daily_order, extras
 from src.look import glass
 from src.look.controls import Field, Menu, Pill, Segments, Toggle
 from src.look.icons import icon
+from src.look.melt import FOLD, seen
 from src.look.motion import (CLOSE, DROP, FLOW, LIGHT, OUT, PAGE, POP, SLIDE, WINDOW, Spring, clock, cut, mix)
 from src.look.popups import Help, Twin
 from src.look.tasklist import TaskList, symbol_of
@@ -846,9 +848,63 @@ class More(QWidget):
                          icon('next', theme.color('text_secondary').name(), 11, self.devicePixelRatioF()))
 
 
+def deal(owner, parent, keys, kind):
+    """小窗和任务卡片共用。保留原来的控件和焦点，收起一半又点开就让同一行往回走。"""
+    old = {f.key: f for f in owner.fields}
+    live = seen(parent)
+    fields = []
+    for key in keys:
+        field = old.pop(key, None)
+        if field is None:
+            field = Field(owner.task, key, kind, SYMBOL.get(short(key), 'gear'), parent=parent)
+            field.changed.connect(owner.edited)
+            field.reveal = Spring(0, FOLD, .002)
+            if kind == 'card':
+                field.lit.heard.append(owner.update)
+        fields.append(field)
+    for i, field in enumerate(owner.fields):
+        if field.key in old:
+            fields.insert(i, field)
+    owner.fields = fields
+    for field in fields:
+        on = field.key not in old
+        field.setEnabled(on)
+        spring = field.reveal
+        spring.heard = []
+        spring.aim(on) if live else spring.jump(on)
+        spring.heard = [owner.arrange]
+    owner.arrange()
+
+
+def place_fields(fields, x, y, wide, gap):
+    """从上方那一项下面露出来。下方的行和按钮跟着挪，露出的部分就能点。"""
+    # 一起展开的几行从上往下依次露出来。
+    for progress, group in groupby(fields, key=lambda f: f.reveal.x):
+        rows = list(group)
+        for i, field in enumerate(rows):
+            field.portion = cut(len(rows) * progress - i)
+    for field in fields[:]:
+        k = field.portion
+        if not field.reveal.x and not field.reveal.to:
+            fields.remove(field)
+            field.hide()
+            field.deleteLater()
+            continue
+        high = max(field.minimumHeight(), field.preferred_height(wide))
+        height = round(high * k)
+        field.setGeometry(x, y + height - high, wide, high)
+        if height < high:
+            field.setMask(QRegion(0, high - height, wide, height))
+        elif not field.mask().isEmpty():
+            field.clearMask()
+        field.setVisible(height > 0)
+        y += height + round(gap * k)
+    return y
+
+
 class Sheet(QWidget):
     """点箭头：这一块自己展开成设置，改完收回去。最上面一行就是它本身，小结跟着设置变；半路再点会原路折返。"""
-    PAD, WIDE, HEAD, ROW = 60, 316, 64, 44
+    PAD, WIDE, HEAD = 60, 316, 64
 
     def __init__(self, desk, owner, tile, count):
         self.host = desk.window()
@@ -857,7 +913,6 @@ class Sheet(QWidget):
         self.task, self.on, self.ready, self.images, self.fields = tile.task, False, False, [], []
         self.back = None
         self.grow = Spring(0, WINDOW, .002, [self.follow])
-        self.tall = Spring(0, PAGE, .1, [self.follow])
         self.rows = QWidget(self)
         self.rows.hide()
         self.all = None
@@ -875,30 +930,21 @@ class Sheet(QWidget):
         self.raise_()
 
     def build(self):
-        for field in self.fields:
-            field.hide()
-            field.deleteLater()
-        self.fields, y = [], 0
-        for key in shown(self.task, self.tile.keys):
-            field = Field(self.task, key, 'line', SYMBOL.get(short(key), 'gear'), parent=self.rows)
-            high = max(self.ROW, field.preferred_height(self.WIDE - 16))
-            field.setGeometry(0, y, self.WIDE - 16, high)
-            field.changed.connect(self.edited)
-            field.show()
-            self.fields.append(field)
-            y += high
+        deal(self, self.rows, shown(self.task, self.tile.keys), 'line')
+
+    def arrange(self):
+        y = place_fields(self.fields, 0, 0, self.WIDE - 16, 0)
         if self.all:
             self.all.setGeometry(0, y, self.WIDE - 16, 38)
             self.all.show()
             y += 38
         self.rows.setFixedSize(self.WIDE - 16, y + 12)
-        high = self.HEAD + y + (8 if self.all else 12)
-        self.tall.aim(high) if self.on else self.tall.jump(high)
-        self.high = high
+        self.high = self.HEAD + y + (8 if self.all else 12)
+        self.follow()
 
     def edited(self, key):
-        if [f.key for f in self.fields] != shown(self.task, self.tile.keys):
-            QTimer.singleShot(0, self, lambda: (self.build(), self.follow()))
+        if [f.key for f in self.fields if f.reveal.to] != shown(self.task, self.tile.keys):
+            self.build()
         self.tile.say.say(self.tile.words())
         self.desk.edited(self)
 
@@ -949,7 +995,7 @@ class Sheet(QWidget):
 
     def big(self):
         a, w, h = self.small(), self.host.width(), self.host.height()
-        return QRectF(cut(a.x(), 14, w - self.WIDE - 14), cut(a.y(), 14, max(14, h - self.tall.x - 16)), self.WIDE, self.tall.x)
+        return QRectF(cut(a.x(), 14, w - self.WIDE - 14), cut(a.y(), 14, max(14, h - self.high - 16)), self.WIDE, self.high)
 
     def follow(self):
         x = self.grow.x
@@ -1077,25 +1123,11 @@ class CardsBody(Panel):
         self.build()
 
     def build(self):
-        old = {f.key: f for f in self.fields}
-        self.fields = []
-        for key in shown(self.task, self.keys):
-            field = old.pop(key, None)
-            if field is None:
-                note = (getattr(self.task, 'config_description', None) or {}).get(key)
-                field = Field(self.task, key, 'card', SYMBOL.get(short(key), 'gear'), note, parent=self)
-                field.changed.connect(self.edited)
-                field.lit.heard.append(self.update)
-                field.show()
-            self.fields.append(field)
-        for field in old.values():
-            field.hide()
-            field.deleteLater()
-        self.arrange()
+        deal(self, self, shown(self.task, self.keys), 'card')
 
     def edited(self, key):
-        if [f.key for f in self.fields] != shown(self.task, self.keys):
-            QTimer.singleShot(0, self, self.build)
+        if [f.key for f in self.fields if f.reveal.to] != shown(self.task, self.keys):
+            self.build()
         self.dims()
         self.desk.edited(self)
 
@@ -1108,11 +1140,8 @@ class CardsBody(Panel):
                 field.set_dim(allow is False)
 
     def arrange(self):
-        x, wide, y = Cards.LEFT, min(max(self.width() - Cards.LEFT - 14, 280), 900), 8
-        for field in self.fields:
-            high = max(76, field.preferred_height(int(wide)))
-            field.setGeometry(x, y, int(wide), high)
-            y += high + 10
+        x, wide = Cards.LEFT, min(max(self.width() - Cards.LEFT - 14, 280), 900)
+        y = place_fields(self.fields, x, 8, wide, 10)
         self.title, reset = y + 10, self.desk.reset
         if reset.parent() is self:
             reset.move(int(x + wide - reset.width()), y + 4)
@@ -1136,7 +1165,14 @@ class CardsBody(Panel):
 
     def scene(self, p, d, skip=None, frost=None):
         for field in self.fields:
-            glass.plate(p, QRectF(field.geometry()), 'card', d, lit=.8 * cut(field.lit.x))
+            box = QRectF(field.geometry())
+            k = field.portion
+            box.setTop(box.bottom() - round(box.height() * k))
+            if box.height() > 1:
+                p.save()
+                p.setOpacity(p.opacity() * k)
+                glass.plate(p, box, 'card', d, lit=.8 * cut(field.lit.x))
+                p.restore()
         for tile in self.tiles:
             if tile is not skip:
                 tile.paint(p, d)
@@ -1195,7 +1231,7 @@ class Stage(QWidget):
         self.setGeometry(self.desk.right.rect())
         self.show()
         self.raise_()
-        self.follow()
+        # 调用方接下来才给弹簧设目标，等第一帧再检查是否停稳。
 
     def follow(self):
         if all(s.x == s.to and not s.v for s in self.springs) and not any(s in clock.moving for s in self.springs):
@@ -1410,10 +1446,10 @@ class Desk(QWidget):
 
     def swap(self, change, way=1):
         """换内容：旧的快速淡出，新的一块一块滑进来。"""
-        seen = self.right.isVisible() and way and not clock.still
-        before = picture(self.right) if seen else None
+        before = picture(self.right) if way and seen(self.right) else None
+        self.stage.stop()
         change()
-        if not seen:
+        if before is None:
             return
         after = picture(self.right)
         out, springs, movers = Spring(1, OUT, .01), [], []
@@ -1592,9 +1628,8 @@ class Desk(QWidget):
         self.back.show()
         self.arrange()
         self.cards.body.arrange()
-        if clock.still:
-            return
-        self.grow_cards(at, rows, tile)
+        if seen(self.right):
+            self.grow_cards(at, rows, tile)
 
     def grow_cards(self, at, rows, tile):
         body, d = self.cards.body, self.devicePixelRatioF()
@@ -1669,7 +1704,8 @@ class Desk(QWidget):
             return
         self.close_sheet(True)
         d, top = self.devicePixelRatioF(), QPointF(cards.x(), cards.y() - cards.verticalScrollBar().value())
-        parts = [(QRectF(f.geometry()).translated(top), picture(f), cut(f.lit.x)) for f in cards.body.fields]
+        live = seen(self.right)
+        parts = [(QRectF(f.geometry()).translated(top), picture(f), cut(f.lit.x)) for f in cards.body.fields] if live else []
         self.came = self.cards = None
         cards.hide()
         cards.deleteLater()
@@ -1682,9 +1718,9 @@ class Desk(QWidget):
         self.hint()
         self.refresh()
         self.arrange()
-        if clock.still:
-            return
         self.stage.stop()
+        if not live:
+            return
         goal = tile.rect().translated(self.board.x(), self.board.y())
         whole, show = picture(self.right), Spring(0, PAGE, .004)
         movers, springs = [self.slide(whole, QRectF(self.right.rect()), show, -14)], [show]
