@@ -1,0 +1,82 @@
+"""按新的周本消耗计划执行多场重案回顾。
+
+每周最多三次、两个周本：次数消耗/全部消耗都给出按顺序的 (周本, 次数) 清单。
+每次开战仍走 weekly_review_runner.WeeklyReviewModule 的同一套实机识别、开战、
+领奖确认与待核账本；本模块只负责逐场调用、累计回执、在次数用尽时跳过该周本，
+并在任何未核验结果上立即停手。发布前只做过离线 Fake 验证，不是实机成功证据。
+"""
+from __future__ import annotations
+
+from src.daily_flow import consumption_plan as consumption
+from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
+from src.daily_flow.modules import weekly_review_runner
+from src.daily_flow.modules.weekly_review import WeeklyLedger
+
+
+class WeeklyPlanModule:
+    module_id = weekly_review_runner.WeeklyReviewModule.module_id
+    config_key = weekly_review_runner.INTERACTION_KEY
+    order = weekly_review_runner.WeeklyReviewModule.order
+    evidence_level = EvidenceLevel.PC_TEST
+    supports_menu = True
+    halt_on_failure = True
+
+    def __init__(self, entries, ledger=None):
+        self.entries = tuple((dungeon, count) for dungeon, count in entries if count > 0)
+        self.ledger = ledger or WeeklyLedger()
+        self.title = '重案回顾（每周）'
+
+    def _result(self, status, note, *, home=True, actions=0, verified=0):
+        return ModuleResult(self.module_id, status, self.title, self.evidence_level,
+                            actions=actions, verified_actions=verified,
+                            returned_home=home, returned_menu=False, note=note)
+
+    def _current_plan(self, task):
+        plan = consumption.weekly_plan(getattr(task, 'config', None) or {})
+        if not plan.ok:
+            return None, plan.error
+        planned = tuple((dungeon, count) for dungeon, count in plan.allocations if count > 0)
+        if planned != self.entries:
+            return None, '周本次数设置在本轮运行中已变化，未再发送输入。'
+        return plan, None
+
+    def run(self, task, lease, gateway, *, keep_menu=False):
+        plan, problem = self._current_plan(task)
+        if plan is None:
+            return self._result(ModuleStatus.NOT_AUTHORIZED, problem)
+        actions = verified = completed = 0
+        notes = []
+        for dungeon, count in self.entries:
+            for _index in range(count):
+                # 每场开战前重新核对授权与清单：设置被关闭或改动就立即停手。
+                plan, problem = self._current_plan(task)
+                if plan is None:
+                    status = ModuleStatus.PARTIAL if completed else ModuleStatus.NOT_AUTHORIZED
+                    return self._result(status, '\n'.join([*notes, problem]),
+                                        actions=actions, verified=verified)
+                single = weekly_review_runner.WeeklyReviewModule(
+                    self.ledger, dungeon=dungeon, claim_allowed=True)
+                result = single.run(task, lease, gateway, keep_menu=keep_menu)
+                actions += result.actions
+                verified += result.verified_actions
+                if result.status is ModuleStatus.SKIPPED_COOLDOWN:
+                    # 该周本本周可收取次数已用尽：这是计划的正常边界，换下一个周本。
+                    notes.append(result.note)
+                    break
+                if result.status is not ModuleStatus.COMPLETED:
+                    return self._result(result.status, '\n'.join([*notes, result.note]),
+                                        home=bool(result.returned_home),
+                                        actions=actions, verified=verified)
+                completed += 1
+                notes.append(f'第 {completed} 场 · {dungeon}：{result.note}')
+        planned = sum(count for _, count in self.entries)
+        if completed == 0:
+            if notes and any('本周' in note and ('用尽' in note or '为 0' in note) for note in notes):
+                return self._result(ModuleStatus.SKIPPED_COOLDOWN, '\n'.join(notes))
+            return self._result(ModuleStatus.SKIPPED_NO_WORK,
+                                '\n'.join(notes) or '周本计划没有可执行场次。')
+        return self._result(
+            ModuleStatus.COMPLETED,
+            f'重案回顾（每周）：按计划最多 {planned} 场，已核验领奖并回到大世界 {completed} 场。\n'
+            + '\n'.join(notes),
+            actions=actions, verified=verified)

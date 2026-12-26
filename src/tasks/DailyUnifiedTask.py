@@ -14,9 +14,10 @@ from src.daily_flow.modules import estate_assist, gift, gift_plan
 from src.daily_flow.modules.mail import MailModule
 from src.daily_flow.modules.menu_rewards import AchievementModule, ReputationModule
 from src.daily_flow.modules.roam import RoamModule
-from src import task_settings
+from src import task_settings, weekly_ledger_ui
 from src.daily_flow import consumption_plan as consumption
-from src.daily_flow.modules import combat, energy_refill, training_run
+from src.daily_flow.modules import (combat, energy_refill, training_run, weekly_plan_runner, weekly_review,
+                                    weekly_review_runner)
 from src.daily_flow.modules.daily_training import DailyTraining, DailyTrainingAll, DailyTrainingCount
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
@@ -29,6 +30,7 @@ from src.daily_flow.window_retry import INTERRUPTIONS
 # 弹窗或失焦后等待窗口恢复的上限（秒）。超时则停止后续自动输入。
 RESUME_WAIT_SECONDS = 60
 TIMEOUT = '总超时（秒）'
+WEEKLY_TOGGLE = '自动重案回顾'
 
 
 def migrate_config(raw, config):
@@ -38,7 +40,14 @@ def migrate_config(raw, config):
     全新配置保留默认「全部消耗」（自动历练总开关仍默认关闭）。
     """
     notes = list(training_run.migrate_daily(raw, config) or [])
-    return notes + consumption.migrate_training(raw, config)
+    if '重案回顾（每周）' in raw:
+        # config 已合并了新默认值；只有旧文件里还没有新键时才继承旧开关。
+        if WEEKLY_TOGGLE not in raw:
+            config[WEEKLY_TOGGLE] = raw.get('重案回顾（每周）') is True
+            notes.append('已将旧周本设置「重案回顾（每周）」迁移为「自动重案回顾」')
+        raw.pop('重案回顾（每周）', None)
+        config.pop('重案回顾（每周）', None)
+    return notes + consumption.migrate_training(raw, config) + consumption.migrate_weekly(raw, config)
 
 
 def preview(daily, config, shared, estimate):
@@ -103,7 +112,9 @@ class DailyUnifiedTask(BaseSPTask):
         training_run.configure(self, daily=True)
         from src import consumption_ui
         consumption_ui.configure_training(self)
+        consumption_ui.configure_weekly(self)
         self.default_config.update({
+            WEEKLY_TOGGLE: False,
             combat.ATTACK: True,
             combat.OPTIONAL['parry']: True,
             combat.OPTIONAL['dodge']: True,
@@ -115,20 +126,34 @@ class DailyUnifiedTask(BaseSPTask):
             **dict.fromkeys(extras.TASKS, False),
             '保存执行报告': True,
             TIMEOUT: 600,
+            weekly_review_runner.STAGE_KEY: weekly_review_runner.STAGE,
+            weekly_review_runner.ASSEMBLE_KEY: False,
             daily_order.KEY: [],
         })
         self.config_type[TIMEOUT] = {'min': 60, 'max': 3600}
         self.config_type.update(gift_plan.CONFIG_TYPE)
         self.config_type.update(reward_budget.CONFIG_TYPE)
+        self.config_type[WEEKLY_TOGGLE] = {
+            'sub_configs': {True: [consumption.WEEK_MODE_KEY,
+                                    weekly_review_runner.STAGE_KEY, weekly_review_runner.ASSEMBLE_KEY]},
+        }
+        self.config_type[weekly_review.LEDGER_UI_KEY] = {
+            'type': 'button', 'buttons': weekly_ledger_ui.ledger_buttons()}
+        self.config_type[weekly_review_runner.STAGE_KEY] = {
+            'type': 'drop_down', 'options': [weekly_review_runner.STAGE, *weekly_review_runner.STAGE_NAMES]}
         task_settings.arrange(
             self, [training_run.training_options.AUTO],
-            ['城市地产', estate_assist.ENABLED,
+            [WEEKLY_TOGGLE, '城市地产', estate_assist.ENABLED,
              '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED, combat.ATTACK, combat.OPTIONAL['parry'],
              combat.OPTIONAL['dodge'], combat.FINISH, *extras.TASKS, '保存执行报告', training_run.RATE, training_run.BUDGET,
              training_run.RESERVE, energy_refill.LIMIT, reward_budget.ENABLED, consumption.TRAIN_MODE_KEY,
-             consumption.EDIT_TRAIN_PLAN_KEY, consumption.TRAIN_PREVIEW_KEY, TIMEOUT],
+             consumption.EDIT_TRAIN_PLAN_KEY, consumption.TRAIN_PREVIEW_KEY, TIMEOUT, weekly_review.LEDGER_UI_KEY],
             descriptions={reward_budget.ENABLED: reward_budget.DESCRIPTION,
                           **combat.DESCRIPTIONS, combat.ATTACK: '仅在本轮开启并授权的历练战斗中生效。',
+                          WEEKLY_TOGGLE: '开启后自动处理重案回顾每周奖励。',
+                          weekly_review_runner.STAGE_KEY: '选择要挑战的阶段；最高已解锁需要进入副本后确认。',
+                          weekly_review_runner.ASSEMBLE_KEY: '默认不改反应釜。尚未适配，开启时周本会拒绝执行。',
+                          weekly_review.LEDGER_UI_KEY: '查看或清除本机本周的周本耗尽缓存；清除后会重新向游戏确认次数。',
                           **estate_assist.DESCRIPTIONS, **gift_plan.DESCRIPTIONS, **extras.DESCRIPTIONS},
             tips=combat.TIPS)
 
@@ -192,12 +217,22 @@ class DailyUnifiedTask(BaseSPTask):
                                                       note=reason.removeprefix('已跳过，')))
                 target = training_run.OFF
             training = [DailyTraining(target)] if target != training_run.OFF else []
+        weekly_enabled = config.get(WEEKLY_TOGGLE) is True
+        weekly_reason = consumption.execution_reason_for_weekly(config) if weekly_enabled else None
+        if weekly_reason:
+            self.info_set('重案回顾（每周）', weekly_reason)
+            self._build_skips.append(ModuleResult(weekly_review_runner.WeeklyReviewModule.module_id,
+                                                  ModuleStatus.NOT_AUTHORIZED, '重案回顾（每周）',
+                                                  weekly_review_runner.WeeklyReviewModule.evidence_level,
+                                                  note=weekly_reason))
         return daily_order.apply([
             EstateModule(),
             estate_assist.EstateAssistModule(),
             MailModule(profiles.get('mail')),
             ReputationModule(profiles.get('reputation')),
             AchievementModule(profiles.get('achievement')),
+            *([weekly_plan_runner.WeeklyPlanModule(consumption.weekly_plan(config).allocations)]
+              if weekly_enabled and not weekly_reason else []),
             *training,
             gift.GiftModule(),  # 足迹里有「向任意角色送出1份礼物」，先送再领
             RoamModule(profiles.get('roam')),
@@ -306,6 +341,7 @@ class DailyUnifiedTask(BaseSPTask):
         config.setdefault('侦探行令', False)
         config.setdefault(gift_plan.ENABLED, False)
         config.setdefault(estate_assist.ENABLED, False)
+        config.setdefault(WEEKLY_TOGGLE, False)
         # 同一任务实例可能仍在执行。取得轮次权之前不能替换它的预算或重置进度。
         recorder = create_recorder_for_task(self, config)
         if not recorder.try_begin():

@@ -1,4 +1,4 @@
-"""历练精力消耗计划与离线试算（纯逻辑，不读游戏、不发输入）。
+"""历练与周本精力消耗计划、离线试算（纯逻辑，不读游戏、不发输入）。
 
 这一层只描述用户的选择：次数消耗清单或全部消耗清单。真正的执行器仍须在每场
 结算后重新核对游戏里的次数与精力，不能把这里的预计值当成已花费。
@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import json
 from typing import Any
 
+from src.daily_flow.modules import weekly_review
 from src.daily_flow.modules.training_catalog import GROUPS
 
 # Keep this pure planning layer free of imports from the training runner.
@@ -33,15 +34,27 @@ MODE_LEGACY = '旧版预算'
 MODES = (MODE_NONE, MODE_COUNT, MODE_ALL, MODE_LEGACY)
 
 TRAIN_MODE_KEY = '历练精力消耗'
+WEEK_MODE_KEY = '周本精力消耗'
 RATE_KEY = '领取倍率'
+LEGACY_WEEK_EXPECTED_KEY = '周本预计消耗'
+LEGACY_PLAN_KEY = '_周本刷取清单'
 TRAIN_COUNT_PLAN_KEY = '_历练次数消耗清单'
 TRAIN_ALL_PLAN_KEY = '_历练全部消耗清单'
 EDIT_TRAIN_PLAN_KEY = '设置历练目标'
 TRAIN_PREVIEW_KEY = '查看历练试算'
+WEEK_COUNT_PLAN_KEY = '_周本次数消耗清单'
+WEEK_COUNT_EDIT_KEY = '设置周本次数'
+# 上一版单目标字段只用于迁移清理，不再出现在界面或新配置里。
+WEEK_COUNT_TARGET_KEY = '周本次数目标'
+WEEK_COUNT_VALUE_KEY = '周本次数'
+WEEK_PREVIEW_KEY = '查看周本试算'
 
 RATE_AUTO = '自动选择'
 RATE_OPTIONS = (SINGLE, DOUBLE, RATE_AUTO)
 
+# 实测面板：周本一次固定 60 精力；日常历练每场 30（双倍 60）。
+WEEKLY_COST = 60
+WEEKLY_MAX_COUNT = 3  # 本周可收取次数硬上限；两个周本填写的次数合计不得超过它
 DAILY_UNIT = 30
 MAX_PLANNED_COUNT = 99
 MAX_DAILY_BUDGET = 9990
@@ -51,6 +64,7 @@ BUDGET_KEY = BUDGET
 # 日常历练可直接选择的副本（不含尚未适配的重案回顾编队目标）。
 TRAINING_GROUPS = tuple((group, tuple(names)) for group, names in GROUPS.items() if group != '重案回顾')
 TRAIN_TARGETS = tuple(name for _, names in TRAINING_GROUPS for name in names)
+WEEK_COUNT_KEYS = {dungeon: f'{dungeon}次数' for dungeon in weekly_review.DUNGEONS}
 
 @dataclass(frozen=True)
 class Plan:
@@ -423,3 +437,147 @@ def migrate_training(raw, config) -> list[str]:
         return []
     dict.__setitem__(config, TRAIN_MODE_KEY, MODE_LEGACY)
     return ['保留旧版历练的预算、倍率、预留与授权；「历练精力消耗」设为「旧版预算」，可在设置页改选新方式']
+
+
+# ---- 周本（重案回顾·每周）精力消耗计划 ----
+
+
+def _weekly_counts(config) -> tuple[tuple[str, int], ...] | None:
+    entries = []
+    for dungeon, key in WEEK_COUNT_KEYS.items():
+        count = _whole(config.get(key, 0))
+        if count is None or not 0 <= count <= WEEKLY_MAX_COUNT:
+            return None
+        entries.append((dungeon, count))
+    return tuple(entries)
+
+
+def weekly_plan(config) -> Plan:
+    """周本试算：次数消耗逐行选择周本与次数；全部消耗直接读两个次数。"""
+    mode = config.get(WEEK_MODE_KEY, MODE_NONE)
+    if mode == MODE_NONE:
+        return _no('尚未选择周本的消耗方式。请选择「次数消耗」或「全部消耗」；未选择时不会打周本。')
+    dungeons = tuple(weekly_review.DUNGEONS)
+    if mode == MODE_COUNT:
+        legacy = weekly_count_entries_from_config(config)
+        if legacy is None:
+            return _no('周本次数配置格式无效，请在设置页重新填写两个周本的次数。')
+        # 新界面直接编辑两个内嵌次数；保留旧逐行清单的只读兼容供试算迁移。
+        counts = _weekly_counts(config) or ()
+        entries = legacy or tuple((dungeon, count) for dungeon, count in counts if count > 0)
+        problem = validate_weekly_count_entries(entries)
+        if problem:
+            return _no(problem)
+        total = sum(count for _, count in entries)
+        lines = [f'{index}. {target} ×{count} 次（最多 {count * WEEKLY_COST} 精力）'
+                 for index, (target, count) in enumerate(entries, 1)]
+        lines += [
+            f'合计 {total} 次，每次固定 {WEEKLY_COST} 精力，计划最多消耗 {total * WEEKLY_COST} 精力。',
+            '按以上顺序执行；每个周本达到所填次数、本周可用次数用尽或余额不足即停，'
+            '不自动增加次数或改打未选择的周本。',
+        ]
+        return _yes(f'次数消耗 · {len(entries)} 个周本 · 共 {total} 次 · 最多 {total * WEEKLY_COST} 精力', *lines,
+                    allocations=entries)
+    if mode != MODE_ALL:
+        return _no(f'未知的消耗方式：{mode!r}')
+    if len(dungeons) != 2:
+        return _no('周本列表与预期不符，停止试算。')
+    entries = _weekly_counts(config)
+    if entries is None:
+        return _no(f'每周最多 {WEEKLY_MAX_COUNT} 次；「{dungeons[0]}次数」和「{dungeons[1]}次数」须为 0–{WEEKLY_MAX_COUNT} 的整数。')
+    problem = validate_weekly_count_entries(tuple((dungeon, count) for dungeon, count in entries if count > 0))
+    if problem:
+        return _no(problem)
+    total = sum(count for _, count in entries)
+    lines = [f'{dungeon}：{count} 次（最多 {count * WEEKLY_COST} 精力）' for dungeon, count in entries]
+    lines.append(f'合计 {total} 次，计划最多消耗 {total * WEEKLY_COST} 精力。')
+    lines.append('按以上顺序执行；每个周本达到所填次数、本周可用次数用尽或余额不足即停止，不自行把次数加到另一个周本。')
+    return _yes('全部消耗 · 每周刷取次数', *lines, allocations=tuple(entries))
+
+
+def weekly_count_entries_from_config(config) -> tuple[tuple[str, int], ...] | None:
+    """次数消耗：按顺序保存的 (周本, 次数) 行（旧逐行清单的只读兼容）。"""
+    raw = _read_list(config.get(WEEK_COUNT_PLAN_KEY, '[]'))
+    if raw is None:
+        return None
+    entries = []
+    for item in raw:
+        if not isinstance(item, dict) or set(item) != {'target', 'count'}:
+            return None
+        target, count = item.get('target'), _whole(item.get('count'))
+        if target not in weekly_review.DUNGEONS or count is None or not 1 <= count <= MAX_PLANNED_COUNT:
+            return None
+        entries.append((target, count))
+    return tuple(entries)
+
+
+def weekly_count_to_config(entries) -> str:
+    rows = []
+    for target, count in entries:
+        if type(count) is not int:
+            raise ValueError('周本次数必须是整数')
+        rows.append({'target': target, 'count': count})
+    return json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
+
+
+def validate_weekly_count_entries(entries) -> str | None:
+    entries = tuple(entries)
+    if not entries:
+        return '尚未选择周本。请直接在设置页填写「永恒与瞬息次数」「告别与焚毁次数」；填 0 表示不打。'
+    seen = set()
+    for target, count in entries:
+        if target not in weekly_review.DUNGEONS:
+            return f'未知的周本：{target!r}'
+        if target in seen:
+            return f'周本「{target}」重复；同一周本的次数合并写在一行即可。'
+        seen.add(target)
+        if type(count) is not int or not 1 <= count <= WEEKLY_MAX_COUNT:
+            return f'「{target}」的次数须为 1–{WEEKLY_MAX_COUNT} 的整数。'
+    total = sum(count for _, count in entries)
+    if total > WEEKLY_MAX_COUNT:
+        return f'每周可收取次数上限为 {WEEKLY_MAX_COUNT} 次，当前合计填写 {total} 次；请减少次数后再试算。'
+    return None
+
+
+def execution_reason_for_weekly(config) -> str | None:
+    """周本新授权已接入 WeeklyPlanModule；只返回未通过计划校验的原因。"""
+    plan = weekly_plan(config)
+    if not plan.ok:
+        return plan.error
+    return None
+
+
+def migrate_weekly(raw, config) -> list[str]:
+    """迁移旧周本原型清单与单目标预算；新界面直接填两个次数，旧预算不再作为授权。"""
+    notes = []
+    old = raw.get(LEGACY_PLAN_KEY, config.get(LEGACY_PLAN_KEY))
+    if old is not None:
+        try:
+            items = json.loads(old) if isinstance(old, str) else old
+        except (TypeError, ValueError):
+            items = None
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                dungeon, count = item.get('dungeon'), _whole(item.get('count'))
+                key = WEEK_COUNT_KEYS.get(dungeon)
+                if key and count is not None and 0 <= count <= WEEKLY_MAX_COUNT and key not in raw:
+                    dict.__setitem__(config, key, count)
+                    notes.append(f'已将周本旧清单的「{dungeon}」次数 {count} 搬到「{key}」')
+
+    old_weekly_mode = raw.get(WEEK_MODE_KEY, config.get(WEEK_MODE_KEY))
+    legacy_markers = (LEGACY_WEEK_EXPECTED_KEY, LEGACY_PLAN_KEY, '分配方式', '编辑刷取清单', '编辑周本清单',
+                      WEEK_COUNT_TARGET_KEY, WEEK_COUNT_VALUE_KEY, WEEK_COUNT_EDIT_KEY)
+    has_legacy_shape = any(key in raw for key in legacy_markers)
+    # 旧版只有一个目标与次数预算；只有确认是旧结构（无旧清单、无新逐项次数）才重置为未选择。
+    # 新界面保存的「次数消耗」+ 两个直接次数没有任何旧字段，必须原样保留。
+    if (old_weekly_mode == MODE_COUNT and WEEK_COUNT_PLAN_KEY not in raw and has_legacy_shape
+            and not any(key in raw for key in WEEK_COUNT_KEYS.values())):
+        dict.__setitem__(config, WEEK_MODE_KEY, MODE_NONE)
+        notes.append('旧版单目标周本次数设置已取消，已恢复为「未选择」，请重新选择各周本和次数')
+    for key in (LEGACY_WEEK_EXPECTED_KEY, LEGACY_PLAN_KEY, '分配方式', '编辑刷取清单', '编辑周本清单',
+                WEEK_COUNT_TARGET_KEY, WEEK_COUNT_VALUE_KEY, WEEK_COUNT_EDIT_KEY):
+        raw.pop(key, None)
+        config.pop(key, None)
+    return notes

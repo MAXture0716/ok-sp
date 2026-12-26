@@ -56,6 +56,7 @@ def index(tasks):
 TASKS = index((
     Task('DailyUnifiedTask', MANUAL, DAILY, 'check', f'勾上的按顺序做完 · {STOP_TIP}'),
     Task('CombatTask', MANUAL, icon='bolt', mode='combat', number=6, old_name='自动战斗（单场测试）', advanced_for='CombatAssist'),
+    Task('WeeklyReviewTask', MANUAL, GROW, 'star', f'检查并挑战重案回顾 · {STOP_TIP}'),
     Task('TrainingTask', MANUAL, GROW, 'sword', f'按目标刷材料 · {STOP_TIP}', number=7, old_name='自动历练（最高已解锁）'),
     Task('CoffeeTask', MANUAL, COINS, 'cup', f'自动制作咖啡 · {STOP_TIP}', 'ActivityTask', 'activities', number=3, activity_number=1),
     Task('CoffeeIdleTask', MANUAL, COINS, 'fast', f'每次消耗 20 点，领取 20000 古董币 · {STOP_TIP}', 'ActivityTask', 'activities'),

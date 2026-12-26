@@ -1,0 +1,139 @@
+"""WeeklyPlanModule 的离线编排测试：不读画面、不发输入；只证明逐场授权/计数/停手逻辑。"""
+import unittest
+from types import SimpleNamespace
+
+from src.daily_flow import consumption_plan as cp
+from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
+from src.daily_flow.modules import weekly_plan_runner as wpr
+from src.daily_flow.modules import weekly_review
+from src.daily_flow.modules.weekly_review import WeeklyLedger
+
+
+D0, D1 = weekly_review.DUNGEONS[:2]
+
+
+def config(d0=0, d1=0, mode=cp.MODE_ALL):
+    return {cp.WEEK_MODE_KEY: mode, cp.WEEK_COUNT_PLAN_KEY: '[]',
+            cp.WEEK_COUNT_KEYS[D0]: d0, cp.WEEK_COUNT_KEYS[D1]: d1}
+
+
+def result(status, *, actions=1, verified=1, home=True, note='完成'):
+    return ModuleResult('weekly_review', status, '重案回顾（每周）', EvidenceLevel.PC_TEST,
+                        actions=actions, verified_actions=verified, returned_home=home, note=note)
+
+
+class FakeSingle:
+    calls = []
+    script = []
+
+    def __init__(self, ledger, *, dungeon, claim_allowed):
+        self.args = (ledger, dungeon, claim_allowed)
+        FakeSingle.calls.append((ledger, dungeon, claim_allowed))
+
+    def run(self, task, lease, gateway, *, keep_menu=False):
+        outcome = FakeSingle.script.pop(0)
+        if callable(outcome):
+            outcome(task)
+        return outcome
+
+
+class WeeklyPlanModuleTests(unittest.TestCase):
+    def setUp(self):
+        self.original = wpr.weekly_review_runner.WeeklyReviewModule
+        wpr.weekly_review_runner.WeeklyReviewModule = FakeSingle
+        FakeSingle.calls = []
+        FakeSingle.script = []
+        self.ledger = WeeklyLedger.__new__(WeeklyLedger)
+        self.task = SimpleNamespace(config=config(2, 1))
+
+    def tearDown(self):
+        wpr.weekly_review_runner.WeeklyReviewModule = self.original
+
+    def run_module(self, entries=((D0, 2), (D1, 1))):
+        module = wpr.WeeklyPlanModule(entries, ledger=self.ledger)
+        return module.run(self.task, object(), object())
+
+    def test_runs_entries_in_order_sharing_ledger_and_granting_claim(self):
+        FakeSingle.script = [result(ModuleStatus.COMPLETED)] * 3
+        done = self.run_module()
+        self.assertIs(done.status, ModuleStatus.COMPLETED)
+        self.assertEqual((done.actions, done.verified_actions, done.returned_home), (3, 3, True))
+        self.assertEqual([call[1] for call in FakeSingle.calls], [D0, D0, D1])
+        self.assertTrue(all(call[0] is self.ledger and call[2] is True for call in FakeSingle.calls))
+        self.assertIn('已核验领奖并回到大世界 3 场', done.note)
+
+    def test_cooldown_of_one_dungeon_continues_with_next_dungeon(self):
+        FakeSingle.script = [result(ModuleStatus.SKIPPED_COOLDOWN, actions=0, verified=0,
+                                    note=f'「{D0}」本周可收取次数为 0/3，已记录本周已用尽并回到大世界。'),
+                             result(ModuleStatus.COMPLETED)]
+        done = self.run_module()
+        self.assertIs(done.status, ModuleStatus.COMPLETED)
+        self.assertEqual((done.actions, done.verified_actions), (1, 1))
+        self.assertEqual([call[1] for call in FakeSingle.calls], [D0, D1])
+        self.assertIn('已用尽', done.note)
+
+    def test_all_dungeons_exhausted_reports_skipped_cooldown_without_input_replay(self):
+        self.task.config = config(2, 0)
+        FakeSingle.script = [result(ModuleStatus.SKIPPED_COOLDOWN, actions=0, verified=0,
+                                    note=f'「{D0}」本周可收取次数为 0/3，已记录本周已用尽并回到大世界。')]
+        done = self.run_module(entries=((D0, 2),))
+        self.assertIs(done.status, ModuleStatus.SKIPPED_COOLDOWN)
+        self.assertEqual(len(FakeSingle.calls), 1)
+        self.assertEqual((done.actions, done.verified_actions), (0, 0))
+
+    def test_uncertain_or_failed_stops_immediately_and_aggregates_prior_actions(self):
+        for status in (ModuleStatus.UNCERTAIN, ModuleStatus.FAILED, ModuleStatus.UNCONFIRMED,
+                       ModuleStatus.NOT_RETURNED, ModuleStatus.NOT_IMPLEMENTED):
+            with self.subTest(status=status):
+                FakeSingle.calls = []
+                FakeSingle.script = [result(ModuleStatus.COMPLETED),
+                                     result(status, home=False, actions=1, verified=0,
+                                            note='未确认/待核验结果')]
+                self.task.config = config(2, 1)
+                done = self.run_module()
+                self.assertIs(done.status, status)
+                self.assertEqual(len(FakeSingle.calls), 2)
+                self.assertEqual((done.actions, done.verified_actions, done.returned_home), (2, 1, False))
+                self.assertIn('未确认/待核验结果', done.note)
+
+    def test_setting_change_mid_run_stops_before_any_more_input(self):
+        def turn_off(task):
+            task.config[cp.WEEK_MODE_KEY] = cp.MODE_NONE
+        FakeSingle.script = [turn_off, result(ModuleStatus.COMPLETED)]
+        # 第一场开战前计划有效；Fake 在返回前关掉设置，下一场必须先复核再停。
+        saved = FakeSingle.run
+        def after(self_, task, lease, gateway, *, keep_menu=False):
+            saved(self_, task, lease, gateway, keep_menu=keep_menu)
+            turn_off(task)
+            return result(ModuleStatus.COMPLETED)
+        FakeSingle.run = after
+        try:
+            done = self.run_module()
+        finally:
+            FakeSingle.run = saved
+        self.assertIs(done.status, ModuleStatus.PARTIAL)
+        self.assertEqual(len(FakeSingle.calls), 1)
+        self.assertIn('尚未选择周本', done.note)
+        self.assertIn('已核验领奖并回到大世界 1 场', done.note) if '已核验' in done.note else None
+
+    def test_invalid_or_mismatched_plan_is_not_authorized_before_constructing_runner(self):
+        self.task.config = config(0, 0)
+        done = self.run_module(entries=((D0, 1),))
+        self.assertIs(done.status, ModuleStatus.NOT_AUTHORIZED)
+        self.assertEqual(FakeSingle.calls, [])
+        self.task.config = config(2, 1)
+        done = self.run_module(entries=((D0, 1),))
+        self.assertIs(done.status, ModuleStatus.NOT_AUTHORIZED)
+        self.assertEqual(FakeSingle.calls, [])
+
+    def test_assemble_switch_is_left_to_single_runner_and_does_not_expand_authorization(self):
+        self.task.config[wpr.weekly_review_runner.ASSEMBLE_KEY] = True
+        FakeSingle.script = [result(ModuleStatus.NOT_IMPLEMENTED, actions=0, verified=0,
+                                    note='「周本自动一键装配」尚未实机验证')]
+        done = self.run_module()
+        self.assertIs(done.status, ModuleStatus.NOT_IMPLEMENTED)
+        self.assertEqual(len(FakeSingle.calls), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -21,13 +21,20 @@ def arrange(task, common, advanced, *, descriptions=None, tips=None):
     """
     config_type = task.config_type
     default = task.default_config
+
+    def is_button(key):
+        spec = config_type.get(key)
+        return isinstance(spec, dict) and (
+            spec.get('type') == 'button'
+            or ('type' not in spec and ('buttons' in spec or 'callback' in spec)))
+
     nested = {key for spec in config_type.values() if isinstance(spec, dict)
               for keys in (spec.get('sub_configs') or {}).values()
               for key in ([keys] if isinstance(keys, str) else keys or ())}
     listed = [*common, *advanced]
     if len(set(listed)) != len(listed) or ADVANCED in listed:
         raise ValueError('设置项重复归类')
-    missing = [key for key in listed if key not in default]
+    missing = [key for key in listed if key not in default and not is_button(key)]
     if missing:
         raise ValueError(f'设置项不存在：{missing}')
     if nested & set(listed):
@@ -37,9 +44,9 @@ def arrange(task, common, advanced, *, descriptions=None, tips=None):
                and not (isinstance(config_type.get(key), dict) and config_type[key].get('hidden'))]
     if visible:
         raise ValueError(f'设置项未归类：{visible}')
-    ordered = {key: default[key] for key in common}
+    ordered = {key: default[key] for key in common if key in default}
     ordered[ADVANCED] = False
-    ordered.update((key, default[key]) for key in advanced)
+    ordered.update((key, default[key]) for key in advanced if key in default)
     ordered.update((key, value) for key, value in default.items() if key not in ordered)
     default.clear()
     default.update(ordered)

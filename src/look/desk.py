@@ -50,11 +50,18 @@ def spec(task, key):
     return found if isinstance(found, dict) else {}
 
 
+def _button(task, key):
+    """配置里只有按钮定义、没有保存值的项（如「周本耗尽记录」）。"""
+    found = spec(task, key)
+    return found.get('type') == 'button' or (
+        'type' not in found and ('buttons' in found or 'callback' in found))
+
+
 def shown(task, keys):
     """按当前的值，把跟着出现的子项排在各自的上一级后面。"""
     out = []
     for key in keys:
-        if key == ADVANCED or key in out or key not in task.config:
+        if key == ADVANCED or key in out or (key not in task.config and not _button(task, key)):
             continue
         out.append(key)
         subs = spec(task, key).get('sub_configs') or {}
@@ -133,7 +140,7 @@ def setting_keys(task, names, keys):
 
 def groups(task):
     """高级设置分成几组。没认出来的都进「其他」，不会漏。"""
-    rest = [k for k in getattr(task, 'advanced_keys', ()) if k in task.config]
+    rest = [k for k in getattr(task, 'advanced_keys', ()) if k in task.config or _button(task, k)]
     out = []
 
     def take(name, symbol, keys, text):
@@ -200,6 +207,8 @@ def daily_items(task):
     fight = [k for k in fighting() if k in getattr(task, 'advanced_keys', ())]
     from src.daily_flow import consumption_plan as cp
     from src.daily_flow import reward_budget
+    weekly_keys = (cp.WEEK_MODE_KEY, *cp.WEEK_COUNT_KEYS.values(),
+                   '重案回顾阶段', '周本自动一键装配')
     training_keys = (cp.TRAIN_MODE_KEY, cp.EDIT_TRAIN_PLAN_KEY, cp.RATE_KEY, run.ALLOW,
                      energy_refill.LIMIT, reward_budget.ENABLED, run.BUDGET, run.RESERVE, *fight)
     return [
@@ -214,7 +223,9 @@ def daily_items(task):
             (gift.ENABLED, '每日送礼', 'gift', giving, (gift.PEOPLE, gift.EACH, gift.BUY),
              (gift.PEOPLE, gift.EACH, gift.BUY, gift.ANY, gift.ONLY, gift.SKIP))]),
         ('消耗精力', [
-            (auto, '自动历练', 'sword', training, (cp.TRAIN_MODE_KEY,), training_keys)]),
+            (auto, '自动历练', 'sword', training, (cp.TRAIN_MODE_KEY,), training_keys),
+            ('自动重案回顾', '重案回顾', 'star', extended.weekly_summary,
+             (cp.WEEK_MODE_KEY, *cp.WEEK_COUNT_KEYS.values()), weekly_keys)]),
         *([('日常做完接着跑', after)] if (after := after_items(task)) else []),
         ('更多设置', [(None, '运行', 'clock', minutes, *[tuple(
             k for k in getattr(task, 'advanced_keys', ()) if short(k) in ('总超时', '保存执行报告', '跨任务共享预算'))] * 2)])]
@@ -954,6 +965,23 @@ class AdvancedRow(Field):
                     'stop' if active else 'play')
 
 
+def limit_weekly_counts(owner, key):
+    """新任务页里两个周本次数是原生 Stepper：一项改大后，自动把另一项压到合计不超过 3。"""
+    from src.daily_flow import consumption_plan as cp
+    keys = tuple(cp.WEEK_COUNT_KEYS.values())
+    if key not in keys:
+        return
+    other = next((k for k in keys if k != key), None)
+    field = next((f for f in getattr(owner, 'fields', ()) if getattr(f, 'key', None) == other), None)
+    control = getattr(field, 'control', None)
+    if other is None or not hasattr(control, 'turn'):
+        return
+    value = owner.task.config.get(key, 0)
+    allowed = max(0, cp.WEEKLY_MAX_COUNT - value) if type(value) is int else 0
+    if control.value > allowed:
+        control.turn(allowed - control.value, 1)
+
+
 class Sheet(QWidget):
     """点箭头：这一块自己展开成设置，改完收回去。最上面一行就是它本身，小结跟着设置变；半路再点会原路折返。"""
     PAD, WIDE, HEAD = 60, 316, 64
@@ -1051,6 +1079,7 @@ class Sheet(QWidget):
         self.follow()
 
     def edited(self, key):
+        limit_weekly_counts(self, key)
         from src import daily_extended_ui as extended
         if [f.key for f in self.fields if f.reveal.to] != extended.sheet_field_keys(self.task, shown(self.task, self.keys)):
             self.build()
@@ -1264,6 +1293,7 @@ class CardsBody(Panel):
         self.arrange()
 
     def edited(self, key):
+        limit_weekly_counts(self, key)
         from src import daily_extended_ui as extended
         if [f.key for f in self.fields if f.reveal.to] != extended.sheet_field_keys(self.task, shown(self.task, self.keys)):
             self.build()

@@ -1,15 +1,15 @@
-"""官方 v0.0.38 新任务页的训练消耗设置适配。
+"""官方 v0.0.38 新任务页的消耗设置适配：历练与周本小结。
 
 只给新任务页提供：自动历练卡片的小结、展开后的可显示键列表、卡片宽度，以及
 是否需要「全部设置」。真正的设置读写由官方新界面 Field/Sheet 与
-``consumption_ui.InlineTrainingPlanEditor`` 完成。本模块不访问游戏，也不含
-周本/星芒等其它 PR 的界面。
+``consumption_ui`` 的控件完成。本模块不访问游戏。
 """
 from __future__ import annotations
 
 from src.daily_flow import consumption_plan as cp
 
 AUTO_TRAINING = '自动历练'
+AUTO_WEEKLY = '自动重案回顾'
 
 
 def _daily(task):
@@ -62,6 +62,20 @@ def sheet_field_keys(task, keys):
             legacy = {run.BUDGET, run.RESERVE}
             result = [key for key in result if key not in legacy]
     return result
+
+
+def weekly_summary(task, *_args) -> str:
+    """给新增的重案回顾卡一行状态；只读取配置，不访问游戏。"""
+    config = task.config
+    if config.get(AUTO_WEEKLY) is not True:
+        return '未开启'
+    mode = config.get(cp.WEEK_MODE_KEY, cp.MODE_NONE)
+    if mode == cp.MODE_NONE:
+        return '已开启 · 还没选消耗方式'
+    plan = cp.weekly_plan(config)
+    if plan.ok:
+        return plan.text.splitlines()[0]
+    return '已开启 · 次数或方式还要调整'
 
 
 def sheet_width(task, tile) -> int:
