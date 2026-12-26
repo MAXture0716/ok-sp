@@ -49,9 +49,14 @@ class View:
     prompt: Prompt | None = None
     reward: str = UNKNOWN  # NONE 表示确认此刻没有奖励反馈
     reward_owner: int | tuple | None = None  # chests 的序号；箱子已不在画面时写它原来的框
-    still: bool = False  # 已用箱子以外的固定地标确认，镜头与本次第一张画面相比没有动
+    still: bool = False  # 已用箱子以外的固定地标确认，镜头与本次第一张画面相比没有动；第一张为真表示地标看得清，可作基准
     empty: tuple = ()  # 已确认看得见、没有遮挡、也没有箱子的位置，写原来的框
     no_prompt: bool = False  # 已确认此刻没有交互提示；prompt 为 None 只表示没读到
+
+    @property
+    def clear(self):
+        """能作结论的画面：大世界，且镜头确认没有动。操作前后都只用这样的画面。"""
+        return self.page == WORLD and self.still is True
 
 
 @dataclass(frozen=True)
@@ -82,9 +87,7 @@ class _Track:
     """认定开始时选定的那一个。镜头须全程不动，每一帧都与第一帧比较。操作前跟丢后不再找回。
 
     箱子数量、次序、每个框的位置和大小（允许差 STILL_PIXELS 像素，不累计）以及其他箱子的状态
-    都不变才算同一场景。只凭这些分不清一种情况：两帧之间镜头平移，使另一个大小相同的箱子恰好
-    落在目标原位（误差在允许范围内），其余各位置上的箱子数量、位置和状态也都与原来相同。
-    只有一个箱子时没有旁边可以对照，只剩目标自己的位置和大小。
+    都不变才算同一场景。镜头平移后另一个箱子恰好落在目标原位时，只凭这些分不清，由 View.still 排除。
     """
 
     def __init__(self, view, at):
@@ -92,10 +95,12 @@ class _Track:
                   if all(low <= point < low + size for low, point, size in zip(chest.box, at, chest.box[2:]))]
         self.index = inside[0] if len(inside) == 1 else None
         self.first = view.chests
-        # 两个框几乎重合时，识别抖动后分不清谁是谁（多半是同一个箱子读成两个），不操作。
-        if self.index is not None and any(_near(other.box, self.first[self.index].box, 2 * STILL_PIXELS)
-                                          for other in self.others):
-            self.index = None
+        # 两个框几乎重合时，识别抖动后分不清谁是谁（多半是同一个箱子读成两个）；框太小时，抖动后可能
+        # 与原位不再重叠，back 会漏掉它。都不操作。
+        if self.index is not None:
+            box = self.first[self.index].box
+            if min(box[2:]) <= 2 * STILL_PIXELS or any(_near(other.box, box, 2 * STILL_PIXELS) for other in self.others):
+                self.index = None
 
     def placed(self, view):
         return _alike(self.first, view.chests, self.index)
@@ -124,19 +129,19 @@ class _Track:
         return (elsewhere and self.absent(view)
                 and any(_near(box, self.first[self.index].box) for box in view.empty))
 
-    def gained(self, view, clear):
+    def gained(self, view):
         """归到本目标的奖励证据。看不到目标时，须指明是它原来的位置。弹层上看不到地标，只作证据，不作结论。"""
         owner = view.reward_owner
         if isinstance(owner, tuple):
-            ours = (clear or view.page == REWARD) and _near(owner, self.first[self.index].box)
+            ours = (view.clear or view.page == REWARD) and _near(owner, self.first[self.index].box)
         else:
-            ours = clear and self.placed(view) and owner == self.index
+            ours = view.clear and self.placed(view) and owner == self.index
         return view.reward if ours else UNKNOWN
 
 
 def _verdict(view, index, key):
     """这一帧对目标的判断；证据不全时为 None。"""
-    if view.page != WORLD:
+    if not view.clear:
         return None
     state, prompt = view.chests[index].state, view.prompt
     if state in (State.OPENED, State.RESTRICTED):
@@ -157,7 +162,8 @@ def open_once(task, gateway, lease, driver, recognise, *, target_id, at, key, ch
     并把编号加入 done（调用方的集合）。done 里的编号直接返回，不取画面也不操作；编号按原样比较，区分大小写。
 
     操作后目标可能留下已开的外观，也可能消失。消失本身从不算打开，还须同时有归到它的奖励。
-    操作后的每一张都须确认镜头没有动才算数，弹层上的奖励除外。被挡住时在核验次数内继续等。
+    操作前后的每一张都须确认镜头与第一张相比没有动才算数，弹层上的奖励除外。at 须取自第一张之前
+    镜头就没有再动过的画面，这里无法核对。被挡住时在核验次数内继续等。
     原位又出现箱子而与已有结论不符时，不看其他箱子，立即按矛盾结束。
     """
     action_id = f'open-{target_id}'
@@ -195,6 +201,8 @@ def _open(task, gateway, lease, driver, recognise, target_id, action_id, at, key
         return view
 
     view = look()
+    if view.still is not True:
+        return Outcome(target_id, False, reason='第一张画面没有可作基准的地标，未操作')
     track = _Track(view, at)
     if track.index is None:
         return Outcome(target_id, False, reason='指定位置没有唯一、可区分的宝箱，未操作')
@@ -235,9 +243,8 @@ def _open(task, gateway, lease, driver, recognise, target_id, action_id, at, key
             if State.RESTRICTED in back or (looked and State.UNOPENED in back) or (vanished and back):
                 opened = False  # 读数前后矛盾，不采信。操作前已确认不是受限的箱子
                 break
-            clear = view.page == WORLD and view.still is True
-            state = view.chests[track.index].state if clear and track.placed(view) else State.UNKNOWN
-            facts = state, track.gained(view, clear), clear and track.gone(view), 'looked' if State.OPENED in back else None
+            state = view.chests[track.index].state if view.clear and track.placed(view) else State.UNKNOWN
+            facts = state, track.gained(view), view.clear and track.gone(view), 'looked' if State.OPENED in back else None
             hits = {fact: hits.get(fact, 0) + 1 for fact in facts}
             for level in (SHOWN, RECEIVED):
                 if hits.get(level, 0) >= CONFIRM_FRAMES and reward != RECEIVED:
@@ -246,7 +253,7 @@ def _open(task, gateway, lease, driver, recognise, target_id, action_id, at, key
             vanished = vanished or hits.get(True, 0) >= GONE_FRAMES
             opened = (opened or hits.get(State.OPENED, 0) >= CONFIRM_FRAMES
                       or vanished and reward in (SHOWN, RECEIVED))
-            if opened and reward == RECEIVED and clear and (track.placed(view) or track.absent(view)):
+            if opened and reward == RECEIVED and view.clear and (track.placed(view) or track.absent(view)):
                 gateway.journal.confirm(token, '同一目标连续新帧由未开变为已开或消失，且奖励到账')
                 done.add(target_id)
                 return Outcome(target_id, True, True, reward, reason='已开，奖励已到账')

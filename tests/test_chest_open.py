@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from src.daily_flow import key_runtime
 from src.daily_flow.actions import ActionGateway, WindowLeaseManager
+from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.journal import ActionJournal, PendingOperationError, list_pending_records
 from src.daily_flow.modules.exploration import chest_open as co
 from src.daily_flow.modules.exploration.chest_open import Chest, Prompt, State, View, open_once
@@ -27,10 +28,10 @@ class Stopped(Exception):
     """模拟 OK 停止任务时抛出的异常。"""
 
 
-def view(*states, owner=1, dx=0, xs=XS, page=co.WORLD, reward=co.NONE, reward_owner=None, **prompt):
+def view(*states, owner=1, dx=0, xs=XS, page=co.WORLD, reward=co.NONE, reward_owner=None, still=True, **prompt):
     chests = tuple(Chest((x + dx, 400, 100, 80), state) for x, state in zip(xs, states or (State.UNOPENED,) * 3))
     fields = {'owner': owner, 'opens_chest': True, 'key': 'f', 'free': True, **prompt}
-    return View(page, chests, Prompt(**fields), reward, reward_owner)
+    return View(page, chests, Prompt(**fields), reward, reward_owner, still)
 
 
 U, O, R, X = State.UNOPENED, State.OPENED, State.RESTRICTED, State.UNKNOWN
@@ -46,7 +47,9 @@ def after(*states, reward=co.NONE, owner=1, **kwargs):
 
 
 def panned(pixels, *states, **kwargs):
-    """镜头平移 pixels，同时一个箱子移出、另一个移入：画面里仍是三个，序号 1 已是旁边那个。"""
+    """镜头平移 pixels，同时一个箱子移出、另一个移入：画面里仍是三个，序号 1 已是旁边那个。
+
+    默认当作识别层误报镜头没有动，这时位置仍须拦得住；如实报告时写 still=False。"""
     return view(*states, xs=tuple(x - pixels + 120 for x in XS), **kwargs)
 
 
@@ -219,6 +222,23 @@ class BeforePressTests(Scene):
                 if pressed:  # 分得清时，读成已开后又读成未开仍是矛盾，保留记录
                     self.assertTrue(result.pending)
 
+    def test_box_too_small_to_track_is_never_pressed(self):
+        # 小到抖动后可能与原位不重叠的框：读成已开又读成未开会漏掉，所以不操作。
+        for size, pressed in (((4, 80), False), ((80, 4), False), ((8, 80), False), ((80, 8), False), ((9, 9), True)):
+            def scene(state, dx=0, dw=0, **kwargs):
+                seen = after(state, xs=(420 + dx,), owner=0, **kwargs)
+                return replace(seen, chests=(Chest((420 + dx, 400, size[0] + dw, size[1]), state),))
+            ready = replace(scene(U), prompt=replace(READY.prompt, owner=0))
+            for shift in ({'dx': 4}, {'dx': -4, 'dw': -4}):
+                with self.subTest(size, **shift):
+                    result = self.play([ready], [scene(O, **shift)] * 2 + [scene(U, reward=co.RECEIVED, **shift)] * 2,
+                                       at=(421, 401))
+                    self.assertEqual((result.pressed, result.opened, self.done), (pressed, False, set()))
+                    self.assertEqual(result.pending, pressed)
+                    self.journal.path.unlink(missing_ok=True)
+            if pressed:  # 对照：证据齐全时照常成功
+                self.assertFalse(self.play([ready], [scene(O, reward=co.RECEIVED, dx=4)], at=(421, 401)).pending)
+
     def test_target_lost_while_confirming_does_not_fall_back_to_a_neighbour(self):
         for pixels in PANS:
             with self.subTest(pixels):
@@ -227,8 +247,8 @@ class BeforePressTests(Scene):
 
     def test_camera_must_stay_within_a_few_pixels_of_the_first_frame(self):
         self.assert_untouched(self.play([READY, view(owner=None, dx=3), view(owner=None, dx=6), view(dx=6)]))
-        self.assert_untouched(self.play([READY, View(co.WORLD, tuple(
-            Chest((x, 400, 100, 90), U) for x in XS), READY.prompt, co.NONE)]))
+        self.assert_untouched(self.play([READY, replace(READY, chests=tuple(
+            Chest((x, 400, 100, 90), U) for x in XS))]))
         self.assertTrue(self.play([READY, view(dx=4)], [after(reward=co.RECEIVED)]).opened)
 
     def test_any_change_around_the_target_means_lost(self):
@@ -238,10 +258,32 @@ class BeforePressTests(Scene):
             with self.subTest(name):
                 self.assert_untouched(self.play([READY, seen, READY]))
 
-    def test_known_limit_exact_one_spacing_pan_needs_a_neighbour_difference(self):
-        # 仅凭位置分不清：平移量与间距相差几个像素以内、间距和大小相同、状态也相同。接入前须有画面证据补上。
-        result = self.play([READY, panned(120)], [panned(120, U, O, U, reward=co.RECEIVED, reward_owner=1)])
-        self.assertEqual((result.pressed, result.opened, result.pending), (True, False, True))  # 会按错，但不会算成功
+    def test_pan_by_exactly_one_spacing_is_never_pressed(self):
+        # 位置、大小和状态都与原来相同，只有镜头证据能分清。
+        for still in (False, 'unknown', 1):
+            moved = panned(120, still=still)
+            with self.subTest(still):
+                self.assert_untouched(self.play([READY, moved], [after(reward=co.RECEIVED)]))
+                with self.assertRaisesRegex(RuntimeError, '本次未发送'):
+                    self.play([READY, READY, moved], [after(reward=co.RECEIVED)])
+                self.assertEqual((self.keyboard.events, self.journal.has_pending()), ([], False))
+
+    def test_camera_must_be_confirmed_on_every_counted_frame(self):
+        unsure, got = view(still=False), [after(reward=co.RECEIVED)]
+        self.assert_untouched(self.play([READY, unsure] * co.CONFIRM_BUDGET, got))
+        self.assertIn('未连续确认', self.play([READY, view(U, O, U, still=False)]).reason)  # 已开、受限的说法也不采信
+        # 第一张是基准：它没有看清地标，之后说「没有动」也没有依据。
+        self.assertIn('地标', self.play([unsure, READY, READY], got).reason)
+        self.assertEqual(self.keyboard.events, [])
+        # 对照：中间有一张没看清，重新连续确认后照常操作。
+        self.assertFalse(self.play([READY, unsure, READY], got).pending)
+        self.assert_released()
+
+    def test_known_limit_exact_pan_reported_as_still(self):
+        # 识别层在操作前误报镜头没有动时仍会按错；操作后如实报告就不会算成功。
+        result = self.play([READY, panned(120)],
+                           [panned(120, U, O, U, reward=co.RECEIVED, reward_owner=1, still=False)])
+        self.assertEqual((result.pressed, result.opened, result.pending), (True, False, True))
         self.journal.path.unlink()
         self.keyboard.events.clear()
         self.assert_untouched(self.play([view(O, U, U), panned(120, U, U, U)]))
@@ -436,6 +478,18 @@ class ResultTests(Scene):
         self.assert_released()
         self.assertEqual(self.journal.path.read_bytes(), kept)
 
+    def test_pending_chest_locks_only_exploration(self):
+        self.play([READY], [after(U, X, U)])
+        self.assertIs(self.gateway.journal, self.root)  # 运行后换回原来的记录
+        for other in ('mail', 'training', 'coffee'):
+            self.root.for_module(other).assert_clear()
+        with self.assertRaises(PendingOperationError):
+            self.root.for_module('exploration').assert_clear()
+        # 反过来，其他项目待核验也不挡开箱。
+        self.journal.path.unlink()
+        self.root.for_module('mail').begin(ActionPlan('mail', 'mail-1', 'reward_mail', 'mail_all', '邮件已领取', mutating=True))
+        self.assertFalse(self.play([READY], [after(reward=co.RECEIVED)]).pending)
+
     def test_three_neighbours_one_after_another(self):
         states = [U, U, U]
         for index, x in enumerate(XS):
@@ -618,7 +672,7 @@ class VanishTests(Scene):
         self.assertEqual(self.done, {'box-2'})
         reads = self.reads
         # 同一编号不再处理，哪怕给的是旁边箱子的位置；没有取画面，也没有按键。
-        rest = View(co.WORLD, gone().chests, Prompt(1, True, 'f', True), co.NONE)
+        rest = View(co.WORLD, gone().chests, Prompt(1, True, 'f', True), co.NONE, still=True)
         self.assertIn('已处理', self.play([rest], [rest], at=(590, 440), done=self.done).reason)
         self.assertEqual((self.presses, self.reads), (['f'], reads))
         # 旁边的箱子用自己的编号照常处理，序号已经变了也不混淆。
