@@ -24,6 +24,8 @@ HAS_OK = importlib.util.find_spec('ok') is not None
 
 def _training_task():
     """在替身或真实 OK 上构造 TrainingTask，只跳过 BaseTask 的运行环境初始化。"""
+    from contextlib import ExitStack
+
     stubs = _ok_task_modules()
     if stubs:
         errors = ModuleType('ok.task.exceptions')
@@ -34,8 +36,20 @@ def _training_task():
         self.default_config, self.config_type, self.config_description = {}, {}, {}
         self.description = ''
 
-    with patch.dict(sys.modules, stubs):
-        from src.tasks import TrainingTask as module
+    with ExitStack() as cleanup:
+        # 真实 OK 会延迟导入任务基类。整表回滚会让下一次加载的 TriggerTask 继承另一份 BaseTask。
+        if stubs:
+            import src.tasks as tasks
+            names = ('BaseSPTask', 'CombatTask', 'TrainingTask')
+            for key in (*stubs, *('src.tasks.' + name for name in names)):
+                if key in sys.modules:
+                    cleanup.callback(sys.modules.__setitem__, key, sys.modules.pop(key))
+                else:
+                    cleanup.callback(sys.modules.pop, key, None)
+            for name in names:
+                cleanup.enter_context(patch.object(tasks, name, None, create=True))
+            sys.modules.update(stubs)
+        module = importlib.import_module('src.tasks.TrainingTask')
         with patch('src.tasks.CombatTask.BaseSPTask.__init__', base_init), \
                 patch('src.tasks.CombatTask.icon', return_value=None):
             task = module.TrainingTask()
