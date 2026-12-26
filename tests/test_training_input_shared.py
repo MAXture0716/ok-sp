@@ -35,6 +35,18 @@ class LiveActivityTests(unittest.TestCase):
         self.scan.is_background = True
         self.assertFalse(self.scan.training_aim_sweep_available())
 
+    def test_live_training_turn_refuses_background_or_post_mode_before_any_input(self):
+        calls = []
+        self.scan.center_cursor = lambda *args: calls.append("center_cursor")
+        self.scan.view_turn = lambda *args: calls.append("view_turn")
+        for background, post in ((True, None), (False, object())):
+            with self.subTest(background=background, post=post is not None):
+                self.scan.is_background = background
+                self.scan._post = post
+                with self.assertRaisesRegex(RuntimeError, "后台输入模式不支持历练逐步转向"):
+                    self.scan.training_turn("right_far", lambda: None)
+        self.assertEqual(calls, [])
+
 
 @unittest.skipUnless(importlib.util.find_spec("ok"), "需要 ok-script")
 class ChildTrainingInputTests(unittest.TestCase):

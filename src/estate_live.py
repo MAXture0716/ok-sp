@@ -86,7 +86,10 @@ RECLAIM_FOCUS_SWITCH = '失焦自动抢回焦点'
 def _training_aim_rotate(*, guard, sign, speed, max_units, start_pos, recenter_x,
                          stop_event, state, emit, cursor_pos, move_cursor,
                          clock=time.perf_counter, yield_thread=time.sleep):
-    """平滑星芒对中：按真实时间只发相对移动事件，到边界先瞬移回中再继续。"""
+    """平滑星芒对中：按真实时间只发相对移动事件，到边界先瞬移回中再继续。
+
+    start_pos、recenter_x 与 cursor_pos 一样都是屏幕坐标，不是客户区坐标。
+    """
     if (sign not in (-1, 1) or isinstance(speed, bool) or not isinstance(speed, (int, float)) or speed <= 0
             or isinstance(max_units, bool) or not isinstance(max_units, int) or max_units <= 0
             or not callable(guard) or not callable(emit) or not callable(cursor_pos)
@@ -670,6 +673,9 @@ class LiveInput(PynputInteraction):
         step = training_units(direction)
         if step is None or divisor not in (1, 2, 4, 8, 16) or not supported_size(self.size):
             raise RuntimeError('历练视角方向、步长或尺寸不明')
+        # 逐步转向仍走真实前台鼠标；后台模式虽不能平滑对中，也不能退化到这里抢物理光标。
+        if self.is_background or self._post is not None:
+            raise RuntimeError('后台输入模式不支持历练逐步转向，未调整视角')
         turn(self, round(step/divisor), guard)
         return 'turned'
 
@@ -682,11 +688,12 @@ class LiveInput(PynputInteraction):
         """平滑连续对中：鼠标线程按真实时间小步横移，观察并行；到点/观察返回即停，绝不按键。"""
         sign, speed = check_aim_sweep(direction, guard, observe, max_seconds, speed,
                                       self.size, bool(supported_size(self.size)))
-        start, recenter_x, _row = aim_sweep_geometry(self.size, sign)
+        start, recenter_x, row = aim_sweep_geometry(self.size, sign)
         if self.is_background or self._post is not None:
             raise RuntimeError('后台输入模式不支持历练连续对中，未调整视角')
         self.point = None
         start_screen = win32gui.ClientToScreen(self.target, start)
+        recenter_screen_x = win32gui.ClientToScreen(self.target, (recenter_x, row))[0]
         get_abs = getattr(self.capture, 'get_abs_cords', None)
         if get_abs is not None and tuple(get_abs(*start)) != tuple(start_screen):
             raise RuntimeError('坐标不一致')
@@ -716,7 +723,7 @@ class LiveInput(PynputInteraction):
             try:
                 _training_aim_rotate(
                     guard=checked_guard, sign=sign, speed=speed, max_units=max_units,
-                    start_pos=start, recenter_x=recenter_x, stop_event=stop_event,
+                    start_pos=start_screen, recenter_x=recenter_screen_x, stop_event=stop_event,
                     state=state, emit=win32api.mouse_event,
                     cursor_pos=win32gui.GetCursorPos,
                     move_cursor=lambda pos: win32api.SetCursorPos(tuple(pos)))

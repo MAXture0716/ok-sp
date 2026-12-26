@@ -106,6 +106,12 @@ class TrainingAimRotateTests(TestCase):
 
 
 class TrainingAimSweepTests(TestCase):
+    CLIENT_ORIGIN = (200, 100)
+
+    def _client_to_screen(self, hwnd, point):
+        self.assertEqual(hwnd, 77)
+        return point[0] + self.CLIENT_ORIGIN[0], point[1] + self.CLIENT_ORIGIN[1]
+
     def _scan(self, pointer):
         target = 77
         hwnd_window = SimpleNamespace(hwnd=target)
@@ -115,16 +121,17 @@ class TrainingAimSweepTests(TestCase):
         scan.hwnd_window = hwnd_window
         scan.capture = SimpleNamespace(hwnd_window=hwnd_window)
         scan.point = None
-        scan.move = lambda x, y: pointer.pos.__setitem__(slice(None), [x, y])
+        scan.move = lambda x, y: pointer.pos.__setitem__(
+            slice(None), list(self._client_to_screen(target, (x, y))))
         scan._wait_keys_clear = lambda guard=None: None
         return scan
 
     def test_observer_runs_in_parallel_while_cursor_moves_smoothly(self):
         # 实际 2000 单位/秒：短时间即可超过 8 单位；观察线程在运动过程中返回即停。
-        pointer = _Pointer(self, start=(0, 540))
+        pointer = _Pointer(self, start=(240, 640))
         scan = self._scan(pointer)
         seen = []
-        with patch.object(live.win32gui, 'ClientToScreen', side_effect=lambda h, pt: tuple(pt)), \
+        with patch.object(live.win32gui, 'ClientToScreen', side_effect=self._client_to_screen), \
                 patch.object(live.win32gui, 'WindowFromPoint', return_value=77), \
                 patch.object(live.win32gui, 'GetCursorPos', side_effect=pointer.cursor), \
                 patch.object(live.win32api, 'mouse_event', side_effect=pointer.emit), \
@@ -143,7 +150,7 @@ class TrainingAimSweepTests(TestCase):
         self.assertTrue(all(step > 0 for step in pointer.events))
 
     def test_worker_error_is_raised_after_exception_in_guard(self):
-        pointer = _Pointer(self)
+        pointer = _Pointer(self, start=(240, 640))
         scan = self._scan(pointer)
         calls = [0]
 
@@ -151,7 +158,7 @@ class TrainingAimSweepTests(TestCase):
             calls[0] += 1
             if calls[0] >= 2:
                 raise RuntimeError('窗口打断')
-        with patch.object(live.win32gui, 'ClientToScreen', side_effect=lambda h, pt: tuple(pt)), \
+        with patch.object(live.win32gui, 'ClientToScreen', side_effect=self._client_to_screen), \
                 patch.object(live.win32gui, 'WindowFromPoint', return_value=77), \
                 patch.object(live.win32gui, 'GetCursorPos', side_effect=pointer.cursor), \
                 patch.object(live.win32api, 'mouse_event', side_effect=pointer.emit), \
@@ -170,20 +177,50 @@ class TrainingAimSweepTests(TestCase):
         self.assertEqual(pointer.events, [])
 
     def test_fifteen_second_guide_sweep_is_accepted_but_longer_is_rejected(self):
-        pointer = _Pointer(self)
+        pointer = _Pointer(self, start=(240, 640))
         scan = self._scan(pointer)
         with self.assertRaisesRegex(RuntimeError, '参数或画面尺寸不明'):
             scan.training_aim_sweep('right', lambda: None, lambda: None, max_seconds=16.0)
         self.assertEqual(pointer.moved, 0)
         # 只验证 15 秒不会再被前置参数检查拒绝；观察者立刻返回，不真等 15 秒。
         with patch.object(time, 'sleep', lambda _: None), \
-                patch.object(live.win32gui, 'ClientToScreen', side_effect=lambda h, pt: tuple(pt)), \
+                patch.object(live.win32gui, 'ClientToScreen', side_effect=self._client_to_screen), \
                 patch.object(live.win32gui, 'WindowFromPoint', return_value=77), \
                 patch.object(live.win32gui, 'GetCursorPos', side_effect=pointer.cursor), \
                 patch.object(live.win32api, 'mouse_event', side_effect=pointer.emit), \
                 patch.object(live.win32api, 'SetCursorPos', side_effect=pointer.move):
             result = scan.training_aim_sweep('right', lambda: None, lambda: 'seen', max_seconds=15.0)
         self.assertEqual(result, 'seen')
+
+    def test_right_sweep_recenters_with_screen_coordinates_and_never_leaves_client(self):
+        # 非零客户区原点：客户区 (40,540) 的屏幕坐标是 (240,640)，回中边界是屏幕 x=2080。
+        pointer = _Pointer(self, start=(240, 640))
+        scan = self._scan(pointer)
+        with patch.object(live.win32gui, 'ClientToScreen', side_effect=self._client_to_screen), \
+                patch.object(live.win32gui, 'WindowFromPoint', return_value=77), \
+                patch.object(live.win32gui, 'GetCursorPos', side_effect=pointer.cursor), \
+                patch.object(live.win32api, 'mouse_event', side_effect=pointer.emit), \
+                patch.object(live.win32api, 'SetCursorPos', side_effect=pointer.move) as set_pos:
+            scan.training_aim_sweep('right', lambda: None, lambda: None, max_seconds=.5, speed=4000.0)
+        self.assertEqual(pointer.moved, 2000)
+        self.assertEqual(pointer.recenters, [(240, 640)])
+        set_pos.assert_called_once_with((240, 640))
+        self.assertTrue(all(0 < step <= 20 for step in pointer.events))
+
+    def test_left_sweep_recenters_with_screen_coordinates_and_never_leaves_client(self):
+        # 左侧出发点是客户区 (1880,540)，屏幕 (2080,640)；回中边界是屏幕 x=240。
+        pointer = _Pointer(self, start=(2080, 640))
+        scan = self._scan(pointer)
+        with patch.object(live.win32gui, 'ClientToScreen', side_effect=self._client_to_screen), \
+                patch.object(live.win32gui, 'WindowFromPoint', return_value=77), \
+                patch.object(live.win32gui, 'GetCursorPos', side_effect=pointer.cursor), \
+                patch.object(live.win32api, 'mouse_event', side_effect=pointer.emit), \
+                patch.object(live.win32api, 'SetCursorPos', side_effect=pointer.move) as set_pos:
+            scan.training_aim_sweep('left', lambda: None, lambda: None, max_seconds=.5, speed=4000.0)
+        self.assertEqual(pointer.moved, 2000)
+        self.assertEqual(pointer.recenters, [(2080, 640)])
+        set_pos.assert_called_once_with((2080, 640))
+        self.assertTrue(all(-20 <= step < 0 for step in pointer.events))
 
 
 class AimStopLeadTests(TestCase):
