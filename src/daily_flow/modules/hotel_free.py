@@ -67,13 +67,29 @@ def page(frame, task, kind):
     return _text(frame, task, (255, 579, 416, 636)) == '积分等级'
 
 
+def _reached(frame):
+    """积分兑换的奖励行会左右滚动，停的位置不固定。按卡片下面涂满金色的等级条找已到的那几格，相邻两格差 144。"""
+    gold = cv2.inRange(frame[903:925, 100:1800, :3], (70, 130, 155), (173, 223, 242)) > 0
+    # 等级数字是深色的，数字上下仍露出金色；个别数字会断开一两列，补上。
+    columns = (gold.sum(axis=0) >= 5).astype(np.uint8)[None] * 255
+    columns = cv2.morphologyEx(cv2.copyMakeBorder(columns, 0, 0, 9, 9, cv2.BORDER_CONSTANT), cv2.MORPH_CLOSE, np.ones((1, 7), np.uint8))[0]
+    ends = np.flatnonzero(np.diff(np.r_[False, columns > 0, False])) + 100 - 9
+    bars = [(int(b)-62, b-a) for a, b in zip(ends[::2], ends[1::2]) if 108 <= b-a <= 130]
+    whole = [x for x, width in bars if width >= 118]
+    if not whole:
+        return []
+    # 右边沿离格子中心 62。没到的那格只涂一段，右边沿对不上间隔，去掉。
+    first = whole[0] + round(float(np.median([(x-whole[0]+72) % 144 - 72 for x in whole])))
+    return [first + 144*round((x-first)/144) for x, _ in bars if abs((x-first+72) % 144 - 72) <= 4]
+
+
 def rewards(frame, kind):
-    """金框左上和右下同时亮、进度条已满才可领。已领有绿色的勾。"""
+    """金框左上和右下同时亮、进度条已满才可领。已领有绿色的勾。第三项是已到、还没打勾的，不看金框。"""
     if kind == WEEKLY:
         columns, y, radius, bar = (588, 737, 888, 1036, 1186, 1334), 503, 52, 413
     else:
-        columns, y, radius, bar = range(206, 1647, 144), 834, 62, 913
-    ready, done = [], []
+        columns, y, radius, bar = _reached(frame), 834, 62, 913
+    ready, done, left = [], [], []
     for x in columns:
         strip = frame[bar-7:bar+7, x+35:x+56, :3]
         if cv2.countNonZero(cv2.inRange(strip, (70, 130, 155), (173, 223, 242))) < 210:
@@ -82,11 +98,12 @@ def rewards(frame, kind):
         if ((g > 156) & (g-r > 19) & (g-b > 70)).sum() > 250:
             done.append((x, y))
             continue
+        left.append((x, y))
         d = radius + 5
         gold = cv2.inRange(frame[y-d:y+d, x-d:x+d, :3], (60, 159, 204), (255, 255, 255))
         if cv2.countNonZero(gold[:18, :55]) > 40 and cv2.countNonZero(gold[-13:, -49:]) > 60:
             ready.append((x, y))
-    return ready, done
+    return ready, done, left
 
 
 def received(frame, task):
@@ -103,7 +120,7 @@ class _Changed(Exception):
 def collect(task, native, journal, read, guard):
     def wait(test, seconds=3):
         until = monotonic() + seconds
-        for _ in range(16):
+        for _ in range(16 if seconds <= 3 else 32):
             frame = read()
             if test(frame):
                 return frame
@@ -157,23 +174,32 @@ def collect(task, native, journal, read, guard):
 
         def target(frame):
             if opened(frame):
-                ready, _ = rewards(frame, kind)
+                ready = rewards(frame, kind)[0]
                 return ready[0] if ready else None
 
         if not entry(read()):
             return '入口没认准，未领取'
         click(name, ENTRIES[kind], entry)
-        frame = wait(target)
+        last = None
+
+        def settled(frame):
+            nonlocal last
+            before, last = last, target(frame)
+            return last is not None and last == before
+
+        # 金框一闪一闪，灭的时候有两秒多认不出来。
+        frame = wait(settled, 6)
         if frame is None:
             return '没认出可领的奖励'
         point = target(frame)
+
         plan = ActionPlan(kind, 'claim', name, 'reward', '已获得，奖励打勾或大厅红点消失', mutating=True)
         token = record.begin(plan)
-        click('领取' + name, point, lambda f: target(f) == point)
+        click('领取' + name, point, lambda f: opened(f) and point in rewards(f, kind)[2])
 
         def claimed(frame):
             if opened(frame):
-                ready, done = rewards(frame, kind)
+                ready, done, _ = rewards(frame, kind)
                 return not ready and point in done
             return (lobby(frame, task) or {}).get(kind) is False
 

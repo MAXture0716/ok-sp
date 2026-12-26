@@ -19,7 +19,7 @@ from tests.test_daily_flow import FakeModule
 
 
 GOLD = (130, 190, 225)
-CELLS = {WEEKLY: (737, 503), POINTS: (350, 834)}
+CELLS = {WEEKLY: (737, 503), POINTS: (326, 834)}
 PLATES = {'辉煌岁月': (1115, 947, 1350, 1011), '窃语与秘辛': (1416, 873, 1651, 937), '摩登时代': (1628, 772, 1863, 836)}
 KEYS = {'辉煌岁月': (1080, 981), '窃语与秘辛': (1381, 907), '摩登时代': (1593, 806)}  # 牌子左边的钥匙牌
 
@@ -32,7 +32,7 @@ class LobbyTests(unittest.TestCase):
         self.native = NS(point=None, click_client=self.click)
         self.here, self.dots, self.actions = 'lobby', set(), []
         self.level = '辉煌岁月'
-        self.mode, self.popups, self.hint, self.flash = '', 0, '点击空白区域关闭', 0
+        self.mode, self.popups, self.hint, self.flash, self.slide = '', 0, '点击空白区域关闭', 0, []
         self.enterContext(patch.object(hotel_entry, '_text', self.text))
         self.enterContext(patch.object(free, '_text', self.text))
 
@@ -70,8 +70,14 @@ class LobbyTests(unittest.TestCase):
                     cv2.circle(frame, point, 7, (30, 70, 245), -1)
         if self.here in CELLS:
             x, y = CELLS[self.here]
-            bar, radius = (413, 52) if self.here == WEEKLY else (913, 62)
-            frame[bar-8:bar+8, x-56:x+56] = GOLD
+            radius = 52 if self.here == WEEKLY else 62
+            if self.here == WEEKLY:
+                frame[405:421, x-56:x+56] = GOLD
+            else:
+                x += self.slide.pop(0) if self.slide else 0
+                for left, right in ((x-206, x-82), (x-62, x+62), (x+82, x+119)):  # 前一格已到，后一格只到三成
+                    frame[902:925, left:right] = GOLD
+                frame[906:920, x-14:x+14] = frame[906:920, x-158:x-130] = (40, 40, 40)
             if self.here in self.dots:
                 frame[y-radius:y-radius+3, x-radius:x-10] = GOLD
                 frame[y+radius-3:y+radius, x+8:x+radius] = GOLD
@@ -136,11 +142,27 @@ class LobbyTests(unittest.TestCase):
     def test_unreached_or_missing_gold_border_cannot_be_claimed(self):
         self.here, self.dots = POINTS, {POINTS}
         frame = self.read()
-        frame[904:922, 360:410] = 0
+        frame[900:927, 336:390] = 0
         self.assertFalse(free.rewards(frame, POINTS)[0])
         frame = self.read()
-        frame[765:790, 280:350] = 0
+        frame[765:790, 256:326] = 0
         self.assertFalse(free.rewards(frame, POINTS)[0])
+
+    def test_points_row_may_stop_anywhere(self):
+        self.dots = {POINTS}
+        for x in (182, 206, 350, 1478, 1502, 1601):
+            with self.subTest(x=x), patch.dict(CELLS, {POINTS: (x, 834)}):
+                self.here = POINTS
+                self.assertEqual(free.rewards(self.read(), POINTS)[0], [(x, 834)])
+                self.here, self.actions = 'lobby', []
+                self.assertIn('积分兑换已领取', self.collect())
+                self.assertEqual(self.actions.count((x, 834)), 1)
+                self.dots.add(POINTS)
+
+    def test_waits_until_the_points_row_stops(self):
+        self.dots, self.slide = {POINTS}, [300, 144, 60, 20, 4]
+        self.assertIn('积分兑换已领取', self.collect())
+        self.assertEqual(self.actions.count(CELLS[POINTS]), 1)
 
     def sliding_lobby(self, visible, returns=2):
         self.here, self.dots = 'level', {POINTS}
