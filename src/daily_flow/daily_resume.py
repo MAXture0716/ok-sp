@@ -8,6 +8,7 @@
 - 与 #374（reward_budget.py）通过 BudgetSnapshot 对接已用与剩余预算；未确认剩余额度时不继续消费。
 - 与 #375（daily_presets.py）通过 compute_config_digest 核对方案与配置变化；不修改对方文件。
 """
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -15,16 +16,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import tempfile
 from typing import Iterable
 
 from src.daily_flow import daily_order
+from src.daily_flow.checkpoint_fields import (
+    FORBIDDEN_CHECKPOINT_KEYS, CheckpointError, check_forbidden, clean_text, non_neg_int, optional_non_neg_int,
+)
 from src.daily_flow.contracts import ModuleStatus
 from src.daily_flow.failure import safe_note
 from src.daily_flow.journal import ActionJournal, affects, blocks_all_inputs, list_pending_records
 from src.daily_flow.journal_parse import LEGACY_ESTATE
 from src.daily_flow.report import DailyReport, final_modules
+from src.daily_flow.resume_budget import BudgetSnapshot, snapshot_shared_budget
 
 CHECKPOINT_SCHEMA_VERSION = 1
 SUPPORTED_SCHEMA_VERSIONS = (1,)
@@ -50,60 +54,17 @@ SPENDING_MODULES = {
     'extra_idle': 'idle_trip',
     'extra_street': 'idle_trip',
 }
-
-# 禁止写入断点文件的隐私、截图和完整配置键
-FORBIDDEN_CHECKPOINT_KEYS = frozenset({
-    'account', 'username', 'uid', 'player_uid', 'password', 'token', 'cookie',
-    'screenshot', 'screenshots', 'frame', 'frames', 'image', 'raw_config', 'full_config',
-})
-_LOCAL_PATH_PATTERNS = (
-    re.compile(r'(?:^|[\s"\'])[A-Za-z]:[\\/]'),
-    re.compile(r'\\\\[^\\]+\\'),
-    re.compile(r'(?:^|[\s"\'])/(?:Users|home|root|etc|var|tmp)/', re.I),
-)
-
-
-class CheckpointError(ValueError):
-    """断点文件读取、校验或保存错误（文字不含本机绝对路径）。"""
-
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code = code
+# 送礼也可能购礼，不能把古董币归入共享精力或行程。
+POTENTIAL_SPENDING = frozenset(SPENDING_MODULES) | {'gift'}
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')
 
 
-def _clean_text(value, what: str, *, required: bool = False, max_len: int = 200) -> str:
-    if not isinstance(value, str):
-        raise CheckpointError('corrupt', f'{what} 须为字符串')
-    text = value.strip()
-    if required and not text:
-        raise CheckpointError('corrupt', f'{what} 不能为空')
-    if len(text) > max_len:
-        text = text[:max_len]
-    for pat in _LOCAL_PATH_PATTERNS:
-        if pat.search(text):
-            raise CheckpointError('unsafe', f'{what} 不得包含本机绝对路径')
-    return text
-
-
 def _display_text(value, what, **limits):
     """旧断点读回和新断点写入共用报告脱敏规则。先脱敏再截断，保留标识与摘要的校验。"""
-    return _clean_text(safe_note(value) if isinstance(value, str) else value, what, **limits)
-
-
-def _non_neg_int(value, what: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise CheckpointError('corrupt', f'{what} 须为非负整数')
-    return value
-
-
-def _optional_non_neg_int(value, what: str) -> int | None:
-    if value is None:
-        return None
-    return _non_neg_int(value, what)
+    return clean_text(safe_note(value) if isinstance(value, str) else value, what, **limits)
 
 
 def _unique_keys(pairs):
@@ -115,12 +76,6 @@ def _unique_keys(pairs):
         seen.add(k)
         out[k] = v
     return out
-
-
-def _check_forbidden(mapping: dict, where: str) -> None:
-    for key in mapping:
-        if str(key).casefold() in FORBIDDEN_CHECKPOINT_KEYS:
-            raise CheckpointError('unsafe', f'{where} 禁止写入敏感或冗余字段：{key}')
 
 
 def compute_config_digest(order: Iterable[str], options: dict | None = None) -> str:
@@ -141,106 +96,6 @@ def compute_config_digest(order: Iterable[str], options: dict | None = None) -> 
 
 
 @dataclass(frozen=True)
-class BudgetSnapshot:
-    """本轮已确认消耗与剩余预算快照（只读对接 #374 共享预算状态，不重复实现预算系统）。
-
-    三种状态：
-    1. 明确关闭共享预算：enabled=False（沿用各任务独立授权）
-    2. 已启用但额度未知或已锁定：enabled=True 且 (not confirmed or locked or remaining is None)
-    3. 已启用且已核实剩余额度：enabled=True, confirmed=True, not locked, remaining is not None
-    """
-    enabled: bool = True
-    confirmed: bool = False
-    energy_used: int = 0
-    energy_remaining: int | None = None
-    idle_trip_used: int = 0
-    idle_trip_remaining: int | None = None
-    locked: bool = False
-    source: str = 'unconnected'
-
-    def __post_init__(self):
-        if (not isinstance(self.enabled, bool) or not isinstance(self.confirmed, bool)
-                or not isinstance(self.locked, bool)):
-            raise CheckpointError('corrupt', '预算启用、确认与锁定状态须为布尔值')
-        _non_neg_int(self.energy_used, 'energy_used')
-        _optional_non_neg_int(self.energy_remaining, 'energy_remaining')
-        _non_neg_int(self.idle_trip_used, 'idle_trip_used')
-        _optional_non_neg_int(self.idle_trip_remaining, 'idle_trip_remaining')
-        object.__setattr__(self, 'source', _clean_text(self.source, '预算来源', required=True, max_len=64))
-
-    @classmethod
-    def disabled(cls) -> 'BudgetSnapshot':
-        """明确声明共享预算功能已关闭（沿用各任务原有独立授权）。"""
-        return cls(enabled=False, confirmed=False, source='disabled')
-
-    def remaining_for(self, resource_kind: str) -> int | None:
-        if not self.enabled or not self.confirmed or self.locked:
-            return None
-        if resource_kind == 'energy':
-            return self.energy_remaining
-        if resource_kind == 'idle_trip':
-            return self.idle_trip_remaining
-        return None
-
-    def state_for(self, resource_kind: str) -> tuple[str, int | None]:
-        """返回 ('disabled' | 'unconfirmed' | 'verified', remaining)。"""
-        if not self.enabled:
-            return 'disabled', None
-        rem = self.remaining_for(resource_kind)
-        if rem is None:
-            return 'unconfirmed', None
-        return 'verified', rem
-
-    def to_dict(self) -> dict:
-        return {
-            'enabled': self.enabled,
-            'confirmed': self.confirmed,
-            'energy_used': self.energy_used,
-            'energy_remaining': self.energy_remaining,
-            'idle_trip_used': self.idle_trip_used,
-            'idle_trip_remaining': self.idle_trip_remaining,
-            'locked': self.locked,
-            'source': self.source,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> 'BudgetSnapshot':
-        if not isinstance(data, dict):
-            raise CheckpointError('corrupt', 'budget 须为对象')
-        _check_forbidden(data, 'budget')
-        return cls(
-            enabled=data.get('enabled', True),
-            confirmed=data.get('confirmed', False),
-            energy_used=data.get('energy_used', 0),
-            energy_remaining=data.get('energy_remaining'),
-            idle_trip_used=data.get('idle_trip_used', 0),
-            idle_trip_remaining=data.get('idle_trip_remaining'),
-            locked=data.get('locked', False),
-            source=data.get('source', 'checkpoint'),
-        )
-
-    @classmethod
-    def from_shared_budget(cls, shared) -> 'BudgetSnapshot':
-        """只读适配 #374 共享预算状态对象，不依赖其具体类名或私有实现。"""
-        if shared is None:
-            return cls(enabled=True, confirmed=False, source='unconnected')
-        if isinstance(shared, cls):
-            return shared
-        if isinstance(shared, dict):
-            return cls.from_dict(shared)
-        return cls(
-            enabled=bool(getattr(shared, 'enabled', True)),
-            confirmed=bool(getattr(shared, 'confirmed', False)),
-            energy_used=int(getattr(shared, 'energy_used', 0) or 0),
-            energy_remaining=getattr(shared, 'energy_remaining', None),
-            idle_trip_used=int(getattr(shared, 'idle_trip_used', 0) or 0),
-            idle_trip_remaining=getattr(shared, 'idle_trip_remaining', None),
-            locked=bool(getattr(shared, 'locked', False)),
-            source='shared_budget_374',
-        )
-
-
-@dataclass(frozen=True)
 class ResumeItem:
     """断点记录中单个模块的状态摘要。"""
     module_id: str
@@ -251,12 +106,12 @@ class ResumeItem:
     note: str = ''
 
     def __post_init__(self):
-        object.__setattr__(self, 'module_id', _clean_text(self.module_id, 'module_id', required=True, max_len=64))
+        object.__setattr__(self, 'module_id', clean_text(self.module_id, 'module_id', required=True, max_len=64))
         object.__setattr__(self, 'title', _display_text(self.title, 'title', required=True, max_len=64))
         if self.state not in ITEM_STATES:
             raise CheckpointError('corrupt', f'无效的模块状态：{self.state!r}')
-        _non_neg_int(self.verified_actions, 'verified_actions')
-        _optional_non_neg_int(self.remaining_units, 'remaining_units')
+        non_neg_int(self.verified_actions, 'verified_actions')
+        optional_non_neg_int(self.remaining_units, 'remaining_units')
         object.__setattr__(self, 'note', _display_text(self.note, 'note', max_len=160))
 
     def to_dict(self) -> dict:
@@ -276,7 +131,7 @@ class ResumeItem:
     def from_dict(cls, data: dict) -> 'ResumeItem':
         if not isinstance(data, dict):
             raise CheckpointError('corrupt', '断点模块项须为对象')
-        _check_forbidden(data, 'items')
+        check_forbidden(data, 'items')
         return cls(
             module_id=data.get('module_id'),
             title=data.get('title'),
@@ -306,12 +161,12 @@ class DailyCheckpoint:
     def __post_init__(self):
         if isinstance(self.schema_version, bool) or self.schema_version not in SUPPORTED_SCHEMA_VERSIONS:
             raise CheckpointError('version', f'不支持的断点文件版本：{self.schema_version!r}')
-        object.__setattr__(self, 'run_id', _clean_text(self.run_id, 'run_id', required=True, max_len=64))
-        object.__setattr__(self, 'saved_at', _clean_text(self.saved_at, 'saved_at', required=True, max_len=64))
-        object.__setattr__(self, 'cycle_key', _clean_text(self.cycle_key, 'cycle_key', required=False, max_len=64))
-        object.__setattr__(self, 'account_digest', _clean_text(self.account_digest, 'account_digest', required=False, max_len=64))
-        object.__setattr__(self, 'config_digest', _clean_text(self.config_digest, 'config_digest', required=True, max_len=64))
-        order = tuple(_clean_text(m, 'order', required=True, max_len=64) for m in self.order)
+        object.__setattr__(self, 'run_id', clean_text(self.run_id, 'run_id', required=True, max_len=64))
+        object.__setattr__(self, 'saved_at', clean_text(self.saved_at, 'saved_at', required=True, max_len=64))
+        object.__setattr__(self, 'cycle_key', clean_text(self.cycle_key, 'cycle_key', required=False, max_len=64))
+        object.__setattr__(self, 'account_digest', clean_text(self.account_digest, 'account_digest', required=False, max_len=64))
+        object.__setattr__(self, 'config_digest', clean_text(self.config_digest, 'config_digest', required=True, max_len=64))
+        order = tuple(clean_text(m, 'order', required=True, max_len=64) for m in self.order)
         if not order or len(set(order)) != len(order):
             raise CheckpointError('corrupt', 'order 为空或包含重复模块标识')
         items = tuple(self.items)
@@ -319,7 +174,7 @@ class DailyCheckpoint:
             raise CheckpointError('corrupt', 'items 与 order 不一致')
         if self.budget is not None and not isinstance(self.budget, BudgetSnapshot):
             raise CheckpointError('corrupt', 'budget 类型无效')
-        locks = tuple(_clean_text(f, 'pending_lock_files', required=True, max_len=120) for f in self.pending_lock_files)
+        locks = tuple(clean_text(f, 'pending_lock_files', required=True, max_len=120) for f in self.pending_lock_files)
         object.__setattr__(self, 'order', order)
         object.__setattr__(self, 'items', items)
         object.__setattr__(self, 'pending_lock_files', locks)
@@ -346,7 +201,7 @@ class DailyCheckpoint:
     def from_dict(cls, data: dict) -> 'DailyCheckpoint':
         if not isinstance(data, dict):
             raise CheckpointError('corrupt', '断点文件顶层须为 JSON 对象')
-        _check_forbidden(data, 'checkpoint')
+        check_forbidden(data, 'checkpoint')
         ver = data.get('schema_version')
         if isinstance(ver, bool) or ver not in SUPPORTED_SCHEMA_VERSIONS:
             raise CheckpointError('version', f'断点文件版本不兼容：{ver!r}')
@@ -538,12 +393,15 @@ class CheckpointStore:
             self.path.unlink(missing_ok=True)
 
 
-def _resolve_pending_records(journal: ActionJournal | None, live_records=None) -> tuple[bool, tuple]:
+def resolve_pending_records(journal: ActionJournal | None, live_records=None) -> tuple[bool, tuple]:
     """核对实时待核验记录来源：必须显式提供 journal 或已核对的记录集合，缺失绝不等于零笔待核验。"""
-    if live_records is not None:
-        return True, tuple(live_records)
-    if journal is not None:
-        return True, tuple(list_pending_records(journal))
+    try:
+        if live_records is not None:
+            return True, tuple(live_records)
+        if journal is not None:
+            return True, tuple(list_pending_records(journal))
+    except (OSError, ValueError):
+        return False, ()
     return False, ()
 
 
@@ -620,6 +478,12 @@ def _decide_step(
                 remaining_units=0,
             )
 
+    # 送礼可能购买礼物，不能从精力或行程余额推断古董币授权。预算不明时与预览一样暂停。
+    if (module_id in POTENTIAL_SPENDING and res_kind is None and module_id not in free_overrides
+            and (budget is None or (budget.enabled and (not budget.confirmed or budget.locked)))):
+        return ResumeStepDecision(module_id, title, state, 'block_unconfirmed_budget',
+                                  '共享预算未核实或已锁定，暂停可能需要消费的任务。')
+
     if res_kind is not None:
         if b_state == 'unconfirmed':
             return ResumeStepDecision(
@@ -680,7 +544,7 @@ def preview_resume(
     load_error: CheckpointError | None = None,
 ) -> ResumePreview:
     """只读生成续跑预览，区分已完成/未开始/部分完成/待核验/失败，并检查是否可安全沿用旧进度。"""
-    pending_verified, records = _resolve_pending_records(journal, live_pending_records)
+    pending_verified, records = resolve_pending_records(journal, live_pending_records)
     lock_files = tuple(sorted({name for r in records
                                if isinstance(name := getattr(r, 'file_name', r), str)}))
 
@@ -721,7 +585,7 @@ def preview_resume(
         return ResumePreview(
             can_resume=False,
             reason_code='pending_unverified',
-            message='未提供实时待核验记录来源（journal 或已核对的空锁集合），不能按无锁处理，已停止沿用旧进度。',
+            message='无法核实当前待核验记录，已停止沿用旧进度。',
             done=groups['done'],
             not_started=groups['not_started'],
             partial=groups['partial'],
@@ -815,6 +679,7 @@ def decide_resume(
     journal: ActionJournal | None = None,
     live_pending_records=None,
     current_budget=None,
+    current_config: Mapping | None = None,
     free_override_modules: Iterable[str] = (),
     in_progress: bool = False,
     load_error: CheckpointError | None = None,
@@ -823,7 +688,8 @@ def decide_resume(
 
     续跑与新一轮共用待核验与三态共享预算门禁：
     - 必须提供真实 journal 或已核对的 live_pending_records（缺失绝不当成零笔待核验）；
-    - 已确认完成的不重做；待核验的绝不重发（即使新一轮也不能绕开历史待核验锁）；
+    - 已确认完成的不重做，待核验的绝不重发（即使新一轮也不能绕开历史待核验锁）。
+    - 消费须提供当前预算依据。已清除旧进度的新一轮应传入 checkpoint=None。
     - 区分共享预算明确关闭（沿用独立授权）、已启用但额度未知（阻断消费）与已核实有余额。
     """
     if mode not in ('resume', 'new_round'):
@@ -837,13 +703,13 @@ def decide_resume(
             message='本轮任务正在执行，已拦截重复点击。',
         )
 
-    pending_verified, records = _resolve_pending_records(journal, live_pending_records)
+    pending_verified, records = resolve_pending_records(journal, live_pending_records)
     if not pending_verified:
         return ResumePlan(
             mode=mode,
             allowed=False,
             reason_code='pending_unverified',
-            message='未提供实时待核验记录来源（journal 或已核对的空锁集合），不能按无锁执行。',
+            message='无法核实当前待核验记录，已停止执行。',
         )
 
     ordered = tuple(current_order)
@@ -855,7 +721,6 @@ def decide_resume(
     free_overrides = frozenset(free_override_modules)
 
     if mode == 'new_round':
-        budget = BudgetSnapshot.from_shared_budget(current_budget) if current_budget is not None else None
         targets = [(mod_id, daily_order.KEYS.get(mod_id, mod_id), 'not_started', None) for mod_id in ordered]
     else:
         preview = preview_resume(
@@ -876,13 +741,14 @@ def decide_resume(
                 message=preview.message,
                 budget=preview.budget,
             )
-        budget = (
-            BudgetSnapshot.from_shared_budget(current_budget)
-            if current_budget is not None
-            else checkpoint.budget
-        )
         targets = [(item.module_id, item.title, item.state, item.remaining_units) for item in checkpoint.items]
 
+    # 两种选择都不能用一份重置过的账本覆盖仍在核对的断点。新轮次无旧断点时只看当前预算。
+    # 磁盘记录用于收紧额度，不能单独作为此刻可以消费的依据。
+    budget = snapshot_shared_budget(
+        current_budget, config=current_config, live_pending_records=records,
+        checkpoint_budget=checkpoint.budget if checkpoint is not None else None,
+    )
     steps: list[ResumeStepDecision] = []
     runnable: list[str] = []
     blocked_pending: list[str] = []

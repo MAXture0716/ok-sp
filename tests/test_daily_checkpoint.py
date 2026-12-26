@@ -92,6 +92,7 @@ class DailyCheckpointTests(unittest.TestCase):
         plan = decide_resume(
             loaded,
             mode='resume',
+            current_budget=budget,  # 用当前已核实的账本对照磁盘快照
             current_cycle_key='2026-12-26',
             current_account_digest='acct_hash_a1',
             current_config_digest=self.digest,

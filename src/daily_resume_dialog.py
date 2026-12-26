@@ -17,7 +17,6 @@ from src.daily_flow.journal import (
     ActionJournal,
     DEFAULT_PENDING_PATH,
     LEGACY_ESTATE_PENDING_PATH,
-    list_pending_records,
 )
 
 # 与保存端共用同一套配置摘要白名单键（含消费授权、共享预算与已选追加玩法）
@@ -25,8 +24,6 @@ _DIGEST_OPTION_KEYS = (
     *checkpoint_runtime.DIGEST_OPTION_KEYS,
     *checkpoint_runtime.SPENDING_DIGEST_OPTION_KEYS,
 )
-# 预览端保守消费模块集合：除 daily_resume.SPENDING_MODULES 外，亦对旅馆宝箱领奖与送礼购礼保持缺预算拦截
-_PREVIEW_SPENDING_MODULES = frozenset(resume.SPENDING_MODULES) | frozenset(('extra_hotel', 'gift'))
 
 
 def checkpoint_path_for(task=None, *, config_folder: Path | str | None = None) -> Path:
@@ -110,21 +107,12 @@ def inspect_resume(
     except resume.CheckpointError as exc:
         load_error = exc
 
-    pending_verified = False
-    resolved_records = None
+    pending_verified, records = resume.resolve_pending_records(journal, live_pending_records)
+    resolved_records = records if pending_verified else None
     pending_read_error = ''
-    if live_pending_records is not None:
-        pending_verified = True
-        resolved_records = tuple(live_pending_records)
-    elif journal is not None:
-        try:
-            resolved_records = tuple(list_pending_records(journal))
-            pending_verified = True
-        except (OSError, ValueError) as exc:
-            pending_read_error = f'待核验记录无法读取（{type(exc).__name__}）'
-            pending_verified = False
-    else:
-        pending_read_error = '缺少实时待核验记录来源'
+    if not pending_verified:
+        pending_read_error = ('缺少实时待核验记录来源' if journal is None and live_pending_records is None
+                              else '待核验记录无法读取，已停止沿用旧进度')
 
     if load_error is not None:
         return ResumeOverviewModel(
@@ -154,27 +142,9 @@ def inspect_resume(
     if not pending_verified:
         missing_evidences.append(pending_read_error or '缺少实时待核验记录依据（不能按无锁处理）')
 
-    budget_obj = checkpoint_runtime.snapshot_shared_budget(
-        current_budget,
-        config=current_config,
-        journal=journal if pending_verified and live_pending_records is None else None,
-        live_pending_records=resolved_records if pending_verified else None,
-        checkpoint_budget=checkpoint.budget,
-    )
-    budget_missing_for_spend = (
-        budget_obj.enabled and (not budget_obj.confirmed or budget_obj.locked)
-    )
-    if budget_obj.source == 'restart_reset_blocked':
-        missing_evidences.append('检测到重启后共享预算已用额度低于断点记录，已阻止清零重算与继续消费')
-    elif budget_obj.source == 'checkpoint_preserved':
-        missing_evidences.append('已保留断点中的共享预算已用/锁定记录，禁止清零或按关闭放行消费')
-    elif budget_obj.source in ('budget_config_changed', 'budget_config_mismatch', 'invalid_budget_config'):
-        missing_evidences.append('共享预算配置与实时账本不一致或开关无效，禁止执行消费操作')
-    elif budget_missing_for_spend:
-        missing_evidences.append('缺少实时剩余预算依据（或共享预算未核实/已锁定），禁止执行消费操作')
-
-    order_to_check = tuple(current_order) if current_order is not None else checkpoint.order
-    digest_to_check = current_config_digest if current_config_digest is not None else checkpoint.config_digest
+    # 结果页可能只有磁盘记录。不能拿旧方案与自己比较来证明当前授权仍然有效。
+    order_to_check = tuple(current_order) if current_order is not None else ()
+    digest_to_check = current_config_digest or ''
 
     preview = resume.preview_resume(
         checkpoint,
@@ -182,7 +152,7 @@ def inspect_resume(
         current_account_digest=current_account_digest,
         current_config_digest=digest_to_check,
         current_order=order_to_check,
-        live_pending_records=resolved_records if pending_verified else None,
+        live_pending_records=resolved_records,
         in_progress=in_progress,
     )
 
@@ -197,33 +167,37 @@ def inspect_resume(
 
     if preview.can_resume:
         plan = resume.decide_resume(
-            checkpoint,
-            mode='resume',
-            current_cycle_key=current_cycle_key,
-            current_account_digest=current_account_digest,
-            current_config_digest=digest_to_check,
-            current_order=order_to_check,
-            live_pending_records=resolved_records,
-            current_budget=budget_obj,
-            free_override_modules=free_set,
-            in_progress=in_progress,
+            checkpoint, mode='resume', current_cycle_key=current_cycle_key,
+            current_account_digest=current_account_digest, current_config_digest=digest_to_check,
+            current_order=order_to_check, live_pending_records=resolved_records,
+            current_budget=current_budget, current_config=current_config,
+            free_override_modules=free_set, in_progress=in_progress,
         )
+        budget_obj = plan.budget
+    else:
+        # 即使被跨日、换号或全局待核拦住，仍显示已有消耗和不能沿用的原因。
+        budget_obj = resume.snapshot_shared_budget(
+            current_budget, config=current_config, live_pending_records=resolved_records,
+            checkpoint_budget=checkpoint.budget,
+        )
+    budget_missing_for_spend = (
+        budget_obj.enabled and (not budget_obj.confirmed or budget_obj.locked)
+    )
+    if budget_obj.source == 'restart_reset_blocked':
+        missing_evidences.append('检测到重启后共享预算已用额度低于断点记录，已阻止清零重算与继续消费')
+    elif budget_obj.source == 'checkpoint_preserved':
+        missing_evidences.append('已保留断点中的共享预算已用/锁定记录，禁止清零或按关闭放行消费')
+    elif budget_obj.source in ('budget_config_changed', 'budget_config_mismatch', 'invalid_budget_config'):
+        missing_evidences.append('共享预算配置与实时账本不一致或开关无效，禁止执行消费操作')
+    elif budget_missing_for_spend:
+        missing_evidences.append('缺少实时剩余预算依据（或共享预算未核实/已锁定），禁止执行消费操作')
+
+    if preview.can_resume:
         runnable_spend_count = 0
         for step in plan.steps:
-            is_spend_mod = step.module_id in _PREVIEW_SPENDING_MODULES and step.module_id not in free_set
-            extra_energy_state = (
-                budget_obj.state_for('energy')
-                if step.module_id == 'extra_hotel' and is_spend_mod
-                else None
-            )
+            is_spend_mod = step.module_id in resume.POTENTIAL_SPENDING and step.module_id not in free_set
             if step.action == 'skip_budget_exhausted':
                 budget_blocked_titles.append(f'{step.title}（本轮额度已用尽）')
-            elif step.action in ('run', 'run_remaining') and extra_energy_state == ('unconfirmed', None):
-                budget_blocked_titles.append(step.title)
-            elif step.action in ('run', 'run_remaining') and extra_energy_state == ('verified', 0):
-                budget_blocked_titles.append(f'{step.title}（本轮额度已用尽）')
-            elif step.action in ('run', 'run_remaining') and budget_missing_for_spend and is_spend_mod:
-                budget_blocked_titles.append(step.title)
             elif step.action == 'run':
                 runnable_titles.append(step.title)
                 if is_spend_mod:
@@ -254,7 +228,7 @@ def inspect_resume(
     else:
         # 即使因缺少周期/账号/待核验依据或方案变化而不能直接沿用旧进度，仍只读展示可继续候选与拦截项（绝不自动开跑）
         for item in (*preview.not_started, *preview.partial, *preview.failed):
-            is_spend = item.module_id in _PREVIEW_SPENDING_MODULES and item.module_id not in free_set
+            is_spend = item.module_id in resume.POTENTIAL_SPENDING and item.module_id not in free_set
             if item.state == 'partial' and item.remaining_units is None:
                 recheck_titles.append(item.title)
             elif is_spend:
@@ -296,6 +270,14 @@ def format_resume_html(model: ResumeOverviewModel) -> str:
     if model.saved_at:
         stop_text = f' · 上轮状态：{escape(model.stop_reason)}' if model.stop_reason else ''
         parts.append(f'<br><small>记录时间：{escape(model.saved_at)}{stop_text}</small>')
+    budget = model.effective_budget
+    if budget and budget.enabled:
+        for label, kind, used in (('精力', 'energy', budget.energy_used),
+                                  ('空闲行程', 'idle_trip', budget.idle_trip_used)):
+            remaining = budget.remaining_for(kind) if model.can_resume else None
+            if used or remaining is not None:
+                balance = '剩余待核实' if remaining is None else f'剩余 {remaining}'
+                parts.append(f'<br><b>共享{label}</b>　已用 {used}，{balance}')
     if model.runnable_titles:
         label = '可继续项目' if model.can_resume else '待确认后可参考项目（未核清依据前不自动沿用）'
         parts.append(f'<br><b>{label}</b>：' + escape('、'.join(model.runnable_titles)))
