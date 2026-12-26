@@ -8,7 +8,7 @@ import numpy as np
 from src.daily_flow.modules import hotel
 from src.daily_flow.modules.hotel_door import parse_progress
 from src.daily_flow.modules.hotel_progress import HotelProgress
-from src.daily_flow.modules.hotel_walk import GONE, PASSED, Door, Look
+from src.daily_flow.modules.hotel_walk import GONE, PASSED, RUNS, Door, Look
 from src.daily_flow.modules.marker_walk import ARRIVED, Intent, stop
 
 PROMPTED = 'door', 'lost', 'seen', 'chest', 'supplies', 'shop_door'   # 读得到选门提示的画面
@@ -88,7 +88,7 @@ class HotelFlowTests(unittest.TestCase):
                     nonlocal room
                     frame = capture()
                     room = room or frame[1]
-                    return Look(now[0], len(self.taken), here=bool(room) and frame[1] == room, full=True,
+                    return Look(now[0], len(self.taken), here=bool(room) and frame[1] == room, full=door is None,
                                 doors=(Door(kind, 950, 230),) if self.event_mark(frame) == kind else (),
                                 prompt=frame[0] in self.near.get(kind, ()))
                 return thing
@@ -121,8 +121,13 @@ class HotelFlowTests(unittest.TestCase):
                 return Intent(GONE, '读不到房号，停下看看在哪')
             return stop(NO_DOOR) if look.here else Intent(PASSED, '已离开这间房')
 
-        def walk_to(native, see, guard, kind, note, seconds):
+        def walk_to(native, see, guard, kind, note, seconds, walker=None):
             record(('to', kind), guard)
+            if walker:
+                while not walker.done:
+                    walker.decide(see(walker.door), walking=walker.sent.action in RUNS)
+                    task.sleep(.35)
+                return walker.done
             for _ in range(6):
                 look = see()
                 if look.prompt:

@@ -280,6 +280,31 @@ class SimulatedWalkTest(unittest.TestCase):
         """名字过很久才显出来：时限没到就一直换地方找。"""
         self.walk(sim.with_thing('退房离店', 4, 30, 42, 35, down=5), 55, 60.)
 
+    def test_resumed_chest_search_checks_all_directions_and_moves_before_giving_up(self):
+        for gain in (.4, 1., 2., 4.2):
+            for late in (18, 99):
+                with self.subTest(gain=gain, late=late):
+                    room = sim.with_thing('住宿激励', 0, 6, 12, late, down=5, yaw=180, gain=gain)
+                    walker = hw.ChestSearch()
+                    result = sim.run(room, walker, 60., rate=hw.turn_rate.TurnRate())
+                    self.assertEqual(result.violations, 0)
+                    self.assertEqual(result.passed, late == 18)
+                    self.assertGreater(walker.scans, 0)
+                    if late == 99:
+                        self.assertIs(walker.done, walker.unseen)
+                        self.assertEqual(walker.scans, 5)
+                        self.assertLess(result.seconds, 35)
+
+    def test_unconfirmed_turns_cannot_rule_out_a_chest(self):
+        for known, still in ((True, True), (False, False)):
+            hw.turn_rate.TURN.known = known
+            walker = hw.ChestSearch()
+            for i in range(180):
+                look = Look(i*.35, i, full=walker.door is None, still=still)
+                walker.decide(look, walking=walker.sent.action in hw.RUNS)
+            self.assertEqual(walker.scans, 0)
+            self.assertIsNot(walker.done, walker.unseen)
+
     def test_overshot_thing_is_looked_for_again(self):
         """跑过了头、身边看不到它：停几下就重新环视，不能一直当作就在眼前。"""
         room = sim.with_thing('退房离店', 0, 9, 20)

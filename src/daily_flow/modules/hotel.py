@@ -27,7 +27,7 @@ from src.daily_flow.modules import (
 )
 from src.daily_flow.modules.hotel_progress import HotelProgress, HotelRound
 from src.daily_flow.modules.hotel_sight import EVENT, START, DoorEyes
-from src.daily_flow.modules.hotel_walk import ARRIVED, GATE, GONE, PASSED, DoorWalker, walk_through, walk_to
+from src.daily_flow.modules.hotel_walk import ARRIVED, GATE, GONE, PASSED, ChestSearch, DoorWalker, walk_through, walk_to
 from src.daily_flow.ocr import keep, read_region_words as _read
 from src.daily_flow.template_match import Feature, unique_hit
 from src.daily_flow.window_retry import wait_until_ready
@@ -214,6 +214,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
     pending_raw_names = None
     reward_misses = 0
     reward_done = False
+    reward_seen = reward_scanned = False
     claim_on = bool(task.config.get(hotel_special.CFG_CLAIM_REWARD, False))
     cleared_frames = 0
     leaving = None  # 已点结算页的退出，等待确认离开；值是确认后返回的说明
@@ -397,7 +398,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
             task.sleep(.1)
         return found
 
-    def approach(kind, ready, seconds=25.):
+    def approach(kind, ready, seconds=25., walker=None):
         """走到房间里的一样东西旁边，看到它的 F 提示就立刻按：松开方向键后人还会往前滑，站稳再按往往已经过头。
 
         ready(画面) 核对提示写的就是它。返回有没有按 F，按没按上由调用处看画面。"""
@@ -414,16 +415,17 @@ def run_hotel(task, native, lease, journal, receipt=None):
             look = eyes(thing)
             inside = look.here
             return replace(look, prompt=False) if look.prompt and not ready(frame) else look
-        end = walk_to(native, see, guard, kind, note=lambda text: task.info_set('旅馆寻路', text), seconds=seconds)
+        end = walk_to(native, see, guard, kind, walker=walker,
+                      note=lambda text: task.info_set('旅馆寻路', text), seconds=seconds)
         if end.action == ARRIVED:
             native.activity_keys(('f',), .06, guard)
         run.door_walked |= not inside  # 走动时退进了下一间
         return end.action == ARRIVED
 
-    def reach(kind, ready, seconds=60.):
+    def reach(kind, ready, seconds=60., walker=None):
         """同 approach，但同一间房里同一样东西最多走 MAX_APPROACHES 趟。打完可能在大厅另一头，时限给得长。"""
         approaches[run.room, kind] = approaches.get((run.room, kind), 0)+1
-        return approaches[run.room, kind] <= MAX_APPROACHES and approach(kind, ready, seconds)
+        return approaches[run.room, kind] <= MAX_APPROACHES and approach(kind, ready, seconds, walker)
 
     def supply():
         """补给房：先去餐桌回血（免费），再用入住招待券买东西。哪一步不成都直接去找门。"""
@@ -537,7 +539,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
         return len(shape) == 3 and shape[:2] == (1080, 1920) and shape[2] >= 3 and hasattr(cur_frame, '__array_interface__')
 
     def propose(frame, hit, raw, reason, tier):
-        nonlocal last_entry_reject, reward_misses, register_stuck_frames, page_since
+        nonlocal last_entry_reject, reward_misses, reward_seen, register_stuck_frames, page_since
         last_entry_reject = None
         if raw is not None and raw != run.room:
             if run.room:
@@ -677,17 +679,26 @@ def run_hotel(task, native, lease, journal, receipt=None):
             if (claim_on and raw in receipt.won and not reward_done and not run.provisional and not reason
                     and not run.door_walked and not run.pending_card):
                 chest = hotel_special.reward_interact_action(frame, task)
-                if not chest and (hotel_special.reward_hud_visible(frame, task)
-                                  or DoorEyes(lambda: frame, task, '住宿激励')().doors):
-                    chest = '走向住宿激励宝箱', 'reward_walk'
-                if chest:
-                    reward_misses = 0
-                    return chest
-                if (hotel_door.room_prompt(frame, task, progress=raw)
-                        or hotel_special.checkout_prompt(frame, task)):
-                    # 选门或退房提示在、领奖那一行和宝箱一直不在，才认定这间没有宝箱（例如难度 I）。
+                # 领完后左侧的可选任务还在。只有宝箱标记或它的 F 提示才说明确实见过宝箱。
+                if not reward_seen:
+                    reward_seen = bool(chest or DoorEyes(lambda: frame, task, '住宿激励')().doors)
+                if reward_seen:
+                    return chest or ('走向住宿激励宝箱', 'reward_walk')
+                if not reward_scanned:
+                    if not walked_in and '旅馆战斗' not in run.sent:
+                        return '环视找住宿激励', 'reward_search'
+                    if hotel_special.reward_hud_visible(frame, task):
+                        reward_misses = 0
+                        return '走向住宿激励宝箱', 'reward_walk'
+                if (hotel_special.checkout_prompt(frame, task) if raw[0] == raw[1]
+                        else hotel_door.room_prompt(frame, task, progress=raw)):
+                    if reward_scanned:
+                        return ('未找到宝箱，继续退房' if raw[0] == raw[1] else '未找到宝箱，继续走门'), 'reward_none'
+                    # 刚打完一直没有领奖那一行（例如难度 I）。
                     reward_misses += 1
                     return ('这间没有住宿激励宝箱', 'reward_none') if reward_misses >= 8 else None
+                if reward_scanned:
+                    return None
             if (raw[0] == raw[1] and not run.provisional and not reason
                     and not run.door_walked and not run.pending_card):
                 checkout = hotel_special.checkout_action(frame,task)
@@ -815,7 +826,8 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 last_reenter_room = room
             supplied = False
             reward_misses = 0
-            reward_done = False
+            reward_done = room in receipt.claimed
+            reward_seen = reward_scanned = False
             cleared_frames = 0
             in_fourth_elite = room == (5, 12) and door_kind == '精英门'
             door_kind, passes, halted = None, 0, None
@@ -1321,12 +1333,22 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 reward_done = True
                 receipt.skipped.add(run.room)
                 changed = monotonic()
-                task.info_set('旅馆奖励', '这间没有住宿激励宝箱，继续流程')
+                if reward_scanned:
+                    task.log_info(label)
+                task.info_set('旅馆奖励', label if reward_scanned else label+'，继续流程')
                 continue
-            if not reach('住宿激励', lambda frame: hotel_special.reward_interact_action(frame, task)):
+            search = ChestSearch() if target == 'reward_search' else None
+            if not reach('住宿激励', lambda frame: hotel_special.reward_interact_action(frame, task), walker=search):
+                if search and search.done is search.unseen:
+                    reward_scanned = True  # 回到主循环，重新核对房号和选门或退房提示
+                    changed = monotonic()
+                    continue
+                if search and search.found:
+                    reward_seen = True
                 if try_reenter('没有走到住宿激励宝箱旁'):
                     continue
                 return stop('没有走到住宿激励宝箱旁，未领奖，已停在本局。')
+            reward_seen = True
             sent('领取宝箱奖励')
             wait_for(lambda frame: hotel_reward.popup(frame, task), 2.5)
             changed = monotonic()

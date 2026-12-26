@@ -203,6 +203,9 @@ def hotel_result(task, outcome, info, run):
                      retries=f'停在第 {lap} 轮' if cut else '')
     if result.pending and isinstance(outcome, str) and '旅馆已完成，' in outcome:
         return replace(result, step='退房后领取免费奖励', reason=outcome)
+    reward = info.get('旅馆奖励')
+    if not result.pending and reward in ('未找到宝箱，继续走门', '未找到宝箱，继续退房'):
+        result = replace(result, reason=f'{reward}。{result.reason}')
     if result.quiet and not result.action:
         if cut:
             return replace(result, action=HOTEL_AGAIN)

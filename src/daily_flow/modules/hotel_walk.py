@@ -810,6 +810,31 @@ class ThingWalker(DoorWalker):
         return self._send('w', f'走向{self.name}')
 
 
+class ChestSearch(ThingWalker):
+    """接手已打完的房间。看过宝箱标记就照常找到底，没走到不能当作没有。"""
+    def __init__(self):
+        super().__init__('住宿激励', 60.)
+        self.found = False
+        self.scans = 0
+
+    def _next(self, look, walking):
+        self.found |= bool(look.doors or look.prompt)
+        if not self.scan:
+            self.clear_view = look.here
+        elif look.still or not look.here:
+            self.clear_view = False
+        return super()._next(look, walking)
+
+    def _move(self, look):
+        # 每处看正前方和 SCAN 的六个方向。前、后、右、左各走约 3.5 米，回来时再看一遍。
+        # 被挡住临时换方向时没认整张，不算看完一圈。
+        if look.full and self.clear_view and turn_rate.TURN.known and not self.found:
+            self.scans += 1
+            if self.scans == 5:
+                return self._end(self.unseen)
+        return super()._move(look)
+
+
 def walk_through(native, see, guard, walker=None, note=None, wait=time.sleep):
     """照 DoorWalker 的决定走到门、穿过去，返回 PASSED、STOP 或 GONE。GONE 时由调用处看画面：
     还是原来的房号，就用同一个 see 和 walker 再调用一次，接着走；是别的画面，就是走过去了。

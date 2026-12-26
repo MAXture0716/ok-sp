@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from src.daily_flow.modules import hotel_sight as sight
-from src.daily_flow.modules.hotel_walk import GATE, Door
+from src.daily_flow.modules.hotel_walk import ARRIVED, GATE, ChestSearch, Door
 from src.resolution import normalize_frame
 
 SIZES = ((3840, 2160), (2560, 1440), (1920, 1080))
@@ -242,6 +242,18 @@ class DoorEyesTests(unittest.TestCase):
                     self.assertDoors(look, (kind, 1368, y))
                     page = view((row, 957, 505, 19), size=size)
                     self.assertDoors(self.see(page, look.doors[0]), (kind, 957, 505))
+
+    def test_last_room_search_walks_to_a_low_chest_mark(self):
+        self.setUp('住宿激励')
+        search = ChestSearch()
+        search.decide(self.see(view(number='12', prompt=False)))
+        look = self.see(view((GIFT, 960, 591, 13), number='12', prompt=False))
+        self.assertDoors(look, ('住宿激励', 960, 591))
+        step = search.decide(look)
+        self.assertTrue(search.found)
+        self.assertEqual((step.action, step.reason), ('w', '走向住宿激励'))
+        near = self.see(view(key=548, number='12', prompt=False), search.door)
+        self.assertEqual(search.decide(near, walking=True).action, ARRIVED)
 
     def test_prompt_text_is_not_a_low_mark(self):
         self.setUp('退房离店')
