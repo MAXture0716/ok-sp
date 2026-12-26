@@ -43,6 +43,11 @@ class StarSessionSamplingTests(unittest.TestCase):
         return tr.open_session(self.task, self.native, self.lease, target=tr.EXERCISE,
                                settings=lambda: None, auto_rate=auto_rate)
 
+    def test_background_native_is_refused_before_opening_a_session(self):
+        self.native.is_background = True
+        with self.assertRaisesRegex(RuntimeError, "后台输入模式不支持自动历练，未发送输入"):
+            self.make_session(auto_rate=True)
+
     def test_star_is_sampled_only_for_auto_rate_reward_frames(self):
         from src.daily_flow.modules import training_reward_star
 
@@ -92,6 +97,19 @@ class StarRewardFlowTests(unittest.TestCase):
         self.task = SimpleNamespace(config={tr.ALLOW: True, tr.RATE: tr.DOUBLE},
                                     info_set=Mock(), sleep=Mock())
         self.first = tr.Scene("enter", (1675, 987), 240, 4)
+
+    def test_background_native_is_refused_before_any_training_input(self):
+        native = SimpleNamespace(
+            is_background=True, check=Mock(), click_client=Mock(), activity_keys=Mock(),
+            activity_tap_during_hold=Mock(), training_aim_sweep=Mock(), training_turn=Mock())
+        sample = Mock(side_effect=AssertionError("拒绝后台驱动前不得取画面或执行流程"))
+        with self.assertRaisesRegex(RuntimeError, "后台输入模式不支持自动历练，未发送输入"):
+            tr.execute(self.task, native, Mock(), self.journal, sample, lambda: None, auto_rate=True)
+        for action in (native.check, native.click_client, native.activity_keys,
+                       native.activity_tap_during_hold, native.training_aim_sweep, native.training_turn):
+            action.assert_not_called()
+        sample.assert_not_called()
+        self.assertFalse(self.journal.has_pending())
 
     def test_auto_rate_star_aims_then_uses_one_hold_with_taps_before_existing_reward(self):
         state = [self.first]

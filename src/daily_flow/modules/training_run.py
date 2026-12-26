@@ -94,6 +94,12 @@ def _can_aim_sweep(native):
     return bool(available()) if callable(available) else True
 
 
+def _require_foreground_training(native):
+    """后台 PostMessage 驱动的普通点按不走前台物理保护；历练整类流程只允许前台驱动。"""
+    if getattr(native, 'is_background', False) is True:
+        raise RuntimeError('后台输入模式不支持自动历练，未发送输入')
+
+
 def regenerated(before, now):
     """两次精力读数相同，或只多出自然恢复的几点。"""
     return before is not None and now is not None and 0 <= now-before <= ENERGY_REGEN_MAX
@@ -669,6 +675,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             charge_limit=None, reentered=False):
     if target not in TARGETS:
         raise RuntimeError('未选择可执行的历练目标')
+    _require_foreground_training(native)
     if receipt is None:
         receipt = TrainingReceipt()
     if receipt.submitted:
@@ -1812,6 +1819,7 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
 
     返回的 sample(reward=False, *, leaving=False)：leaving 只供独立队列在每次换副本（含第 1 项）和读培养目标列表的导航阶段使用，
     把副本入口的交互提示或靠近画面改按大世界导航识别，不对该入口做任何操作；其他调用方不传。"""
+    _require_foreground_training(native)
     gate = FrameGate()
     deadline = monotonic()+min(900, max(10, int(task.config['总超时（秒）'])))
     features = task.executor.feature_set

@@ -124,6 +124,7 @@ class TrainingAimSweepTests(TestCase):
         scan.move = lambda x, y: pointer.pos.__setitem__(
             slice(None), list(self._client_to_screen(target, (x, y))))
         scan._wait_keys_clear = lambda guard=None: None
+        scan._any_input_held = lambda: False
         return scan
 
     def test_observer_runs_in_parallel_while_cursor_moves_smoothly(self):
