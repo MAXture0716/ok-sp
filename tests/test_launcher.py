@@ -103,6 +103,7 @@ class TitleHarness:
     def __init__(self, size=(1280, 720), *, title_until=None, home_at=None,
                  home_after_click=5.0, already_running=False):
         self.task, self.interaction = Mock(), Mock()
+        self.task.ocr = lambda **_: []  # 没有月卡弹窗
         self.driver = driver = self.interaction.foreground_input.return_value
         driver.size = size
         driver.hwnd_window.visible_monitors = [driver]
