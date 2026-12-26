@@ -169,7 +169,7 @@ def enter(adapter, *views):
         return used[-1]
     executor = SimpleNamespace(check_enabled=lambda check_pause=True: None, blocked_by_pause=lambda: False)
     task = SimpleNamespace(executor=executor, paused=False, sleep=lambda seconds: None, info_set=lambda key, value: None)
-    with patch.object(rt, '_task_needs_title_entry', return_value=True), \
+    with patch.object(child_title, '_task_needs_title_entry', return_value=True), \
             patch.object(child_start, '_listen_f10', F10Keys().listen), \
             patch.object(child_title.TitleEntry, 'look', look), \
             patch.object(child_title, 'time', SimpleNamespace(monotonic=lambda: clock[0])):
@@ -188,6 +188,7 @@ class TitleCase(unittest.TestCase):
         self.game, self.adapter = None, None
         self.addCleanup(rt.INTERRUPTIONS.clear)
         self.f10 = self.start(patch.object(rt, '_f10_pressed', return_value=False))
+        self.start(patch.object(child_start, '_f10_pressed', self.f10))
         self.keys = F10Keys()
         self.start(patch.object(child_start, '_listen_f10', self.keys.listen))
         self.og = SimpleNamespace(executor=None)
@@ -199,7 +200,7 @@ class TitleCase(unittest.TestCase):
         for name in ('std', 'mean'):  # 黑屏判断只抽样统计，否则每张整帧画面要几十毫秒
             self.start(patch.object(np, name, lambda pixels, real=getattr(np, name): real(pixels[::9, ::7])))
         # 用普通函数替换：Mock 会保留每次传入的整帧画面。
-        self.start(patch.object(rt, '_task_start_page',
+        self.start(patch.object(child_title, 'task_start_page',
                                 lambda frame, task: task.scene if task.scene in ('home', 'menu') else None))
 
     def start(self, mocker):

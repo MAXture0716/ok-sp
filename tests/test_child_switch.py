@@ -95,6 +95,7 @@ class SwitchCase(unittest.TestCase):
                        patch('ok.core.notifications.alert_error', self.alert)):
             mocker.start()
             self.addCleanup(mocker.stop)
+        self.enterContext(patch('src.child_start._f10_pressed', rt._f10_pressed))
         self.client = FakeAgentClient()
         self.dm = self.og.device_manager = self.manager(Scheduler())
         rt._install_switch_guards(self.dm)
@@ -555,7 +556,7 @@ class AutoStartTests(SwitchCase):
                        patch('ok.child_session.win_api', win_api, create=True),
                        patch('src.child_start.wait_for_window', return_value=(True, None)),
                        patch('src.child_start._listen_f10', F10Keys().listen),
-                       patch('src.child_start.request_entry', lambda dm, f10: None)):
+                       patch.object(rt, 'request_entry', lambda dm, f10: None)):
             mocker.start()
             self.addCleanup(mocker.stop)
 

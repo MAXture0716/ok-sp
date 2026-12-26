@@ -1,6 +1,6 @@
-"""子会话里的游戏启动：启动命令只发一次、等游戏窗口出现，以及启动后自动进入游戏。
+"""子会话的启动记录、命令去重、等待窗口和 F10 交接。
 
-怎样找启动器、什么时候可以点「开始游戏」仍在 src/child_session_runtime.py。
+宿主适配器在 child_session_runtime.py 核对窗口和会话，并安排标题进入任务。
 """
 from __future__ import annotations
 
@@ -8,7 +8,11 @@ import threading
 import time
 from types import SimpleNamespace
 
-from src import child_session_runtime as rt
+from src import child_session_transport as transport
+# launch 保留原导入路径，启动记录的读取和认领由标题流程负责。
+from src.child_title import launch, refuse_f10
+
+F10_VK = 0x79
 
 WINDOW_TIMEOUT = 600.0   # 发出启动后等游戏窗口的总上限，与本机启动相同
 LAUNCH_CHECK = 60.0      # 过了这么久还没有窗口时，开始看启动器是否又回到「开始游戏」
@@ -16,6 +20,16 @@ STABLE_SECONDS = 5.0     # 窗口尺寸保持这么久才算就绪，与 OK 相�
 RESEND_AFTER = 30.0      # 刚点过「开始游戏」时，新的请求先等它生效，不再点一次
 REOPEN_AFTER = 60.0      # 刚打开过启动器时，新的请求先等它出现；超过后才再打开，因为玩家可能关掉了它
 ENTRY_JOB = 'child-title-entry'
+
+
+def _f10_pressed():
+    """Host-side emergency stop, also covering RDP view-only input."""
+    try:
+        import win32api
+        return bool(int(win32api.GetAsyncKeyState(F10_VK)) & 0x8000)
+    except Exception:
+        # If host key state cannot be read, never fake a stop key that is not there.
+        return False
 
 
 class F10Watch:
@@ -32,7 +46,7 @@ class F10Watch:
 
     @property
     def pressed(self):
-        if not self._closed and rt._f10_pressed():  # 监听开始前就按住，或监听不可用
+        if not self._closed and _f10_pressed():  # 监听开始前就按住，或监听不可用
             self._event.set()
         return self._event.is_set()
 
@@ -121,7 +135,6 @@ class RunHandover:
                 self.task.run = self.replaced
 
     def start(self):
-        from src.child_title import refuse_f10
         self.restore()
         refuse_f10(self.task, self.f10)
         self.started = True
@@ -168,7 +181,7 @@ def _waiting_tasks():
 def _listen_f10(pressed):
     """与本机启动相同：只记录 F10 按下，不拦截按键。监听不可用时返回 None，只剩逐次读取。"""
     def watch(message, key):
-        if message in (0x100, 0x104) and key.vkCode == rt.F10_VK:
+        if message in (0x100, 0x104) and key.vkCode == F10_VK:
             pressed()
         return False
     try:
@@ -182,7 +195,7 @@ def _listen_f10(pressed):
         return None
 
 
-class StartStopped(rt.InputNotSent):
+class StartStopped(transport.InputNotSent):
     """发送前已经取消、按过 F10 或断开。没有发送。"""
 
 
@@ -215,16 +228,6 @@ class GameStart:
         self.sent.pop(cmd, None)
 
 
-def launch(seconds):
-    """(启动记录, launched)：刚由本程序启动、还没有认领给游戏进程的那次启动。"""
-    from ok import og
-    record = getattr(getattr(og, 'device_manager', None), '_ok_game_start', None)
-    launched = record and record.launched
-    if launched and time.monotonic() - launched[1] >= seconds:
-        launched = record.launched = None
-    return record, launched
-
-
 class StartRequest:
     """一次启动请求。同一条命令最多发送一次；没有收到结果也算已发送。"""
 
@@ -236,18 +239,18 @@ class StartRequest:
     def send(self, cmd, **kwargs):
         """返回 agent 的应答；结果不明时返回 None。确定没有发出时抛出 InputNotSent。"""
         if cmd in self.sent:
-            raise rt.InputNotSent('这次启动已经发送过同一条命令，没有重复发送。')
+            raise transport.InputNotSent('这次启动已经发送过同一条命令，没有重复发送。')
         self.sent.add(cmd)
         try:
-            with rt._ready_connection(self.client, self.identity, cmd):  # 等连接时也可能取消，连上后再核对
+            with transport._ready_connection(self.client, self.identity, cmd):  # 等连接时也可能取消，连上后再核对
                 if self.stopped():
                     raise StartStopped('启动已停止，没有发送。')
                 self.record.note(self.identity.session, cmd)
-                reply = rt._send_once(self.client, self.identity, cmd, kwargs)
-        except rt.InputUnclear as error:
+                reply = transport._send_once(self.client, self.identity, cmd, kwargs)
+        except transport.InputUnclear as error:
             _log(f'{cmd} 结果不明，只等待，不重发：{error}')
             return None
-        except rt.InputNotSent:
+        except transport.InputNotSent:
             self.record.forget(cmd)
             raise
         return reply if isinstance(reply, dict) else None
@@ -278,86 +281,6 @@ def wait_for_window(client, stopped, timeout=WINDOW_TIMEOUT):
                 return False, '游戏没有启动成功，启动器又回到了「开始游戏」'
         time.sleep(.5)
     return False, None
-
-
-def request_entry(dm, f10):
-    """游戏由这里启动后，在 OK 的执行器线程上自动从标题画面进入游戏。不等结果；结束前一直占用 f10。"""
-    from ok import og
-    executor, switch = getattr(og, 'executor', None), getattr(dm, '_ok_switch_seq', 0)
-    f10.hold()
-    try:
-        job = executor.submit(lambda: enter_after_start(dm, executor, switch, f10), name=ENTRY_JOB)
-    except Exception as error:  # 执行器被独占或不存在
-        _log(f'没有自动进入游戏：{error}')
-        f10.release()
-        return None
-    job.future.add_done_callback(lambda _: f10.release())
-    return job
-
-
-def enter_after_start(dm, executor, switch, f10):
-    from src.child_title import TitleEntry
-    adapter = dm.interaction
-
-    def current():
-        """排队期间用户可能切换了截图方式，而旧适配器要到刷新后才换掉。"""
-        return getattr(dm, '_ok_switch_seq', 0) == switch and rt._ok_active_child_adapter(adapter)
-
-    def proceed():
-        if f10.pressed:
-            raise RuntimeError('按下 F10，没有继续进入游戏。')
-        return current()
-    if not isinstance(adapter, rt.ChildSessionAdapter):
-        return False
-    entry = TitleEntry(adapter, _entry_task(executor, f10), f10)
-    try:
-        # 每条命令之前都重新核对：上一条可能等了很久。
-        if not proceed():
-            return False
-        # 先看玩家有没有在操作：切到前台可能模拟按键，清除锁存会抹掉刚按下的 F10。
-        probe = adapter.client.try_call('ok_probe')
-        if probe is None:
-            raise RuntimeError('没有收到子会话的应答，没有操作游戏。确认子会话正常后，启动任务即可继续进入。')
-        if probe.get('down') or probe.get('stopped_before'):
-            raise RuntimeError('检测到按键、鼠标操作或安全停止，没有切换窗口。松开后启动任务即可继续进入。')
-        window = adapter.hwnd_window
-        front = window.is_foreground()
-        if not proceed():
-            return False
-        if not front:
-            window.bring_to_front()  # 启动器可能还在前面。与 OK 开始任务前的做法相同，只做一次
-            if not proceed():
-                return False
-        adapter.on_run()
-        return entry.run()
-    except RuntimeError as error:
-        if f10.pressed:
-            f10.stop()
-        view = getattr(getattr(dm, '_ok_child_tab', None), 'view', None)
-        if getattr(view, 'is_connected', True):  # 用户自己断开子会话时不提示
-            rt._switch_user_message(f'自动进入游戏已停止：{error}')
-        return False
-
-
-def _entry_task(executor, f10):
-    """子会话独立登录时复用游戏页面识别，不注册到任务列表。"""
-    from ok.task.exceptions import TaskDisabledException
-    from src.tasks.BaseSPTask import BaseSPTask
-
-    class EntryTask(BaseSPTask):
-        was_paused = executor.paused  # 还没开始过任务时，执行器本来就是暂停状态
-
-        def sleep(self, seconds):
-            super().sleep(seconds)
-            self.was_paused = self.was_paused and executor.paused
-            if f10.pressed:
-                return  # 不让给任务，由标题进入停止并取消等待的任务
-            # 有任务在等时让给它：它会接着同一份记录进入，界面上也能停止和看到进度。
-            if rt._onetime_tasks(executor) or executor.paused and not self.was_paused:
-                raise TaskDisabledException()
-    task = EntryTask(executor=executor, app=None)
-    task.name = '自动进入游戏'
-    return task
 
 
 def _log(text):

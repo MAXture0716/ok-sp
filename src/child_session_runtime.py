@@ -15,6 +15,11 @@ import os
 import threading
 import time
 
+from src.child_session_transport import (
+    AgentChanged, InputNotSent, InputUnclear, _CLIENT_MEMBERS, _ready_connection, _send_once, _send_release,
+)
+from src.child_start import F10_VK, _f10_pressed
+from src.child_title import TITLE_ENTRY_TASKS, _task_needs_title_entry
 from src.daily_flow import click_policy
 from src.config import GAME_CLASS, GAME_EXE, child_selected
 from src.daily_flow.actions import default_lease_manager, refused
@@ -39,7 +44,6 @@ TITLE_RECORD = ("_ok_title_started_pid", "_ok_title_started_at", "_ok_title_seen
                 "_ok_title_wake_pid", "_ok_title_clicked_pid")
 CHILD_SESSION = "ChildSession"  # OK 中截图方式和输入方式共用的名字
 
-F10_VK = 0x79
 _KEY_VK = {"space": 32, "w": 87, "a": 65, "d": 68, "s": 83, "q": 81, "e": 69, "f": 70,
            "shift": 16, "lshift": 160, "rshift": 161, "ctrl": 17, "alt": 18, "esc": 27}
 _BUTTON_VK = {"left": 1, "right": 2, "middle": 4, "mouse4": 5, "mouse5": 6, "xbutton1": 5, "xbutton2": 6}
@@ -60,16 +64,6 @@ def _vk(key):
     return _KEY_VK.get(key, _BUTTON_VK.get(key, 0))
 
 
-def _f10_pressed():
-    """Host-side emergency stop, also covering RDP view-only input."""
-    try:
-        import win32api
-        return bool(int(win32api.GetAsyncKeyState(F10_VK)) & 0x8000)
-    except Exception:
-        # If host key state cannot be read, never fake a stop key that is not there.
-        return False
-
-
 def _key_vks(key):
     if key == "shift":
         return {16, 160}
@@ -80,104 +74,11 @@ def _key_vks(key):
     return {_KEY_VK[key]}
 
 
-class InputNotSent(RuntimeError):
-    """确定没有产生输入：发送前失败，或 agent 以 ``not sent:`` 拒绝。"""
-
-
 class DriverRetired(InputNotSent):
     """截图方式已切换或断开，这个驱动不再有效。"""
 
 
-class InputUnclear(RuntimeError):
-    """命令已发出，但不知道是否生效。不得重发。"""
-
-
-class AgentChanged(RuntimeError):
-    """当前 agent 不是驱动创建时核验的那一个。session_changed 表示连子会话也换了。"""
-
-    def __init__(self, session_changed):
-        super().__init__("子会话已更换，不再操作原来的子会话。" if session_changed
-                         else "子会话 agent 已更换，不再操作。")
-        self.session_changed = session_changed
-
-
-_CLIENT_MEMBERS = ("_lock", "_connect", "_sock", "_reader", "_agent", "agent_info", "close")
 MANUAL_INPUT = "检测到手动按键或鼠标操作，停止子会话输入"
-
-
-def _connect_same_agent(client, identity):
-    """连接并确认对端仍是 identity 中的 agent 和子会话。须持有 client._lock，随后在同一连接上发送。"""
-    client._connect()
-    info = client.agent_info() or {}
-    pid, session = info.get("pid"), info.get("session")
-    if pid is None or session is None or client._agent != (pid, info.get("port")):
-        raise RuntimeError("无法确认子会话 agent 身份。")
-    if (pid, session) != (identity.agent_pid, identity.session):
-        raise AgentChanged(session != identity.session)
-
-
-def _exchange(client, cmd, kwargs):
-    from ok.child_session import protocol
-    protocol.send_message(client._sock, dict(kwargs, cmd=cmd))
-    return protocol.read_message(client._reader)[0]
-
-
-def _disconnect(client):
-    # 必须断开：迟到的应答不能被当成下一条命令的应答。
-    # 先关读取端，否则异常引用着它，套接字要等异常释放后才真正关闭。
-    if client._reader is not None:
-        client._reader.close()
-    client.close()
-
-
-def _send_once(client, identity, cmd, kwargs):
-    """向 identity 对应的 agent 发送一次输入命令并返回应答。
-
-    AgentClient.call 在断线或 15 秒超时后会重发同一命令，而 agent 可能已经执行过；重连时也可能换成另一个
-    agent。ok-script 3.0.26 没有不重发的公开接口，这里直接用它的连接；成员缺失时拒绝发送。
-    """
-    if not all(hasattr(client, name) for name in _CLIENT_MEMBERS):
-        raise InputNotSent(f"子会话命令 {cmd} 未发送：当前 ok-script 版本的连接接口不兼容。")
-    with client._lock:
-        try:
-            _connect_same_agent(client, identity)
-        except Exception as exc:
-            _disconnect(client)
-            raise InputNotSent(f"子会话命令 {cmd} 未发送，无法连接 agent: {exc}") from exc
-        try:
-            return _exchange(client, cmd, kwargs)
-        except BaseException as exc:
-            _disconnect(client)
-            if not isinstance(exc, Exception):
-                raise
-            raise InputUnclear(f"子会话命令 {cmd} 结果不明，未重发，已停止: {exc}") from exc
-
-
-@contextmanager
-def _ready_connection(client, identity, cmd):
-    """占住到 identity 对应 agent 的连接。先等到其他命令结束并连上，调用方再做发送前的最后核对。"""
-    if not all(hasattr(client, name) for name in _CLIENT_MEMBERS):
-        raise InputNotSent(f"子会话命令 {cmd} 未发送：当前 ok-script 版本的连接接口不兼容。")
-    with client._lock:
-        try:
-            _connect_same_agent(client, identity)
-        except Exception as exc:
-            _disconnect(client)
-            raise InputNotSent(f"子会话命令 {cmd} 未发送，无法连接 agent: {exc}") from exc
-        yield
-
-
-def _send_release(client, identity, cmd, kwargs):
-    """松开可以重复发送，断线后重试一次；每次重连都重新确认仍是按下时的 agent。"""
-    with client._lock:
-        for attempt in (1, 2):
-            try:
-                _connect_same_agent(client, identity)
-                return _exchange(client, cmd, kwargs)
-            except BaseException as exc:
-                _disconnect(client)
-                if attempt == 2 or not isinstance(exc, (OSError, ValueError)):
-                    raise
 
 
 def _timed_out(exc):
@@ -1374,11 +1275,92 @@ class _AutoLaunchController:
         return win_api.child_session_id() != self.session_id
 
 
+def request_entry(dm, f10):
+    """游戏由这里启动后，在 OK 的执行器线程上自动从标题画面进入游戏。不等结果；结束前一直占用 f10。"""
+    from ok import og
+    from src.child_start import ENTRY_JOB, _log
+    executor, switch = getattr(og, 'executor', None), getattr(dm, '_ok_switch_seq', 0)
+    f10.hold()
+    try:
+        job = executor.submit(lambda: enter_after_start(dm, executor, switch, f10), name=ENTRY_JOB)
+    except Exception as error:  # 执行器被独占或不存在
+        _log(f'没有自动进入游戏：{error}')
+        f10.release()
+        return None
+    job.future.add_done_callback(lambda _: f10.release())
+    return job
+
+
+def enter_after_start(dm, executor, switch, f10):
+    from src.child_title import TitleEntry
+    adapter = dm.interaction
+
+    def current():
+        """排队期间用户可能切换了截图方式，而旧适配器要到刷新后才换掉。"""
+        return getattr(dm, '_ok_switch_seq', 0) == switch and _ok_active_child_adapter(adapter)
+
+    def proceed():
+        if f10.pressed:
+            raise RuntimeError('按下 F10，没有继续进入游戏。')
+        return current()
+    if not isinstance(adapter, ChildSessionAdapter):
+        return False
+    entry = TitleEntry(adapter, _entry_task(executor, f10), f10)
+    try:
+        # 每条命令之前都重新核对：上一条可能等了很久。
+        if not proceed():
+            return False
+        # 先看玩家有没有在操作：切到前台可能模拟按键，清除锁存会抹掉刚按下的 F10。
+        probe = adapter.client.try_call('ok_probe')
+        if probe is None:
+            raise RuntimeError('没有收到子会话的应答，没有操作游戏。确认子会话正常后，启动任务即可继续进入。')
+        if probe.get('down') or probe.get('stopped_before'):
+            raise RuntimeError('检测到按键、鼠标操作或安全停止，没有切换窗口。松开后启动任务即可继续进入。')
+        window = adapter.hwnd_window
+        front = window.is_foreground()
+        if not proceed():
+            return False
+        if not front:
+            window.bring_to_front()  # 启动器可能还在前面。与 OK 开始任务前的做法相同，只做一次
+            if not proceed():
+                return False
+        adapter.on_run()
+        return entry.run()
+    except RuntimeError as error:
+        if f10.pressed:
+            f10.stop()
+        view = getattr(getattr(dm, '_ok_child_tab', None), 'view', None)
+        if getattr(view, 'is_connected', True):  # 用户自己断开子会话时不提示
+            _switch_user_message(f'自动进入游戏已停止：{error}')
+        return False
+
+
+def _entry_task(executor, f10):
+    """子会话独立登录时复用游戏页面识别，不注册到任务列表。"""
+    from ok.task.exceptions import TaskDisabledException
+    from src.tasks.BaseSPTask import BaseSPTask
+
+    class EntryTask(BaseSPTask):
+        was_paused = executor.paused  # 还没开始过任务时，执行器本来就是暂停状态
+
+        def sleep(self, seconds):
+            super().sleep(seconds)
+            self.was_paused = self.was_paused and executor.paused
+            if f10.pressed:
+                return  # 不让给任务，由标题进入停止并取消等待的任务
+            # 有任务在等时让给它：它会接着同一份记录进入，界面上也能停止和看到进度。
+            if _onetime_tasks(executor) or executor.paused and not self.was_paused:
+                raise TaskDisabledException()
+    task = EntryTask(executor=executor, app=None)
+    task.name = '自动进入游戏'
+    return task
+
+
 def _run_auto_launch_game(tab, session_id, client, device, game_path):
     from ok.util.logger import Logger
     logger = Logger.get_logger(__name__)
     from ok import og
-    from src.child_start import join, request_entry
+    from src.child_start import join
     f10 = join(og.device_manager)
     try:
         controller = _AutoLaunchController(tab, session_id, client)
@@ -1467,20 +1449,6 @@ def maybe_auto_start_child_game(tab, status):
     return True
 
 
-TITLE_ENTRY_TASKS = ('src.tasks.DailyUnifiedTask', 'src.tasks.ActivityTask',
-                     'src.tasks.CombatTask', 'src.tasks.TrainingTask',
-                     'src.tasks.HotelTask', 'src.tasks.BountyTask', 'src.tasks.StreetHuntTask',
-                     'src.tasks.AutoEstateTask')
-
-
-def _task_needs_title_entry(task):
-    """Only foreground game tasks; read-only preview/diagnostic tasks never click."""
-    cls = type(task)
-    if cls.__name__ == 'AutoEstateTask':
-        return False
-    return getattr(cls, '__module__', '') in TITLE_ENTRY_TASKS
-
-
 def maybe_enter_title_for_executor(executor, f10):
     """Runs before a one-time task requests its first frame, on the executor thread."""
     task = getattr(executor, 'current_task', None)
@@ -1546,7 +1514,7 @@ def _wrap_start_child_session(original):
         previous_timeout = getattr(self, "start_timeout", None)
         if isinstance(previous_timeout, (int, float)) and previous_timeout < CHILD_START_TIMEOUT:
             self.start_timeout = CHILD_START_TIMEOUT
-        from src.child_start import join, request_entry
+        from src.child_start import join
         # 通常接过点「开始」时的那一份；任务直接调用 start_device() 时从这里开始监听。
         dm, cancelled = og.device_manager, self._cancelled
         f10 = join(dm)

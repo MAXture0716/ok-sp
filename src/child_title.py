@@ -13,10 +13,10 @@ from contextlib import contextmanager
 import re
 import time
 
-from src import child_session_runtime as rt, child_start
+from src import child_session_transport as transport
 from src.daily_flow.failure import Failure, Kind, error_cause
 from src.daily_flow.frame_gate import FrameGate
-from src.monthly_card import MonthlyCard
+from src.title_readonly import TITLE_BUTTON_TEXT, TITLE_ENTRY_CENTER, task_start_page, title_screen
 
 LOAD_TIMEOUT = 300.0     # 开始等待、每次点击后，等到下一步的上限
 START_TIMEOUT = 600.0    # 从窗口出现、开始自动进入算起，这么久以内都按「刚启动」处理：首次启动可能要编译着色器
@@ -40,7 +40,7 @@ PROMPT = 'CLICKTOSTART'
 PROMPT_CONFIDENCE = .9
 PROMPT_REGION = (320, 580, 1600, 940)
 DIALOG_REGION = (360, 280, 1440, 940)  # 弹窗出现的位置：这里有不认识的文字时不点击
-MENU_TEXT = frozenset(rt.TITLE_BUTTON_TEXT)
+MENU_TEXT = frozenset(TITLE_BUTTON_TEXT)
 TITLE_TEXT = frozenset(('白银之城', '白钱之城', '银之城', '白银城', '钱之城', '银城', 'I之城'))  # 含已见过的识别误差
 # (类别, 所在区域, 最小宽高, 最大宽高, 完整文字)
 KNOWN_TEXT = (
@@ -142,7 +142,7 @@ def title_target(boxes):
         return 'confirm', (round((rect[0] + rect[2]) / 2), round((rect[1] + rect[3]) / 2))
     if unknown or kinds['menu'] < 2 or not kinds['legal']:
         return None, None
-    return 'wake', rt.TITLE_ENTRY_CENTER
+    return 'wake', TITLE_ENTRY_CENTER
 
 
 ON_TITLE = ('confirm', 'wake', 'title')
@@ -154,11 +154,36 @@ def same_view(before, after):
         abs(a - b) for a, b in zip(before[1], after[1])) <= PROMPT_DRIFT)
 
 
+TITLE_ENTRY_TASKS = ('src.tasks.DailyUnifiedTask', 'src.tasks.ActivityTask',
+                     'src.tasks.CombatTask', 'src.tasks.TrainingTask',
+                     'src.tasks.HotelTask', 'src.tasks.BountyTask', 'src.tasks.StreetHuntTask',
+                     'src.tasks.AutoEstateTask')
+
+
+def _task_needs_title_entry(task):
+    """Only foreground game tasks; read-only preview/diagnostic tasks never click."""
+    cls = type(task)
+    if cls.__name__ == 'AutoEstateTask':
+        return False
+    return getattr(cls, '__module__', '') in TITLE_ENTRY_TASKS
+
+
+def launch(seconds):
+    """(启动记录, launched)：刚由本程序启动、还没有认领给游戏进程的那次启动。"""
+    from ok import og
+    record = getattr(getattr(og, 'device_manager', None), '_ok_game_start', None)
+    launched = record and record.launched
+    if launched and time.monotonic() - launched[1] >= seconds:
+        launched = record.launched = None
+    return record, launched
+
+
 class TitleEntry:
     """一次任务启动前的标题进入。先读画面，看到标题或读不出画面时才创建输入驱动。"""
 
     def __init__(self, adapter, task, f10):
         """f10 是这次开始的 F10 记录（child_start.F10Watch），由调用方占用和归还。"""
+        from src.monthly_card import MonthlyCard
         self.adapter, self.task, self.f10 = adapter, task, f10
         self.gate = FrameGate()
         self.card = MonthlyCard(task)
@@ -191,7 +216,7 @@ class TitleEntry:
         started_at = self.adapter._ok_title_started_at
         if started_at is not None and time.monotonic() - started_at >= START_TIMEOUT:
             self.adapter._ok_title_started_pid = self.adapter._ok_title_started_at = None  # 早已加载完
-        record, launched = child_start.launch(START_TIMEOUT)
+        record, launched = launch(START_TIMEOUT)
         if not (launched or self.adapter._ok_title_started_pid or self.adapter._ok_title_seen_pid):
             return False
         pid, owner = self.current_process()
@@ -237,15 +262,15 @@ class TitleEntry:
         """最后一次核验之后、发送之前登记。只有确定没有发出时才撤销。"""
         # 发送期间适配器可能被替换；各适配器共用这份记录，撤销仍写在同一处。
         record, pid = self.adapter._title_record, self.driver.identity.pid
-        with rt._ready_connection(self.adapter.client, self.driver.identity, 'click'):
+        with transport._ready_connection(self.adapter.client, self.driver.identity, 'click'):
             self.fresh()  # 等连接时也可能按下 F10、停止或过期，连上后再核对
             with self.adapter._lock:
                 if not self.may_click(name):
-                    raise rt.InputNotSent('同一个游戏进程的标题点击已发送过，没有重复点击。')
+                    raise transport.InputNotSent('同一个游戏进程的标题点击已发送过，没有重复点击。')
                 previous, record[name] = record.get(name), pid
             try:
                 yield
-            except rt.InputNotSent:
+            except transport.InputNotSent:
                 if record[name] == pid:  # 不清除之后新进程的登记
                     record[name] = previous
                 raise
@@ -271,14 +296,14 @@ class TitleEntry:
         except Exception:
             return 'unreadable', None
         self.frame_at = time.monotonic()
-        state, boxes = rt._title_screen(frame, self.task)
+        state, boxes = title_screen(frame, self.task)
         if state == 'title':
             kind, point = title_target(boxes)
             return kind or 'title', point
         if state in ('game', 'other') and (target := self.card.target(frame, boxes)):
             return 'card', target
         if state in ('game', 'other') and self.must_confirm():
-            page = rt._task_start_page(frame, self.task)
+            page = task_start_page(frame, self.task)
             if page:
                 return 'page', page
             if state == 'other' and self.in_battle(frame):
@@ -512,7 +537,7 @@ class TitleEntry:
 
 def ensure_title_entered(adapter, task, f10):
     """标题画面处理完并确认进入后返回；不能确认时抛出异常，任务不会开始。"""
-    if not rt._task_needs_title_entry(task):
+    if not _task_needs_title_entry(task):
         return False
     try:
         return TitleEntry(adapter, task, f10).run()

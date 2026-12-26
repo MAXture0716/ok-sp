@@ -77,8 +77,8 @@ class LauncherClient:
 
 def start_parts(calls):
     """单次发送直接交给 call；等窗口只记录为 stable。两者的行为见 tests/test_child_start.py。"""
-    return (patch.object(rt, "_send_once", lambda client, identity, cmd, kwargs: client.call(cmd, **kwargs)),
-            patch.object(rt, "_ready_connection", lambda *args: nullcontext()),
+    return (patch("src.child_session_transport._send_once", lambda client, identity, cmd, kwargs: client.call(cmd, **kwargs)),
+            patch("src.child_session_transport._ready_connection", lambda *args: nullcontext()),
             patch("src.child_start.wait_for_window", lambda *args: calls.append(("stable", {})) or (True, None)))
 
 
@@ -844,7 +844,7 @@ class ChildSessionRuntimeTests(unittest.TestCase):
                 with patch("ok.og", SimpleNamespace(device_manager=dm)), \
                      patch.object(rt, "start_game_via_launcher", fake_launch), \
                      patch("src.child_start._listen_f10", return_value=None), \
-                     patch("src.child_start.request_entry") as entry:
+                     patch.object(rt, "request_entry") as entry:
                     result = wrapped(controller, {"device": "windows"}, True)
                 self.assertEqual(result, expected_original)
                 self.assertEqual(entry.call_count, 1 if expected_launcher and expected_original else 0)

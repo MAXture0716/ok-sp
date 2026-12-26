@@ -95,8 +95,9 @@
 ## 实现位置
 
 - `src/child_session_runtime.py`：宿主适配器（`ChildSessionAdapter`，以及普通/地产两个前台驱动）、窗口/采集补丁、`ok_probe` 校验、按键/焦点检查、官方启动器启动路径、切换保护 `_install_switch_guards()` 与 `prepare_device_manager()`。
-- `src/child_start.py`：启动命令只发一次的记录、等游戏窗口、启动后在 OK 执行器线程上自动进入游戏。
-- `src/child_title.py`：任务开始前的标题进入：可点击位置的判断、每个进程各一次的点击登记、等待与停止。标题画面的识别仍在 `src/child_session_runtime.py`，与本机启动共用。
+- `src/child_session_transport.py` 在同一连接上核对代理身份并收发命令。结果不明的输入不重发，只有松开动作保留原有重试。
+- `src/child_start.py` 记录启动命令、等待窗口并交接 F10。启动后的任务由 `child_session_runtime.request_entry` 排到 OK 执行器，实际执行时再检查适配器、切换序号和人工输入。
+- `src/child_title.py` 核对任务范围、认领对应会话的启动记录，处理每个进程的点击登记、等待与停止。本机和子会话共用 `src/title_readonly.py` 的标题与起始页识别。
 - `src/child_session_agent.py`：子会话内 agent 包装脚本。复用框架 agent 的协议、WGC 捕获和启动辅助模式；增加严格前台检查、人工键检测、错误释放、`ok_probe` / `ok_clear_stop` 命令，以及只读 `launcher_info` / 受保护的 `launcher_start`。WGC 捕获生命周期固定在持久 STA 线程，避免首帧请求时 COM 断开或进程崩溃；UIAutomation/comtypes 也固定在独立持久 STA 线程，避免在 socket 线程初始化和反初始化后留下悬空指针、空闲时在 `_ctypes.pyd` 崩溃。
 - `src/child_session_guard.py`：启动清理的判断与执行；agent 包装脚本用它替换框架的 `close_startup_apps`，服务结束时停止。
 - `src/child_session_paths.py`：把宿主与子会话 agent 的端口/令牌状态文件放到项目目录 `.child_session_state`（可用 `OK_SP_CHILD_STATE_DIR` 覆盖）；宿主和 agent 的 `_install()` 都只调用同一个 `configure()`，agent 不会再覆盖成固定目录，因此设置自定义目录时双方读写同一路径。该目录已加入 `.gitignore`，不提交。

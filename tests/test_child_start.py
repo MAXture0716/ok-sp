@@ -8,7 +8,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from src import child_session_runtime as rt, child_start, child_title, start_queue
+from src import child_session_runtime as rt, child_session_transport as transport, child_start, child_title, start_queue
 from tests import test_child_switch as base
 from tests.child_title_fakes import HAS_OK, PROMPT_POINT, SCENES, WAKE_POINT, F10Keys, boxes
 
@@ -26,7 +26,7 @@ class EntryPageTests(unittest.TestCase):
         from src.daily_flow.modules.reward_ui import MENU, Snapshot
 
         executor = SimpleNamespace(paused=False, scene=None, feature_set=object())
-        task = child_start._entry_task(executor, F10Keys())
+        task = rt._entry_task(executor, F10Keys())
         frame = object()
         with patch.object(pc_ui, 'read_pc', return_value=Snapshot(MENU)) as read:
             self.assertEqual(rt._task_start_page(frame, task), MENU)
@@ -82,7 +82,7 @@ class StartCase(base.ExecutorLoopTests):
                        patch.object(StartController, '_start_gpu_driver_post_processing_check'),
                        patch.object(BaseTask, 'ocr', lambda task, **kwargs: boxes(SCENES[self.scene] or ())),
                        patch.object(rt, 'find_launcher', return_value='D:/Game/Launcher.exe'),
-                       patch.object(rt, '_task_start_page',
+                       patch.object(child_title, 'task_start_page',
                                     lambda frame, task: self.scene if self.scene in ('home', 'menu') else None),
                        patch('ok.device.capture_methods.child_session.INFO_TTL', -1),  # 等窗口的时间是模拟的
                        patch.object(child_start, 'time', clock), patch.object(child_title, 'time', clock), patch.object(child_title, 'POLL', .002)):
@@ -551,12 +551,12 @@ class ShortF10Tests(StartCase):
         for launcher in (NO_LAUNCHER, STARTABLE):
             with self.subTest(found=launcher['launcher_found']):
                 self.launcher = dict(launcher)
-                real = rt._ready_connection
+                real = transport._ready_connection
 
                 def busy(client, identity, cmd):
                     self.keys.tap()
                     return real(client, identity, cmd)
-                with patch.object(rt, '_ready_connection', busy):
+                with patch.object(transport, '_ready_connection', busy):
                     self.refused([])
 
     def test_while_ok_waits_for_the_device(self):
@@ -607,7 +607,7 @@ class ShortF10Tests(StartCase):
         for submit in (Mock(side_effect=RuntimeError('busy')), Mock(side_effect=AttributeError)):
             with patch.object(self.executor, 'submit', submit):
                 watch = child_start.begin(self.dm)
-                self.assertIsNone(child_start.request_entry(self.dm, watch))
+                self.assertIsNone(rt.request_entry(self.dm, watch))
                 self.assertEqual(len(self.keys.active), 1)
                 watch.release()
                 self.assertEqual(self.keys.active, [])
@@ -1319,7 +1319,7 @@ class EntryTests(StartCase):
                 jobs = []
                 with patch.object(self.og.executor, 'submit', lambda fn, name: jobs.append(fn) or SimpleNamespace(
                         future=SimpleNamespace(add_done_callback=lambda done: None))):
-                    child_start.request_entry(self.dm, watch)
+                    rt.request_entry(self.dm, watch)
                 if moment == 'queued':
                     self.dm.set_capture('WGC')
                     self.assertIsInstance(self.dm.interaction, rt.ChildSessionAdapter)
