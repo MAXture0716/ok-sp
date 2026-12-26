@@ -83,6 +83,39 @@ class WeeklyPlanModuleTests(unittest.TestCase):
         self.assertIsNone(self.task.shared_budget.energy.pending)
         self.assertFalse(self.task.shared_budget.locked)
 
+    def test_verified_charge_without_exact_balance_stops_before_next_battle_after_regen(self):
+        self.task.config = config(2, 0)
+        energy = self.use_shared_budget(limit=120)
+
+        def completed_claim(task):
+            self.assertTrue(energy.begin('claim-regen', 60, balance=180, authorized=60))
+            # 结算后自然恢复使精确扣减不成立，生产路径走固定价格到账核验，余额读数清空。
+            self.assertTrue(energy.confirm_charge('claim-regen', 60, verified=True))
+            return result(ModuleStatus.COMPLETED)
+
+        FakeSingle.script = [completed_claim, lambda _: self.fail('余额受恢复影响时不应硬开下一场')]
+        done = self.run_module(entries=((D0, 2),))
+        self.assertIs(done.status, ModuleStatus.COMPLETED)
+        self.assertEqual(len(FakeSingle.calls), 1)
+        self.assertEqual((done.actions, done.verified_actions, done.returned_home), (1, 1, True))
+        self.assertIn('扣费已核验、余额读数受自然恢复影响，无法精确预检下一场，未进入下一场。', done.note)
+        self.assertIsNone(energy.balance)
+        self.assertEqual((energy.spent, energy.remaining), (60, 60))
+        self.assertIsNone(energy.pending)
+        self.assertFalse(self.task.shared_budget.locked)
+
+    def test_revoked_second_battle_after_first_completed_is_partial(self):
+        FakeSingle.script = [result(ModuleStatus.COMPLETED),
+                             result(ModuleStatus.NOT_AUTHORIZED, actions=1, verified=0, home=False,
+                                    note='领奖前复核当前入口授权/本轮周本计划未通过：次数已变化')]
+        done = self.run_module()
+        self.assertIs(done.status, ModuleStatus.PARTIAL)
+        self.assertEqual(len(FakeSingle.calls), 2)
+        self.assertEqual((done.actions, done.verified_actions, done.returned_home), (2, 1, False))
+        self.assertIn(f'第 1 场 · {D0}：完成', done.note)
+        self.assertIn('领奖前复核当前入口授权/本轮周本计划未通过：次数已变化', done.note)
+        self.assertNotIn('第 2 场', done.note)
+
     def test_zero_balance_after_prior_task_skips_before_first_weekly_battle(self):
         self.task.config = config(1, 0)
         energy = self.use_shared_budget(limit=120)

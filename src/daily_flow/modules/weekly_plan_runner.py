@@ -61,7 +61,7 @@ class WeeklyPlanModule:
         actions = verified = completed = 0
         notes = []
         budget_note = None
-        for dungeon, count in self.entries:
+        for entry_index, (dungeon, count) in enumerate(self.entries):
             for _index in range(count):
                 # 每场开战前重新核对授权与清单：设置被关闭或改动就立即停手。
                 plan, problem = self._current_plan(task)
@@ -91,11 +91,19 @@ class WeeklyPlanModule:
                     notes.append(result.note)
                     break
                 if result.status is not ModuleStatus.COMPLETED:
-                    return self._result(result.status, '\n'.join([*notes, result.note]),
+                    status = ModuleStatus.PARTIAL if (completed and result.status is ModuleStatus.NOT_AUTHORIZED) else result.status
+                    return self._result(status, '\n'.join([*notes, result.note]),
                                         home=bool(result.returned_home),
                                         actions=actions, verified=verified)
                 completed += 1
                 notes.append(f'第 {completed} 场 · {dungeon}：{result.note}')
+                # 固定价格领奖使用到账核验 confirm_charge 后不会保留精确扣后余额（自然恢复
+                # 1–2 点也会使精确相减不成立）。此时不能把余额未知当成可再开一场：在已经
+                # 有核验成功的场次后，把计划正常收尾，不进入下一场。
+                has_next = (_index + 1 < count) or any(rest > 0 for _, rest in self.entries[entry_index + 1:])
+                if shared is not None and shared.balance is None and has_next:
+                    budget_note = ('扣费已核验、余额读数受自然恢复影响，无法精确预检下一场，未进入下一场。')
+                    break
             if budget_note:
                 break
         if budget_note:
