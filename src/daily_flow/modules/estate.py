@@ -32,7 +32,7 @@ class _ReturnResume:
 
 
 def _read_estate(task, frame, threshold):
-    from src.tasks.EstateTask import read_estate
+    from src.estate_reader import read_estate  # OK 模板依赖仅在实读画面时加载
     return read_estate(task, frame, threshold)
 
 

@@ -1,4 +1,4 @@
-"""只解析源码，不导入游戏、Qt 或 OK。边界和历史例外见 docs/architecture.md。"""
+"""只解析源码，不导入游戏、Qt 或 OK。依赖边界见 docs/architecture.md。"""
 import ast
 from importlib.util import resolve_name
 from pathlib import Path
@@ -16,11 +16,7 @@ CORE = {FLOW + '.' + name for name in (
 )} | {MODULES + '.' + name for name in SHARED}
 PAGES = ('src.look', 'src.preview', 'src.workshop_page', 'src.axis_page', 'src.gacha.page')
 DATA = ('src.workshop', 'src.workshop_cloud', 'src.task_registry')
-# 仅保留具体的旧引用。去掉旧调用时同步删掉对应项，不给整个目录豁免。
-LEGACY = {
-    (MODULES + '.estate', 'src.tasks.EstateTask.read_estate'),
-    (MODULES + '.estate_assist', 'src.tasks.EstateTask.read_estate'),
-}
+FLOW_AND_READERS = (FLOW, 'src.estate_reader')
 
 
 def imports(tree, package):
@@ -40,9 +36,7 @@ def under(name, *roots):
 
 
 def check_edge(source, target):
-    if (source, target) in LEGACY:
-        return
-    if under(source, FLOW):
+    if under(source, *FLOW_AND_READERS):
         if under(target, 'src.tasks', *PAGES, 'PySide6', 'ok.ui'):
             return '流程层不导入任务入口或桌面界面，请由入口传入数据或回调'
         if source in CORE and under(target, MODULES):
@@ -65,7 +59,7 @@ class ArchitectureTests(unittest.TestCase):
             parts = relative.with_suffix('').parts
             package = '.'.join(parts[:-1])
             source = package if path.stem == '__init__' else '.'.join(parts)
-            if not under(source, FLOW, *PAGES, *DATA):
+            if not under(source, *FLOW_AND_READERS, *PAGES, *DATA):
                 continue
             tree = ast.parse(path.read_text(encoding='utf-8-sig'), filename=str(relative))
             for line, target in imports(tree, package):
@@ -101,8 +95,12 @@ class ArchitectureTests(unittest.TestCase):
             ('combat', MODULES + '.training_run'),
             ('combat', MODULES + '.training_combat_nav'),
             ('estate', 'src.tasks.EstateTask.GameEstateTask'),
+            ('estate', 'src.tasks.EstateTask.read_estate'),
+            ('estate_assist', 'src.tasks.EstateTask.read_estate'),
         ]:
             self.assertTrue(check_edge(MODULES + '.' + source, target), target)
+        self.assertTrue(check_edge('src.estate_reader', 'src.tasks.EstateTask.read_estate'))
+        self.assertIsNone(check_edge(MODULES + '.estate', 'src.estate_reader.read_estate'))
         self.assertTrue(check_edge('src.look.desk', 'src.estate_live.LiveInput'))
         self.assertTrue(check_edge('src.workshop_cloud', 'src.workshop_page'))
         self.assertTrue(check_edge('src.task_registry', 'src.tasks.HotelTask'))

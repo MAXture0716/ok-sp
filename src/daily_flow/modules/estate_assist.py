@@ -123,10 +123,10 @@ class EstateAssistRun:
     # ---- 走到地产页，和退回大世界 ----
     def look(self, frame):
         """(现在在哪一页, 读到的文字)，认不出时页面为 None。大世界到地产页沿用城市地产的识别。"""
-        from src.tasks.EstateTask import read_estate  # 依赖 OK，运行时才导入
         page = ui.page(frame, self.task)  # 协助总览上方也写着「城市地产」，先认它
         if page:
             return page, ()
+        from src.estate_reader import read_estate  # 依赖 OK，运行时才导入
         view, boxes, logs = read_estate(self.task, frame, .75)
         if rejection(logs) in PAGE_CONFIRMED:
             return ESTATE, boxes

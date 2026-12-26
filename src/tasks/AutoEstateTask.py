@@ -12,8 +12,8 @@ from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.journal import ActionJournal, NoPendingJournal
 from src.estate_local import LocalInput, guard
 from src.estate_live import integrity
+from src.estate_reader import read_estate
 from src.estate_run import EstateRun
-from src.tasks.EstateTask import read_estate
 
 
 class AutoEstateTask(BaseSPTask):

@@ -265,7 +265,7 @@ class Fakes(unittest.TestCase):
                              (assist.EstateAssistRun, dict(frame=frame)), (ui, dict(read=game.read)), (gift_ui, dict(read=game.read))):
             for name, stub in names.items():
                 patches.enter_context(patch.object(owner, name, stub))
-        patches.enter_context(patch.dict(sys.modules, {'src.tasks.EstateTask': NS(read_estate=game.read_estate)}))
+        patches.enter_context(patch.dict(sys.modules, {'src.estate_reader': NS(read_estate=game.read_estate)}))
         return patches
 
     def play(self, game):
