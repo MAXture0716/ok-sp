@@ -231,7 +231,7 @@ def hunt_result(task, outcome, info, run):
 
 
 def gacha_result(task, outcome, info, run):
-    from src.gacha.importer import PROGRESS
+    from src.gacha import PROGRESS
     return _settle(task, outcome, run, str(info.get(PROGRESS) or '启动阶段'))
 
 

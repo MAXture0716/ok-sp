@@ -7,7 +7,9 @@
 本模块不在顶层导入 OK 或 Qt。
 """
 
-ADVANCED = '高级设置'
+from src.task_registry import ADVANCED
+
+
 ADVANCED_TIP = '展开或收起不改变任何设置和运行结果；每次打开助手默认收起。'
 _MARK = '_ok_sp_task_settings'
 

@@ -7,6 +7,7 @@ import tempfile
 
 from src.daily_flow import daily_order
 from src.daily_flow.modules import training_options, training_run as training
+from src.task_registry import ADVANCED
 
 SCHEMA = 1
 TIMEOUT, REPORT = '总超时（秒）', '保存执行报告'
@@ -136,7 +137,6 @@ def _unique(pairs):
 
 def check_current_file(path, expected):
     """拒绝其他窗口写入的配置和坏文件。整数 1 不能和布尔授权 true 混用。"""
-    from src.task_settings import ADVANCED
     try:
         actual = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique)
         if not isinstance(actual, dict):

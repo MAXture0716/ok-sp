@@ -13,13 +13,12 @@ from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.modules.bounty_ui import menu_entry
 from src.daily_flow.modules.reward_ui import HOME, MENU
 from src.daily_flow.window_retry import INTERRUPTIONS, WindowRetry, WindowTemporarilyBlocked
-from src.gacha import PROBLEMS, GachaError, record_ui as ui
+from src.gacha import PROBLEMS, PROGRESS, GachaError, record_ui as ui
 from src.gacha.records import fragments
 from src.gacha.sheets import Reading, Unclear as _Unclear
 from src.gacha.stats import POOLS, missing
 from src.resolution import supported_size
 
-PROGRESS = '抽卡导入'
 SECOND, STAGE, BOX = '主菜单第二页', '破幕', '破幕记录'
 BEAT = .7       # 两次翻页至少隔几秒。实测 10 秒里翻 16 次没事，第 18 次就提示「网络繁忙」
 COOL = 10       # 提示「网络繁忙」后歇几秒再翻

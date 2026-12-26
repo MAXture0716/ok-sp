@@ -50,9 +50,7 @@ GATEWAYS = ('src.start_queue', 'src.windows', 'src.child_session_runtime')
 PAGE_HANDOFF = {('src.gacha.page', GACHA_RUNTIME + '.run'), ('src.gacha.page', GACHA_RUNTIME + '.Result')}
 # 每个既有导入只放行一次。新调用方、其他符号及间接路径均不继承；旧引用消失要去掉记录。
 LEGACY = {
-    (FLOW + '.daily_presets', 'src.task_settings.ADVANCED'),  # 方案使用设置键，键迁往数据层后删除
     (MODULES + '.hotel', 'src.log_overlay'),  # 交还人工时显示提示，改由上层注入后删除
-    (FLOW + '.stop_outcome', GACHA_RUNTIME + '.PROGRESS'),  # 结果格式化共用进度键，移出运行时后删除
 }
 
 
@@ -212,6 +210,15 @@ class ArchitectureTests(unittest.TestCase):
             origin + ':1 [src.task_settings.install]', origin + ':3 [src.task_settings.ADVANCED]',
             origin + ':2 [src.bridge] -> src/bridge.py:1 [src.task_settings.ADVANCED]'])
         self.assertIn('历史依赖已消失', dependency_errors({}, {old})[0])
+
+    def test_shared_keys_cannot_reintroduce_page_or_runtime_dependencies(self):
+        for source, target in (
+            (FLOW + '.daily_presets', 'src.task_settings.ADVANCED'),
+            (FLOW + '.stop_outcome', GACHA_RUNTIME + '.PROGRESS'),
+        ):
+            with self.subTest(source=source):
+                self.assertTrue(check_edge(source, target))
+                self.assertNotIn((source, target), LEGACY)
 
     def test_gacha_handoff_exposes_only_run_and_result(self):
         graph = dict([module_edges(Path('src/gacha/page.py'), 'from .importer import Result, run, GachaRun'),
