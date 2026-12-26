@@ -366,11 +366,13 @@ class DailyOrchestrator:
                              and (following is None or (
                                  getattr(following, 'supports_menu', False) is True
                                  and self._evidence(following) in AUTO_EVIDENCE)))
-                continued = continued or bool(locks)
                 scope = root.for_module(module.module_id) if isinstance(root, ActionJournal) else root
                 self.actions.journal = scope
                 result, stop_round = self._run_resumable(module, lease, keep_menu, report)
                 self.actions.journal = root
+                # 仅进入识别逻辑不能证明继续执行。只读完成与真正派发的动作都算进展。
+                if locks and (result.status in _DONE or result.actions > 0 or result.verified_actions > 0):
+                    continued = True
                 # 只接受本项刚写的那一笔。文件被换、消失或另有新记录时，不推断归属。
                 current = records()
                 own = current.get(module.module_id)

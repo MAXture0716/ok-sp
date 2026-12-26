@@ -169,6 +169,9 @@ def result_rows(report: 'DailyReport') -> list[tuple[str, str]]:
     total = ' · '.join(f'{group} {counts[group]}' for group in GROUPS) if view else '本轮没有项目结果'
     if blocked:
         total += '；上轮操作待核验 1'
+    elif report.locks:
+        # 分项记录可能来自未勾选的玩法，不能计成本轮新提交的项目。
+        total = f'本轮项目 {total} · 分项待核记录 {len(report.locks)} 笔'
     return [(RESULT_COUNTS, total), *rows]
 
 

@@ -173,6 +173,31 @@ class Daily(Fixture):
         self.assertEqual(report.overall_status, 'uncertain')
         return report
 
+    def test_existing_lock_and_failed_first_check_do_not_claim_progress(self):
+        journal = self.journal.for_module('hotel')
+        journal.mark_uncertain(journal.begin(HOTEL), '等待核对')
+        before = self.tree()
+        estate = FakeModule('estate', '城市地产', result=ModuleResult(
+            'estate', ModuleStatus.FAILED, '城市地产', returned_home=False, note='起始页未知，未发送输入'))
+        self.task.recover_daily.return_value = None
+        report = self.daily(estate, self.free)
+        self.assertEqual((estate.calls, self.free.calls, report.action_count), (1, 0, 0))
+        self.assertIn('旅馆宝箱', report.lock_note)
+        self.assertNotIn('其他项目已继续', report.to_observation().headline)
+        self.assertIn('城市地产', report.to_observation().headline)
+        self.assertIn('分项待核记录 1 笔', format_results(report))
+        self.assertEqual(self.tree(), before)
+
+    def test_prior_lock_does_not_hide_a_successful_readonly_item(self):
+        journal = self.journal.for_module('hotel')
+        journal.mark_uncertain(journal.begin(HOTEL), '等待核对')
+        before = self.tree()
+        report = self.daily(self.free)
+        self.assertEqual(report.action_count, 0)
+        self.assertIn('其他项目已继续执行', report.lock_note)
+        self.assertIn('分项待核记录 1 笔', format_results(report))
+        self.assertEqual(self.tree(), before)
+
     def test_first_and_middle_doubt_next_run_and_individual_archive(self):
         report = self.daily(self.mail, self.gift, self.free)
         self.assertEqual((self.mail.calls, self.gift.calls, self.free.calls), (1, 1, 1))

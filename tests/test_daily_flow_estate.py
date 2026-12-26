@@ -1,6 +1,7 @@
 from dataclasses import replace
 import importlib.util
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import shutil
 import sys
 from threading import Event
@@ -241,6 +242,10 @@ def standard_views():
 
 class DailyUnifiedEstateTests(unittest.TestCase):
     def setUp(self):
+        # 断点默认与用户配置同目录。模拟任务和结果窗口不能读写真实断点或相互带入旧结果。
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch('src.daily_flow.daily_checkpoint_runtime.DEFAULT_CHECKPOINT_PATH',
+                                folder / 'daily-resume.json'))
         # 此处的模拟窗口只包含地产画面。战斗设置路径由独立用例覆盖。
         self.enterContext(patch('src.daily_flow.battle_mode.ensure_simple'))
 

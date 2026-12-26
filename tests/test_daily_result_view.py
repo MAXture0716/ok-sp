@@ -2,6 +2,7 @@
 import importlib.util
 from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sys
 from threading import Event
 from types import ModuleType, SimpleNamespace
@@ -286,6 +287,12 @@ class DailyTaskDisplayTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'), '离屏界面测试需要 PySide6（Windows 运行环境自带）')
 class OverviewOffscreenTests(unittest.TestCase):
+    def setUp(self):
+        # 断点默认与用户配置同目录。模拟任务和结果窗口不能读写真实断点或相互带入旧结果。
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch('src.daily_flow.daily_resume.DEFAULT_CHECKPOINT_PATH',
+                                folder / 'daily-resume.json'))
+
     def test_one_previous_claim_blocks_six_modules_without_repeating_it(self):
         import os
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
