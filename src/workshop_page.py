@@ -311,7 +311,12 @@ def build_page(window, *, online=False, client=None):
                 text.addWidget(plain(info))
                 row.addLayout(text, 1)
                 buttons = QVBoxLayout()
-                if (cloud and p.id in existing and p.id not in pending
+                if cloud and not p.is_plugin:
+                    label, enabled = self.preview_action(p)
+                    action = Button(label, size='small')
+                    action.setEnabled(enabled)
+                    action.clicked.connect(lambda _=False, item=p: self.preview_data(item))
+                elif (cloud and p.id in existing and p.id not in pending
                         and client.can_update(p, existing[p.id], get_ok_import_folder())):
                     action = Button('更新', 'download', 'primary', 'small')
                     action.clicked.connect(lambda _=False, item=p: self.install(item, upgrade=True))
@@ -406,14 +411,45 @@ def build_page(window, *, online=False, client=None):
             else:
                 self.filter()
 
+        def preview_action(self, item):
+            if not client.supports_preview(item):
+                return '暂不支持', False
+            if not item.compatible:
+                return '需升级助手', False
+            if item.status != 'published':
+                return STATUS[item.status], False
+            return '预览', True
+
+        def preview_data(self, item):
+            if self.running or manager._busy:
+                return
+            self.working(True, '正在校验数据作品…')
+
+            def show(text):
+                self.working(False, '仅预览，未应用任何设置。')
+                dialog = Dialog(self, item.name, '', ok_text='关闭', scroll_message=True)
+                dialog.message_label.setTextFormat(Qt.TextFormat.PlainText)
+                dialog.message_label.setText(text)
+                dialog.message_label.setVisible(True)
+                dialog.set_cancel_visible(False)
+                dialog.exec()
+                dialog.deleteLater()
+
+            manager._start_job(lambda: client.preview(item), show, on_error=lambda _: self.working(
+                False, '无法预览，请检查网络、作品格式和摘要。'), quiet=True)
+
         def details(self, item):
             cloud = isinstance(item, Work)
             title = item.name+'  v'+item.version.lstrip('v')
             if cloud:
                 title = item.code+'  ·  '+title
+            can_preview = False
             message = item.description
             if cloud:
                 message = '@'+item.author+'  ·  '+STATUS[item.status]+'  ·  最低版本 '+item.minimum+'\n'+message
+                if not item.is_plugin:
+                    label, can_preview = self.preview_action(item)
+                    message += f'\n格式 {item.kind} v{item.schema}  ·  {label}'
                 if item.notes:
                     message += '\n\n更新说明\n'+item.notes
                 if item.reason:
@@ -435,6 +471,8 @@ def build_page(window, *, online=False, client=None):
                 line.addWidget(rate)
                 dialog.body.addLayout(line)
             if cloud:
+                if can_preview:
+                    dialog.add_button('preview', '预览')
                 dialog.add_button('copy','复制分享码')
                 dialog.add_button('web','版本与评论')
             elif item.repo:
@@ -442,7 +480,9 @@ def build_page(window, *, online=False, client=None):
             dialog.exec()
             choice = dialog.choice
             dialog.deleteLater()
-            if choice=='web':
+            if choice == 'preview':
+                self.preview_data(item)
+            elif choice=='web':
                 if cloud:
                     website('?work='+str(item.number))
                 else:
@@ -499,6 +539,8 @@ def build_page(window, *, online=False, client=None):
             manager._start_job(lambda: client.listing(tab), done, on_error=failed, quiet=True)
 
         def install(self, item, *, upgrade=False):
+            if isinstance(item, Work) and not item.is_plugin:
+                return self.info.setText('该作品不能作为插件安装。')
             if self.running or in_use():
                 return self.info.setText('请等待任务和插件操作结束后再安装。')
             if not manager._confirm_import():

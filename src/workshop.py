@@ -1,5 +1,5 @@
 """创意工坊目录。只读数据，浏览时不下载或导入插件代码。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 import hashlib
 import json
 from pathlib import Path
@@ -24,20 +24,24 @@ def version(value):
 
 
 @dataclass(frozen=True)
-class Plugin:
+class WorkInfo:
     id: str
     name: str
     description: str
     category: str
     version: str
-    repo: str = ''
-    asset: str = ''
-    sha256: str = ''
-    minimum: str = '0.0.0'
+    minimum: str = field(default='0.0.0', kw_only=True)
 
     @property
     def compatible(self):
         return version(VERSION.partition('-')[0]) >= version(self.minimum)
+
+
+@dataclass(frozen=True)
+class Plugin(WorkInfo):
+    repo: str = ''
+    asset: str = ''
+    sha256: str = ''
 
     @property
     def release(self):
@@ -67,7 +71,7 @@ def parse_catalog(data):
     seen = {p.id for p in EXAMPLES}
     items = []
     for row in doc['plugins']:
-        if not isinstance(row, dict) or set(row) != set(Plugin.__annotations__):
+        if not isinstance(row, dict) or set(row) != {f.name for f in fields(Plugin)}:
             raise ValueError('目录字段不完整')
         if not all(isinstance(x, str) and x.strip() == x and x and x.isprintable()
                    and not any(c in x for c in '<>') for x in row.values()):
@@ -121,6 +125,8 @@ def _example(p):
 
 def prepare(p):
     """仅用户确认后调用。目标由仓库、版本、附件构造，不接受目录提供的任意 URL。"""
+    if not isinstance(p, Plugin):
+        raise ValueError('仅支持本地目录插件')
     from ok.core.plugins import download_plugin
     if not p.compatible:
         raise ValueError('请先升级 OK-SP')
