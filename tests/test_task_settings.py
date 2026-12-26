@@ -367,9 +367,82 @@ class SavedConfigTests(unittest.TestCase):
         task.config[key] = False
         self.assertIs(self.load('HotelTask').config[key], False)
 
+    def test_vine_old_defaults_migrate_once(self):
+        policy, shop, sale = '红藤出牌策略', '使用秘密线索升级牌型', 'E_s 自动出售知情者换卡'
+        old = {policy: '上游经典', shop: False, sale: False}
+        for saved in ({shop: False}, old, {}, {policy: '上游经典', sale: False}, {shop: False, policy: '上游经典'}):
+            with self.subTest(saved=saved):
+                # 「自动更换商品」是后来单独加的开关，玩家关过就保持关着。
+                self.write('VineTask', {**saved, '领取次数': 2, '总超时（秒）': 900, '自动更换商品': False})
+                with patch('src.tasks.ActivityTask.VineTask.log_info') as log:
+                    self.load('VineTask')
+                    disk = json.loads(self.path('VineTask').read_text(encoding='utf-8'))
+                    self.assertEqual([disk[k] for k in old], ['上游新策略 E_s', True, True])
+                    self.assertEqual((disk['领取次数'], disk['总超时（秒）'], disk['自动更换商品']), (2, 900, False))
+                    self.assertNotIn(ADVANCED, disk)
+                    task = self.load('VineTask')
+                    for key, value in old.items():
+                        task.config[key] = value
+                    again = self.load('VineTask')
+                    self.assertEqual({k: again.config[k] for k in old}, old)
+                    log.assert_called_once_with('红藤秘弈换成了新默认：E_s 出牌、用本局线索升级、自动换卡。可在设置里改回')
+
+    def test_vine_keeps_choices_and_new_settings(self):
+        policy, shop, sale = '红藤出牌策略', '使用秘密线索升级牌型', 'E_s 自动出售知情者换卡'
+        old = {policy: '上游经典', shop: False, sale: False}
+        with patch('src.tasks.ActivityTask.VineTask.log_info') as log:
+            for saved in (None, {policy: '原版', shop: False}, {**old, policy: '上游新策略 E_s'},
+                          {**old, shop: True}, {**old, sale: True}):
+                with self.subTest(saved=saved):
+                    if saved:
+                        self.write('VineTask', saved)
+                    task = self.load('VineTask')
+                    self.assertIs(task.config['_红藤出牌和商店已检查'], True)
+                    if saved:
+                        self.assertEqual({k: task.config[k] for k in saved}, saved)
+                    for key, value in old.items():
+                        task.config[key] = value
+                    again = self.load('VineTask')
+                    self.assertEqual({k: again.config[k] for k in old}, old)
+            log.assert_not_called()
+
+    def test_vine_read_and_write_errors_do_not_report_migration(self):
+        self.write('VineTask', {'使用秘密线索升级牌型': False})
+        path = self.path('VineTask')
+        before = path.read_bytes()
+        for target in ('ok.util.file.read_json_file', 'os.replace'):
+            with self.subTest(target=target), patch(target, side_effect=PermissionError), \
+                    patch('src.tasks.ActivityTask.VineTask.log_info') as log:
+                with self.assertRaises(PermissionError):
+                    self.load('VineTask')
+                self.assertEqual(path.read_bytes(), before)
+                log.assert_not_called()
+        self.assertIs(self.load('VineTask').config['使用秘密线索升级牌型'], True)
+        path.write_text('{', encoding='utf-8')
+        with patch('src.tasks.ActivityTask.VineTask.log_info') as log:
+            self.assertIs(self.load('VineTask').config['使用秘密线索升级牌型'], True)
+            log.assert_not_called()
+
+    def test_vine_shop_hint_in_single_and_daily_runs(self):
+        from src.daily_flow import extras
+        task = self.load('VineTask')
+        daily = SimpleNamespace(executor=SimpleNamespace(onetime_tasks=[task]))
+        with patch('ok.og', SimpleNamespace(global_config=SimpleNamespace(get_config=lambda name: {}))), \
+                patch.object(type(task).__bases__[0], 'run') as run, patch.object(task, 'log_info') as log:
+            task.run()
+            log.assert_not_called()
+            task.config['使用秘密线索升级牌型'] = False
+            for start in (task.run, lambda: extras.run_one(daily, '红藤秘弈')):
+                log.reset_mock()
+                run.reset_mock()
+                start()
+                log.assert_called_once_with('没开用线索升级牌型，后面的关容易打不过')
+                run.assert_called_once()
+
     def test_vine_refresh_default_and_saved_off(self):
         key = '自动更换商品'
-        self.write('VineTask', {'使用秘密线索升级牌型': False})
+        # 旧默认已经检查过一次，之后关掉就是玩家自己的选择。
+        self.write('VineTask', {'使用秘密线索升级牌型': False, '_红藤出牌和商店已检查': True})
         task = self.load('VineTask')
         self.assertIs(task.config[key], True)
         self.assertIs(task.config['使用秘密线索升级牌型'], False)

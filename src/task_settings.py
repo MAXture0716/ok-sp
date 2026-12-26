@@ -125,9 +125,9 @@ def _migrate(task, raw, migrate, fail_safe, default):
         return
     if notes:
         _write(_path(task), merged)
-        task.migration_notes = notes
+        task.migration_notes = [notes] if isinstance(notes, str) else notes
         if callable(log):
-            log('设置已迁移：' + '；'.join(notes))
+            log(notes if isinstance(notes, str) else '设置已迁移：' + '；'.join(notes))
 
 
 def _keep_off_disk(config):
