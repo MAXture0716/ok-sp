@@ -54,7 +54,8 @@ class TrainingRunTest(unittest.TestCase):
                 self.assertNotIn('training_enter', self.moves)
 
     def play(self, start, outcome=None, *, initial='single', energy=240, policy=None, receipt=None,
-             direct_only=True, guard=lambda: None, measure_turn=None, result_sample=None):
+             direct_only=True, guard=lambda: None, measure_turn=None, result_sample=None,
+             auto_rate=False, prepare=None, charge_limits=None):
         state = [start]
         regen = {'regen': 1, 'regen_big': 3, 'drop': -1}.get(outcome, 0)
         def one():
@@ -83,6 +84,7 @@ class TrainingRunTest(unittest.TestCase):
                     state[0] = tr.Scene('battle')
                 return
             state[0] = {'training_list': tr.Scene('travel',(1624,986)),
+                        'training_prep': tr.Scene('list',(872,458), state[0].energy),
                         'training_difficulty': self.first,
                         'training_travel': tr.Scene('gate_walk'),
                         'training_enter': tr.Scene('battle'),
@@ -212,10 +214,16 @@ class TrainingRunTest(unittest.TestCase):
             state[0] = measure_turn
 
         driver = SimpleNamespace(click_client=send, activity_keys=keys, training_turn=turn)
+
+        def reenter(task, native, lease, journal, sample, guard):
+            state[0] = prepare()
+
         with patch.object(tr.combat,'run_combat',side_effect=combat):
             if policy is not None:
                 return tr.run_rounds(policy,self.task,driver,Mock(),self.journal,sample,guard,
-                                     target=tr.EXERCISE,direct_only=direct_only,receipt=receipt)
+                                     target=tr.EXERCISE,direct_only=direct_only,receipt=receipt,
+                                     auto_rate=auto_rate, prepare=reenter if prepare is not None else None,
+                                     charge_limits=charge_limits)
             return tr.execute(self.task,driver,Mock(),self.journal,sample,guard,receipt=receipt,
                               measure_turn=changed if isinstance(measure_turn, tr.Scene) else measure_turn)
 
@@ -1001,3 +1009,92 @@ class TrainingRunTest(unittest.TestCase):
         plan = tr.estimate({tr.ALLOW: False, tr.RATE: tr.DOUBLE})
         self.assertIn('未授权', plan.reason)
         self.assertNotIn('最多', plan.text())
+
+    def test_all_plan_second_round_reenters_after_prepare_from_prep_or_list(self):
+        # P0：(全部消耗/自动倍率) 第 2 场起 run_rounds 用 prepare 正常导航重新入场，可能停在
+        # 历练分类(prep)或列表(list)。修复前 execute 只认 gate_walk/open_prompt/difficulty/enter，
+        # 会以「连续挑战未回到本副本入口」停止，只打 1 场。
+        for page in ('prep', 'list'):
+            with self.subTest(page=page):
+                from src.daily_flow import consumption_plan as cp
+                from src.daily_flow.modules import training_options
+                self.setUp()
+                self.moves.clear()
+                self.task.config.update({training_options.AUTO: True, cp.TRAIN_MODE_KEY: cp.MODE_ALL,
+                                         cp.RATE_KEY: cp.RATE_AUTO, cp.TRAIN_COUNT_PLAN_KEY: '[]',
+                                         cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config(('凶手的执意',)),
+                                         tr.RATE: tr.DOUBLE})
+                self.reentry = [181]
+                energies = [181, 150]  # 第 2 场入场前预计 180（自然恢复 +1）；第 3 场预计 150
+                seen = []
+                def prepare():
+                    value = energies.pop(0)
+                    self.reentry[0] = value
+                    seen.append(page)
+                    return tr.Scene(page, (872, 458) if page == 'list' else (410, 520), value)
+                receipt = tr.TrainingReceipt()
+                result = self.play(tr.Scene('list', (872, 458), 240), None, energy=240,
+                                   policy=tr.RunPolicy(30, 3, 90, 0, True), receipt=receipt,
+                                   auto_rate=True, prepare=prepare)
+                self.assertEqual(seen, [page, page])
+                self.assertEqual(self.moves.count('training_confirm'), 3)
+                self.assertEqual(self.moves.count('training_enter'), 3)
+                self.assertEqual(self.moves.count('training_travel'), 3)
+                rounds = [receipt, *receipt.later_rounds]
+                self.assertEqual(len(rounds), 3)
+                self.assertTrue(all(r.submitted and r.verified and r.exited for r in rounds))
+                self.assertEqual([r.charged for r in rounds], [60, 60, 60])
+                self.assertNotIn('未入场', result)
+                self.assertFalse(self.journal.has_pending())
+
+    def test_count_plan_fixed_rate_accepts_natural_regen_between_rounds(self):
+        # P1：次数消耗固定单倍，每场扣 30；局间自然恢复 1~2 点后入场读数只比预计多 1~2。
+        # 修复前固定倍率走严格 != 的旧判断，会把第 2 场当成「上场扣减不符」而中止。
+        from src.daily_flow import consumption_plan as cp
+        from src.daily_flow.modules import training_options
+        self.moves.clear()
+        self.task.config.update({training_options.AUTO: True, cp.TRAIN_MODE_KEY: cp.MODE_COUNT,
+                                 cp.RATE_KEY: cp.SINGLE, tr.RATE: tr.SINGLE,
+                                 cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config((('凶手的执意', 90),)),
+                                 cp.TRAIN_ALL_PLAN_KEY: '[]'})
+        self.reentry = [91]
+        energies = [91, 61]  # 第 1 场 120-30=90→自然恢复 91；第 2 场 91-30=61
+        seen = []
+        def prepare():
+            value = energies.pop(0)
+            self.reentry[0] = value
+            seen.append('prep')
+            return tr.Scene('prep', (410, 520), value)
+        receipt = tr.TrainingReceipt()
+        result = self.play(tr.Scene('list', (872, 458), 120), 'regen', energy=120,
+                           policy=tr.RunPolicy(30, 3, 90, 0, True), receipt=receipt,
+                           auto_rate=False, prepare=prepare, charge_limits=(30, 30, 30))
+        self.assertEqual(seen, ['prep', 'prep'])
+        self.assertEqual(self.moves.count('training_confirm'), 3)
+        self.assertEqual(self.moves.count('training_enter'), 3)
+        rounds = [receipt, *receipt.later_rounds]
+        self.assertEqual(len(rounds), 3)
+        self.assertTrue(all(r.submitted and r.verified and r.exited for r in rounds))
+        self.assertEqual([r.charged for r in rounds], [30, 30, 30])
+        self.assertNotIn('未入场', result)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_count_plan_fixed_rate_still_rejects_large_energy_jump_between_rounds(self):
+        # 容差仍保守：只允许 0..ENERGY_REGEN_MAX(2) 的增加；多 3 点仍按上次扣减不符停止（只打 1 场）。
+        from src.daily_flow import consumption_plan as cp
+        from src.daily_flow.modules import training_options
+        self.moves.clear()
+        self.task.config.update({training_options.AUTO: True, cp.TRAIN_MODE_KEY: cp.MODE_COUNT,
+                                 cp.RATE_KEY: cp.SINGLE, tr.RATE: tr.SINGLE,
+                                 cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config((('凶手的执意', 90),)),
+                                 cp.TRAIN_ALL_PLAN_KEY: '[]'})
+        self.reentry = [90 + tr.ENERGY_REGEN_MAX + 1]
+        def prepare():
+            return tr.Scene('list', (872, 458), 90 + tr.ENERGY_REGEN_MAX + 1)
+        receipt = tr.TrainingReceipt()
+        result = self.play(tr.Scene('list', (872, 458), 120), None, energy=120,
+                           policy=tr.RunPolicy(30, 3, 90, 0, True), receipt=receipt,
+                           auto_rate=False, prepare=prepare, charge_limits=(30, 30, 30))
+        self.assertEqual(self.moves.count('training_confirm'), 1)
+        self.assertIn('第 2 场未入场', result)
+        self.assertIn('上场扣减不符', result)

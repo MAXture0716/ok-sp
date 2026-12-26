@@ -161,6 +161,36 @@ def extra_spending_options(
     return collected
 
 
+# 历练精力消耗计划（#488）：计划生效时，模式、次数消耗/全部消耗清单（含目标顺序）与「领取倍率」
+# 共同决定本轮实际授权与扣费，任一项改变都必须让旧断点失效。只在计划真正生效时追加；「旧版预算」
+# 与旧式普通设置继续由上面的旧预算/预留/授权/倍率/旧目标键描述，不因升级新增的默认键（全部消耗
+# + 两份空清单）而失效；畸形清单也按原值入摘要，绝不放宽为可执行。
+def training_plan_digest_options(config: Mapping | None) -> dict[str, object]:
+    """按生效中的历练消耗计划提取模式、两份清单（保持配置顺序）与倍率，供保存与预览共用摘要。"""
+    if not isinstance(config, Mapping):
+        return {}
+    from src.daily_flow import consumption_plan as plan
+    if not plan.new_plan_active(config):
+        return {}
+    mode = config.get(plan.TRAIN_MODE_KEY)
+    options: dict[str, object] = {plan.TRAIN_MODE_KEY: mode}
+    entries = plan.training_count_entries_from_config(config)
+    if entries is None:
+        options[plan.TRAIN_COUNT_PLAN_KEY] = str(config.get(plan.TRAIN_COUNT_PLAN_KEY, ''))
+    else:
+        # 列表顺序就是执行顺序：副本与对应预计消耗任何变化都要改变摘要。
+        options[plan.TRAIN_COUNT_PLAN_KEY] = [[target, energy] for target, energy in entries]
+    targets = plan.training_all_targets_from_config(config)
+    if targets is None:
+        options[plan.TRAIN_ALL_PLAN_KEY] = str(config.get(plan.TRAIN_ALL_PLAN_KEY, ''))
+    else:
+        options[plan.TRAIN_ALL_PLAN_KEY] = list(targets)
+    ok, rate = _safe_digest_value(config.get(plan.RATE_KEY))
+    if ok:
+        options[plan.RATE_KEY] = rate
+    return options
+
+
 def plan_order_and_digest(
     config: Mapping | None,
     *,
@@ -207,6 +237,7 @@ def plan_order_and_digest(
         options.update(extra_spending_options(
             daily, config, extra_configs=extra_configs, ordered_ids=ordered,
         ))
+        options.update(training_plan_digest_options(config))
 
     return ordered, compute_config_digest(ordered, options)
 

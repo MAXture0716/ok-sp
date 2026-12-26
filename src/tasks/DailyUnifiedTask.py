@@ -15,8 +15,9 @@ from src.daily_flow.modules.mail import MailModule
 from src.daily_flow.modules.menu_rewards import AchievementModule, ReputationModule
 from src.daily_flow.modules.roam import RoamModule
 from src import task_settings
+from src.daily_flow import consumption_plan as consumption
 from src.daily_flow.modules import combat, energy_refill, training_run
-from src.daily_flow.modules.daily_training import DailyTraining
+from src.daily_flow.modules.daily_training import DailyTraining, DailyTrainingAll, DailyTrainingCount
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
 from src.daily_flow.daily_checkpoint_runtime import create_recorder_for_task, plan_order_and_digest
@@ -31,8 +32,13 @@ TIMEOUT = '总超时（秒）'
 
 
 def migrate_config(raw, config):
-    """#142 前的一键日常：「不刷」改由「自动历练」开关表示，场数折算进预算。只收紧、不放宽消费上限。"""
-    return training_run.migrate_daily(raw, config)
+    """迁移旧版历练设置并补上新消耗计划；原有预算、倍率、预留与明确授权保留，只收紧不放宽。
+
+    旧版（没有「历练精力消耗」但有旧历练键）标记为「旧版预算」，仍按旧预算/倍率/预留/授权执行；
+    全新配置保留默认「全部消耗」（自动历练总开关仍默认关闭）。
+    """
+    notes = list(training_run.migrate_daily(raw, config) or [])
+    return notes + consumption.migrate_training(raw, config)
 
 
 def preview(daily, config, shared, estimate):
@@ -95,6 +101,8 @@ class DailyUnifiedTask(BaseSPTask):
             '成就奖励': True,
         })
         training_run.configure(self, daily=True)
+        from src import consumption_ui
+        consumption_ui.configure_training(self)
         self.default_config.update({
             combat.ATTACK: True,
             combat.OPTIONAL['parry']: True,
@@ -117,7 +125,8 @@ class DailyUnifiedTask(BaseSPTask):
             ['城市地产', estate_assist.ENABLED,
              '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED, combat.ATTACK, combat.OPTIONAL['parry'],
              combat.OPTIONAL['dodge'], combat.FINISH, *extras.TASKS, '保存执行报告', training_run.RATE, training_run.BUDGET,
-             training_run.RESERVE, energy_refill.LIMIT, reward_budget.ENABLED, TIMEOUT],
+             training_run.RESERVE, energy_refill.LIMIT, reward_budget.ENABLED, consumption.TRAIN_MODE_KEY,
+             consumption.EDIT_TRAIN_PLAN_KEY, consumption.TRAIN_PREVIEW_KEY, TIMEOUT],
             descriptions={reward_budget.ENABLED: reward_budget.DESCRIPTION,
                           **combat.DESCRIPTIONS, combat.ATTACK: '仅在本轮开启并授权的历练战斗中生效。',
                           **estate_assist.DESCRIPTIONS, **gift_plan.DESCRIPTIONS, **extras.DESCRIPTIONS},
@@ -140,24 +149,56 @@ class DailyUnifiedTask(BaseSPTask):
             for name, line in zip(('共享精力预览', '共享行程预览'), preview(self, config, shared, estimate)):
                 self.info_set(name, line)
         self.info_set(training_run.ESTIMATE, ('单项上限，仍受共享预算限制。' if shared else '') + estimate.text())
-        target = training_run.training_options.selected(config, daily=True)
+        options = training_run.training_options
+        target = options.selected(config, daily=True)
         self._build_skips = []
-        if target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
-            reason = ('跳过重案回顾，尚未适配编队' if target == '永恒与瞬息'
-                      else '已跳过，请选择分类和副本，并允许消耗精力领奖')
-            self.info_set('历练', reason)
-            title = f'历练 · {target}' if target in training_run.TARGETS else '历练'
-            self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
-                                                  title, DailyTraining.evidence_level,
-                                                  note=reason.removeprefix('已跳过，')))
-            target = training_run.OFF
+        training = []
+        auto = config.get(options.AUTO) is True
+        new_plan = training_run.new_plan_active(config)
+        if auto and new_plan:
+            # 一键日常的新消耗计划：次数消耗按每个副本的预算与倍率逐场执行；
+            # 全部消耗按进入任务时实读的精力分配。两者都要求原有的「允许消耗精力领奖」。
+            mode = config.get(consumption.TRAIN_MODE_KEY)
+            title, reason, entries = '历练', None, ()
+            if mode == consumption.MODE_COUNT:
+                entries = consumption.training_count_entries_from_config(config) or ()
+                chosen = ' / '.join(name for name, _ in entries)
+                title = f'历练 · 次数消耗 · {chosen}' if chosen else '历练 · 次数消耗'
+                reason = consumption.execution_reason_for_training(config)
+            elif mode == consumption.MODE_ALL:
+                title = '历练 · 全部消耗'
+                reason = consumption.execution_reason_for_training(config)
+            else:
+                reason = consumption.execution_reason_for_training(config) or '未选择精力消耗方式，不会自动历练'
+            if not reason and config.get(training_run.ALLOW) is not True:
+                reason = f'未授权消耗精力（「{training_run.ALLOW}」未开启）'
+            if reason:
+                self.info_set('历练', reason)
+                self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
+                                                      title, DailyTraining.evidence_level, note=reason))
+            elif mode == consumption.MODE_COUNT:
+                training = [DailyTrainingCount(config.get(consumption.RATE_KEY, consumption.RATE_AUTO), entries)]
+            else:
+                training = [DailyTrainingAll(consumption.training_all_targets_from_config(config))]
+        else:
+            target = options.selected(config, daily=True)
+            if target != training_run.OFF and (target not in training_run.TARGETS or not training_run.authorized(self)):
+                reason = ('跳过重案回顾，尚未适配编队' if target == '永恒与瞬息'
+                          else '已跳过，请选择分类和副本，并允许消耗精力领奖')
+                self.info_set('历练', reason)
+                title = f'历练 · {target}' if target in training_run.TARGETS else '历练'
+                self._build_skips.append(ModuleResult(DailyTraining.module_id, ModuleStatus.NOT_AUTHORIZED,
+                                                      title, DailyTraining.evidence_level,
+                                                      note=reason.removeprefix('已跳过，')))
+                target = training_run.OFF
+            training = [DailyTraining(target)] if target != training_run.OFF else []
         return daily_order.apply([
             EstateModule(),
             estate_assist.EstateAssistModule(),
             MailModule(profiles.get('mail')),
             ReputationModule(profiles.get('reputation')),
             AchievementModule(profiles.get('achievement')),
-            *([DailyTraining(target)] if target != training_run.OFF else []),
+            *training,
             gift.GiftModule(),  # 足迹里有「向任意角色送出1份礼物」，先送再领
             RoamModule(profiles.get('roam')),
             DetectiveModule(profiles.get('detective')),
