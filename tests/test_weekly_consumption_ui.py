@@ -37,9 +37,10 @@ class WeeklyConsumptionConfigTests(unittest.TestCase):
             default_config = {cp.LEGACY_WEEK_EXPECTED_KEY: 60}
 
         task = consumption_ui.configure_weekly(Task())
-        expect = [*cp.WEEK_COUNT_KEYS.values(), cp.WEEK_PREVIEW_KEY]
+        expect = [*cp.WEEK_COUNT_KEYS.values()]
         self.assertEqual(task.config_type[cp.WEEK_MODE_KEY]['sub_configs'][cp.MODE_COUNT], expect)
         self.assertEqual(task.config_type[cp.WEEK_MODE_KEY]['sub_configs'][cp.MODE_ALL], expect)
+        self.assertNotIn(cp.WEEK_PREVIEW_KEY, expect)
         self.assertEqual([task.default_config[k] for k in cp.WEEK_COUNT_KEYS.values()], [0, 0])
         self.assertEqual(task.default_config[cp.WEEK_MODE_KEY], cp.MODE_NONE)
         for old in (cp.WEEK_COUNT_PLAN_KEY, cp.WEEK_COUNT_EDIT_KEY, cp.WEEK_COUNT_TARGET_KEY,

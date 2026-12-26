@@ -114,7 +114,8 @@ def configure_weekly(task):
         task.config_type.pop(old, None)
         if hasattr(task, 'config_description'):
             task.config_description.pop(old, None)
-    counts = [*cp.WEEK_COUNT_KEYS.values(), cp.WEEK_PREVIEW_KEY]
+    # 新任务页只保留消耗方式和两个次数；试算仍留给旧设置页，别混进小卡片。
+    counts = [*cp.WEEK_COUNT_KEYS.values()]
     task.config_type[cp.WEEK_MODE_KEY] = {
         'type': 'drop_down', 'options': list(cp.MODES),
         'sub_configs': {cp.MODE_COUNT: counts, cp.MODE_ALL: counts},
