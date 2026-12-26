@@ -284,7 +284,7 @@ class WeeklyBuildModulesTests(TestCase):
         modules = task.build_modules()
         ids = [m.module_id for m in modules]
         # v0.36 保留 gift.GiftModule（backup 668f5a2 的 build_modules 无条件包含它）。
-        self.assertEqual(ids, ['estate', 'estate_assist', 'mail', 'gift', 'roam', 'detective'])
+        self.assertEqual(ids, ['estate', 'estate_assist', 'mail', 'reputation', 'achievement', 'gift', 'roam', 'detective'])
         weekly_skip = next(s for s in task._build_skips if s.module_id == 'weekly_review')
         self.assertIs(weekly_skip.status, ModuleStatus.NOT_AUTHORIZED)
         self.assertIn('未选择', weekly_skip.note)
@@ -294,7 +294,7 @@ class WeeklyBuildModulesTests(TestCase):
         modules = task.build_modules()
         ids = [m.module_id for m in modules]
         # v0.36 保留 gift.GiftModule（backup 668f5a2 的 build_modules 无条件包含它）。
-        self.assertEqual(ids, ['estate', 'estate_assist', 'mail', 'gift', 'roam', 'detective'])
+        self.assertEqual(ids, ['estate', 'estate_assist', 'mail', 'reputation', 'achievement', 'gift', 'roam', 'detective'])
         training_skip = next(s for s in task._build_skips if s.module_id == 'training')
         self.assertIs(training_skip.status, ModuleStatus.NOT_AUTHORIZED)
         # PR1 沿用旧版历练目标回退（没有新消耗方式时提示选择分类/副本并授权）。
