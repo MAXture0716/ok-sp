@@ -1334,6 +1334,10 @@ class Desk(QWidget):
         self.presets.setToolTip('保存当前清单，或预览并切换日常方案')
         self.presets.hide()
         self.presets.clicked.connect(self.open_presets)
+        self.resume_preview = Pill('glass', '恢复预览', parent=self.right)
+        self.resume_preview.setToolTip('只读预览上轮中断进度与可继续项目（不自动开跑）')
+        self.resume_preview.hide()
+        self.resume_preview.clicked.connect(self.open_resume_preview)
         self.hold = Pill('round', symbol='pause', parent=self.right)
         self.go = Pill('go', '运行', 'play', self.right)
         self.power = Toggle(parent=self.right)
@@ -1367,7 +1371,7 @@ class Desk(QWidget):
     def arrange(self):
         w = self.right.width()
         x = w - 14
-        for widget in (self.go, self.hold, self.help, self.presets, self.back):
+        for widget in (self.go, self.hold, self.help, self.presets, self.resume_preview, self.back):
             if not widget.isHidden():
                 x -= widget.width()
                 widget.move(int(x), 14 + (44 - widget.height()) // 2)
@@ -1616,6 +1620,11 @@ class Desk(QWidget):
             from src.daily_preset_dialog import show_presets
             show_presets(self)
 
+    def open_resume_preview(self):
+        if self.board and self.came is None and self.task is self.board.task:
+            from src.daily_resume_dialog import show_resume_preview
+            show_resume_preview(self)
+
     def restore(self):
         task = self.task
         if task is None or base.task_active(task):
@@ -1683,6 +1692,7 @@ class Desk(QWidget):
         sheet.close_now()
         self.came = tile
         self.presets.hide()
+        self.resume_preview.hide()
         board.hide()
         self.tabs.hide()
         self.reset.hide()
@@ -1846,6 +1856,7 @@ class Desk(QWidget):
                         'stop' if active else 'play', 'stop' if active else 'go')
         self.reset.setVisible(bool(task.default_config) and not (active and not self.trigger) and (self.came is None or self.board is None))
         self.presets.setVisible(self.board is not None and self.came is None and not active)
+        self.resume_preview.setVisible(self.board is not None and self.came is None and not active)
         if self.came is None:
             tabs = self.counted() or self.board is not None
             if self.tabs.isHidden() == tabs:
