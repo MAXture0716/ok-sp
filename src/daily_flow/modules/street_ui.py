@@ -10,7 +10,7 @@ import numpy as np
 from src.daily_flow.modules.bounty_ui import find, read
 from src.daily_flow.modules.map_travel import panel_open
 from src.daily_flow.modules.reward_ui import MENU
-from src.daily_flow.modules.training_reward_vision import f_prompt
+from src.daily_flow.key_vision import f_prompt
 
 CITY, AFFAIRS, MAP = '城中动向', '万能事务', '高危人员地图'
 TITLE_AREA = (20, 10, 520, 110)         # 页名；地图上是区名和「探索度」

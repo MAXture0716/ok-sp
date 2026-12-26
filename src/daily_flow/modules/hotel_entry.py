@@ -6,7 +6,7 @@ from unicodedata import normalize
 from src.daily_flow import battle_mode
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.modules import hotel_difficulty as difficulty
-from src.daily_flow.modules.training_reward_vision import f_prompt, hud_key
+from src.daily_flow.key_vision import f_prompt, hud_key
 
 HOTEL = '希尔伯特旅馆'
 # 大厅里三块层级牌子左侧的钥匙牌。点这里，光标不会挡住牌子上的字，没点上时还认得出、能再点。

@@ -5,8 +5,8 @@ from time import monotonic, sleep
 from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.key_runtime import check_key_runtime
+from src.daily_flow.key_vision import hud_key
 from src.daily_flow.modules import vine_rules
-from src.daily_flow.modules.training_reward_vision import hud_key
 from src.daily_flow.template_match import Feature, unique_hit
 from src.daily_flow.window_retry import RetryExhausted, WindowRetry, WindowTemporarilyBlocked
 from src.resolution import normalize_frame, supported_size

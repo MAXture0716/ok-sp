@@ -16,13 +16,12 @@ import numpy as np
 from src.daily_flow.modules.hotel_door import counter
 from src.daily_flow.modules.hotel_gate import Gates
 from src.daily_flow.modules.hotel_walk import GATE, Door, Look
-from src.daily_flow.modules.training_reward_vision import f_prompt
+from src.daily_flow.key_vision import F_TEMPLATE as KEY, f_prompt
 
 ASSETS = Path(__file__).resolve().parents[3]/'assets/templates'
 MARKS = 'sp_auto_hotel_marks_1920x1080_0_0.png'        # 每行一种标记，字高 48，名字中心在 (132, 140)
 PROMPT = 'sp_auto_hotel_prompt_1920x1080_78_294.png'   # 「选择一扇门进入下一房间」，字和描边以外为 0
 WORDS = (0, 45), (61, 104), (103, 147), (181, 228)     # 其中「选择」「扇门」「进入」「房间」各占哪几列
-KEY = 'sp_auto_training_reward_f_1920x1080_928_548.png'   # 交互提示的 F 键
 ROW, FULL = 164, 48
 KIND = ('战斗门', '精英门', '首领门', '精英门', '补给门', '事件门',     # 各行是什么，第四行是「战斗·困难」
         '住宿激励', '退房离店', '恢复生命值', '战斗门')

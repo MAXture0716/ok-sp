@@ -1,6 +1,6 @@
 """简中 PC 咖啡工坊地图与到店导航。仅返回当前画面的动作，交互由原 Player 接管。"""
 
-from src.daily_flow.modules.training_reward_vision import key_inside
+from src.daily_flow.key_vision import key_inside
 
 NEEDS = tuple('coffee_nav_' + key for key in (
     'map', 'location', 'pin', 'travel', 'cup', 'counter', 'cup_near', 'counter_near',

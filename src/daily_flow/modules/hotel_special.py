@@ -2,7 +2,7 @@
 import re
 
 from src.daily_flow.modules.hotel_door import whole
-from src.daily_flow.modules.training_reward_vision import button_key, f_prompt
+from src.daily_flow.key_vision import button_key, f_prompt
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.ocr import blank_hint
 
