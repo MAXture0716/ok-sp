@@ -39,11 +39,11 @@
 
 ## 自动检查与人工复核
 
-运行 `python -m unittest tests.test_architecture tests.test_import_cycles -v`。现有 Windows 测试分组会自动发现两项检查。
+运行 `python -S -m unittest tests.test_architecture tests.test_import_cycles tests.test_architecture_entries -v`，核对分层、循环导入和入口冷启动。Windows 第一组在安装依赖前运行这三项检查。
 
-[循环检查](../tests/test_import_cycles.py) 扫描 `main.py` 与 `src`，覆盖函数内导入、相对导入和直接写出模块名的动态导入。出现回路时，从新增引用沿最短路径回到来源，逐步列出文件、行号和符号。先查哪一层应该拥有共享定义，再调整引用方向。旧回路中的引用也参与查找，增加中间模块不会绕开检查。根据配置拼出的模块名和回调仍需入口测试。
+[循环检查](../tests/test_import_cycles.py) 扫描 `main.py` 与 `src`，覆盖函数内导入、相对导入和直接写出模块名的动态导入。发现任何循环都会失败，沿最短路径列出文件、行号和符号。先查哪一层应该拥有共享定义，再调整引用方向。根据配置拼出的模块名和回调仍需入口测试。
 
-领奖组内的历史引用按 [#441 的逐项清单](../tests/test_reward_imports.py) 核对。新符号、重复导入和新模块不沿用原有次数。[分层检查](../tests/test_architecture.py) 另行核对各层职责，即使没有形成循环也会检查越界引用。
+[领奖模块检查](../tests/test_reward_imports.py) 单独核对读图与执行的分工，保留旧接口的兼容验证。[分层检查](../tests/test_architecture.py) 另行核对各层职责，即使没有形成循环也会检查越界引用。
 
 - `daily_flow` 不引入任务入口、指定桌面页面或 Qt。测试中列出的公共核心只能引用 `modules` 中登记的公共组件。旅馆模块不得引入探索包。
 - 受检页面不得引入列出的游戏输入驱动。总览、断点恢复和日常方案对话框属于界面层；日志叠层与设置表单也按展示侧处理。工坊数据与传输模块、独立任务登记表不得引用页面、Qt、输入驱动或任务类。公共战斗入口不得恢复 `hotel` 模式开关。

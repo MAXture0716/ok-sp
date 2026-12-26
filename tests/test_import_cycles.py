@@ -1,12 +1,11 @@
 """扫描生产模块之间的循环，保留每条导入的文件、行号和符号。"""
 import ast
-from collections import Counter, deque
+from collections import deque
 from importlib.util import resolve_name
 from pathlib import Path
 import unittest
 
-from tests.test_architecture import MODULES, ROOT, imports
-from tests.test_reward_imports import ALLOWED
+from tests.test_architecture import ROOT, imports
 
 
 def runtime_imports(tree, package):
@@ -50,7 +49,7 @@ def graph_of(files):
         for line, symbol in sorted(runtime_imports(tree, package), key=lambda item: item[0]):
             target = symbol if symbol in modules else symbol.rpartition('.')[0]
             if target in modules and (target != source or symbol == source):
-                graph[source].append((target, symbol, f'{path.as_posix()}:{line} [{symbol}]'))
+                graph[source].append((target, f'{path.as_posix()}:{line} [{symbol}]'))
     return graph
 
 
@@ -61,7 +60,7 @@ def route(graph, start, end):
     seen = {start}
     while queue:
         current, path = queue.popleft()
-        for target, _, step in graph[current]:
+        for target, step in graph[current]:
             if target == end:
                 return (*path, step)
             if target not in seen:
@@ -69,40 +68,25 @@ def route(graph, start, end):
                 queue.append((target, (*path, step)))
 
 
-def new_cycles(graph, known=()):
-    # 旧引用只能抵扣自身一次。找返回路径时保留所有边，避免漏掉经由旧引用的新环。
-    remaining = Counter(known)
+def cycles(graph):
     for source in sorted(graph):
-        for target, symbol, step in graph[source]:
-            edge = source, symbol
-            if remaining[edge]:
-                remaining[edge] -= 1
-                continue
+        for target, step in graph[source]:
             back = route(graph, target, source)
             if back is not None:
                 yield ' -> '.join((step, *back))
 
 
-def pending_reward_imports():
-    # #441 复用原本逐项核对的符号，排除不在原环中的分页、新增读取器等模块。
-    rewards = {'detective', 'mail', 'pc_cycle', 'pc_ui', 'reward_cycle', 'reward_ui', 'roam', 'signin'}
-    for name in rewards:
-        for symbol in ALLOWED.get(name, '').split():
-            if symbol.split('.')[0] in rewards:
-                yield MODULES + '.' + name, MODULES + '.' + symbol
-
-
 class ProductionImportTests(unittest.TestCase):
-    def test_no_new_cycles(self):
+    def test_production_imports_are_acyclic(self):
         paths = [ROOT / 'main.py', *sorted((ROOT / 'src').rglob('*.py'))]
         graph = graph_of({p.relative_to(ROOT): p.read_bytes() for p in paths})
-        errors = list(new_cycles(graph, pending_reward_imports()))
+        errors = list(cycles(graph))
         if errors:
-            self.fail('发现新的循环导入，请检查调用方向\n' + '\n'.join(errors))
+            self.fail('发现循环导入，请检查调用方向\n' + '\n'.join(errors))
 
     def test_explicit_self_import_has_a_single_location(self):
         graph = graph_of({Path('src/a.py'): 'import src.a'})
-        self.assertEqual(list(new_cycles(graph)), ['src/a.py:1 [src.a]'])
+        self.assertEqual(list(cycles(graph)), ['src/a.py:1 [src.a]'])
 
     def test_relative_reexport_and_local_import_show_the_shortest_path(self):
         graph = graph_of({
@@ -111,18 +95,20 @@ class ProductionImportTests(unittest.TestCase):
             Path('a/c.py'): 'from a import start',
         })
         self.assertIn('a/b.py:2 [a.c.read] -> a/c.py:1 [a.start] -> a/__init__.py:1 [a.b]',
-                      list(new_cycles(graph)))
+                      list(cycles(graph)))
 
-    def test_known_symbols_cannot_cover_a_new_symbol_duplicate_or_detour(self):
+    def test_every_cyclic_import_reports_its_own_path(self):
         graph = graph_of({
             Path('a.py'): 'from b import old, new\nfrom b import old',
             Path('b.py'): 'import a\nimport other',
             Path('other.py'): 'import a',
         })
-        errors = list(new_cycles(graph, [('a', 'b.old'), ('b', 'a')]))
+        errors = list(cycles(graph))
         self.assertEqual(errors, [
+            'a.py:1 [b.old] -> b.py:1 [a]',
             'a.py:1 [b.new] -> b.py:1 [a]',
             'a.py:2 [b.old] -> b.py:1 [a]',
+            'b.py:1 [a] -> a.py:1 [b.old]',
             'b.py:2 [other] -> other.py:1 [a] -> a.py:1 [b.old]',
             'other.py:1 [a] -> a.py:1 [b.old] -> b.py:2 [other]',
         ])
@@ -133,7 +119,7 @@ class ProductionImportTests(unittest.TestCase):
             Path('app/b.py'): 'import app.a',
             Path('app/c.py'): 'import_module(".a", __package__)',
         })
-        errors = list(new_cycles(graph))
+        errors = list(cycles(graph))
         self.assertEqual(len(errors), 2)
         self.assertIn('app/a.py:4 [app.c] -> app/c.py:1 [app.a]', errors)
 
@@ -143,16 +129,28 @@ class ProductionImportTests(unittest.TestCase):
             Path('src/child_session_runtime.py'): 'from .child_start import GameStart',
         }
         graph = graph_of(files)
-        self.assertEqual(len(list(new_cycles(graph, pending_reward_imports()))), 2)
+        self.assertEqual(len(list(cycles(graph))), 2)
 
-    def test_new_reader_in_a_known_cycle_is_reported(self):
+    def test_old_reward_entry_and_reader_are_both_checked(self):
         graph = graph_of({
             Path('src/daily_flow/modules/mail.py'): 'from .reward_cycle import RewardModule',
             Path('src/daily_flow/modules/reward_cycle.py'): 'from . import extra_reader',
             Path('src/daily_flow/modules/extra_reader.py'): 'importlib.import_module("src.daily_flow.modules.mail")',
         })
-        errors = list(new_cycles(graph, pending_reward_imports()))
-        self.assertEqual(len(errors), 2)
+        errors = list(cycles(graph))
+        self.assertEqual(len(errors), 3)
         self.assertIn('extra_reader.py:1', errors[0])
         self.assertIn('mail.py:1', errors[0])
         self.assertIn('reward_cycle.py:1', errors[0])
+
+    def test_former_reward_cycle_is_rejected_without_adding_new_symbols(self):
+        folder = Path('src/daily_flow/modules')
+        graph = graph_of({
+            folder / 'mail.py': 'from .reward_cycle import RewardModule',
+            folder / 'reward_cycle.py': 'from .reward_ui import NativeReader',
+            folder / 'reward_ui.py': 'from .mail import read_mail_snapshot',
+        })
+        errors = list(cycles(graph))
+        self.assertEqual(len(errors), 3)
+        self.assertIn('reward_ui.NativeReader', errors[0])
+        self.assertIn('mail.read_mail_snapshot', errors[0])
