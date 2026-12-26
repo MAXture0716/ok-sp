@@ -450,8 +450,10 @@ def handle_shop(task, native, lease, journal, read, guard, *, strategy=None, on_
         retries = 3
     attempts = 0
     purchases = 0
-    refreshes = 0
-    tried_sale = False
+    refreshes = getattr(strategy, 'refreshes', 0)
+    tried_sale = getattr(strategy, 'sold', False)
+    if getattr(strategy, 'hold', False):
+        return updated
     while task.config.get(OPTION) is True:
         journal.assert_clear()
         if limit is not None and attempts >= limit:
@@ -491,9 +493,11 @@ def handle_shop(task, native, lease, journal, read, guard, *, strategy=None, on_
                                          held=strategy.knowers,all_offers=_all_offers,shop=_shop,
                                          clues=_clues,refund=refund)
                     if balance is not None:
-                        on_verified()
                         strategy.knowers.pop(index)
+                        strategy.sold = True
+                        strategy.stock = wanted.owned-1, wanted.capacity
                         strategy.money=expected_balance=balance
+                        on_verified()
                         frame,hit=sample()
                         wanted=replace(wanted,clues=balance,owned=wanted.owned-1)
                         found=next((o for o in _all_offers(frame,task,hit) if wanted.matches(o)),None)
@@ -502,8 +506,8 @@ def handle_shop(task, native, lease, journal, read, guard, *, strategy=None, on_
                         bought,values=_buy_one(task,native,lease,journal,read,guard,found,set(),False)
                         if not bought:
                             raise RuntimeError('已核验出售，未核验替换商品买入')
-                        on_verified()
                         strategy.bought(found)
+                        on_verified()
                         updated.update(values)
                         expected_balance=balance-found.price
                         purchases+=1
@@ -519,9 +523,10 @@ def handle_shop(task, native, lease, journal, read, guard, *, strategy=None, on_
                         refreshes = 2  # 这家店不再更换，接着打牌
                         continue
                     expected_balance = balance
-                    on_verified()
                     strategy.money = expected_balance
                     refreshes += 1
+                    strategy.refreshes = refreshes
+                    on_verified()
                     task.info_set('更换商品', f'已核验第 {refreshes} 次，花费 {view.price}，剩余 {expected_balance} 枚本局线索')
                     continue
             if callable(getattr(task, 'info_set', None)):
@@ -540,11 +545,11 @@ def handle_shop(task, native, lease, journal, read, guard, *, strategy=None, on_
                                   offer, refusal_baseline, full_baseline)
         attempts += 1
         if bought:
-            on_verified()
             if strategy is not None:
                 strategy.bought(offer)
                 if hasattr(strategy, 'latest_levels'):
                     strategy.latest_levels.update(values)
+            on_verified()
             updated.update(values)
             expected_balance = offer.clues - offer.price
             purchases += 1

@@ -121,10 +121,15 @@ class CoffeeIdleTask(_ActivityTask):
 
 
 class VineTask(_ActivityTask):
-    title, mode, player = '红藤秘弈', 'vine', vine.Player
+    title, mode = '红藤秘弈', 'vine'
     start_page = '当前已解锁挑战的关卡选择或牌局中'
     templates = ['sp_auto_'+key for key in vine.NEEDS]
     evidence = (('红藤商店', '商店'), ('牌局状态', '牌局状态'), ('重新识别', '重新识别'), ('红藤切关诊断', '切关诊断'))
+
+    @staticmethod
+    def player():
+        from src.daily_flow.modules.vine_resume import Record
+        return vine.Player(Record())
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

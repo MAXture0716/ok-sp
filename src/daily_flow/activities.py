@@ -766,6 +766,9 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                     task.sleep(.045)
                     continue
                 # 桌面标志仍在，但一张牌或次数不清。重新读整帧，不沿用残缺状态。
+                if starting and state['reason'] == '手牌未读全' and hasattr(native, 'center_cursor'):
+                    # 接手时鼠标可能还停在牌上。只移到桌面中央，不点击，下一帧再认。
+                    native.center_cursor(0, guard)
                 starting = False
                 if rereads < reread_limit and not redeal_late(now):
                     rereads += 1
@@ -1075,6 +1078,10 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                     sample = read_frame()
                     return sample, matcher(sample)
 
+                def shop_verified():
+                    player.shop_verified()
+                    progressed()
+
                 shop_checked = True
                 if vine_archive_failed or vine_shop_journal.has_pending():
                     task.info_set('红藤商店', f'有旧局内购买未核清，本局不自动补买，继续牌局（{vine_shop_hold}）')
@@ -1082,7 +1089,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                 else:
                     try:
                         updated = handle_shop(task, native, lease, vine_shop_journal, shop_frame, guard,
-                                              strategy=player.strategy, on_verified=progressed)
+                                              strategy=player.strategy, on_verified=shop_verified)
                     except VineStop as stop:
                         stop.unsettled = vine_shop_journal.has_pending()
                         raise

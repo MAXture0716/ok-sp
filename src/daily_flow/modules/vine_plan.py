@@ -85,6 +85,10 @@ class Strategy:
         self.role = None
         self.round_shape = None
         self.latest_levels = {}
+        self.stock = None
+        self.refreshes = 0
+        self.sold = False
+        self.hold = False  # 接手时没认准是不是原来那局，这家店不买卖
 
     def decide(self, cards, discards, plays, needed, levels):
         return self._decide(cards, discards, plays, needed, levels, protect_flush=True)
@@ -277,6 +281,8 @@ class Strategy:
     def bought(self, offer):
         self.money = offer.clues - offer.price
         if offer.category == 'white':
+            if offer.capacity is not None:
+                self.stock = offer.owned+1, offer.capacity
             rated = self.rate(offer)
             if rated and rated[1]:
                 self.knowers.append(dict(rated[1], paid=offer.price, description=offer.description,

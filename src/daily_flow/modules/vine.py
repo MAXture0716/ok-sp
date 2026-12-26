@@ -38,6 +38,7 @@ WIN_BANNER = ('win_banner', (301, 454, 597, 562), .83)
 WIN_CLUE = ('win_clue', (1233, 397, 1540, 502), .70)
 WIN_PROMPT = ('blank', (800, 911, 1143, 1012), .76)
 ROUND_GOAL = ('goal', (1190, 467, 1460, 605), .80)       # 回合开始页的对手得分栏
+ROUND_BOX = (1627, 63, 1741, 107)
 NEEDS = tuple('vine_' + k for k in (
     *KEYS, *(p+r for p in 'rs' for r in RANKS),
     *('d'+str(i) for i in range(5)), *(p+str(i) for p in 'pa' for i in range(1, 5))))
@@ -291,10 +292,11 @@ def _stage(frame, match, chapter=None, *, rules_text=False, task=None):
 
 
 class Player:
-    def __init__(self):
+    def __init__(self, record=None):
         self._key = self._choice = None
         self.read_pass = 0
-        self.levels = {}
+        self.record = record
+        self._shop_seen = False
         self.strategy = Strategy()
         self._submitted = self._receipt = self._selecting = self._confirmed = None
         self._numbers = {}
@@ -432,10 +434,28 @@ class Player:
                 'seen': {'cards': data[0] if data else None, 'selected': data[1] if data else None,
                          'discards': discards, 'plays': plays}}
 
+    @property
+    def levels(self):
+        return self.strategy.latest_levels
+
+    def shop_verified(self):
+        if self.record:
+            self.record.save(self.strategy)
+
     def confirm_hand(self, state):
         self.strategy.receipt(state, self.levels)
         self._key = None
         self.receipts += 1
+
+    def _finish_round(self):
+        hand = self._submitted
+        if hand and hand['action'] == 'play':
+            self._emit_audit('receipt', hand, reason='terminal_no_comparable_score')
+            self.confirm_hand(hand)
+            self.strategy.won_round(hand['discards'])
+            if self.record:
+                self.record.receipt(self.strategy, hand['plays']-1, hand['discards'], None)
+        self._submitted = self._receipt = None
 
     def new_round(self):
         """换到新回合：清空上一手的点选、决策和回合读数。本程序点了「回合开始」或商店的下一回合，
@@ -443,6 +463,8 @@ class Player:
         self._selecting = self._confirmed = self._choice = None
         self._numbers.clear()
         self.strategy.seen.clear()
+        self.strategy.refreshes = 0
+        self.strategy.sold = self.strategy.hold = False
         self.strategy.round = self.strategy.money = self.strategy.target = None
         self._target_probe = self._verified_target = None
         self._key = None
@@ -455,12 +477,14 @@ class Player:
         known = self._verified_target or self.strategy.target
         if known and target != known:
             return True
-        number = read_round(_text(frame, task, (1627, 63, 1741, 107))) if self.strategy.round else None
+        number = read_round(_text(frame, task, ROUND_BOX)) if self.strategy.round else None
         return bool(number and number != self.strategy.round)
 
     def after_click(self, state):
         """只登记输入意图。新牌和次数变化、回合胜利才能确认出牌。"""
         page = state['page']
+        if self.record and (page == 'result' or page == 'stage' and state.get('label') == '开始竞秘'):
+            self.record.clear()
         self._selecting = self._confirmed = None
         self._challenge_sent = page == 'challenge'
         self._round_clicked = page == 'round'
@@ -483,15 +507,13 @@ class Player:
             self._numbers.clear()
             self._submitted = state
             self._receipt = None
+            if self.record and state['action'] == 'play':
+                self.record.submitted(self.strategy, state)
             self._emit_audit('submitted', state)
         elif page == 'hand':
             self._selecting = state
         elif page in ('round_win', 'win_settle', 'shop', 'round'):
-            if self._submitted and self._submitted['action'] == 'play':
-                self._emit_audit('receipt', self._submitted, reason='terminal_no_comparable_score')
-                self.confirm_hand(self._submitted)
-                self.strategy.won_round(self._submitted['discards'])
-            self._submitted = self._receipt = None
+            self._finish_round()
             if page in ('shop', 'round'):
                 self.new_round()
 
@@ -520,6 +542,8 @@ class Player:
         self._emit_audit('receipt', old, after=scores,
                          reason='stable_same_target' if old['scores'] and scores else 'score_unavailable')
         self.confirm_hand(old)
+        if self.record:
+            self.record.receipt(self.strategy, plays, discards, scores[0])
         self._submitted = self._receipt = self._receipt_frame = None
         return True
 
@@ -554,6 +578,12 @@ class Player:
                        'loss_summary': ('challenge',), 'win_summary': ('skip_reward', 'exit_win')}
             if state['page'] not in allowed[self.settling]:
                 return {'page': 'unknown'}
+        # 两帧确认进店。没看到胜利提示时，也要先记入最后一手，再选商品。
+        if state['page'] == 'shop' and self._shop_seen and self.record and self.record.page != 'shop':
+            self._finish_round()
+            number = self.strategy.round or read_round(_text(frame, task, ROUND_BOX))
+            self.record.shop(self.strategy, frame, task, number)
+        self._shop_seen = state['page'] == 'shop'
         return {**state, 'gap': self._page_gap} if state == {'page': 'unknown'} and self._page_gap else state
 
     def _step(self, frame, task, hit):
@@ -561,7 +591,8 @@ class Player:
         if self._key is None:
             policy = getattr(task, 'config', {}).get(POLICY_OPTION, LOCAL_POLICY)
             self.strategy.policy = policy if policy in POLICIES else LOCAL_POLICY
-            self.strategy.role = self.chapter[0] if self.chapter else None
+            if self.chapter:
+                self.strategy.role = self.chapter[0]
         self._confirmed = self.discard_basis = None
         self.wait_phase = 'transition' if self._submitted else None
         # 上一张新帧的挑战按钮命中点，只在连续读到角色页时保留。
@@ -856,13 +887,19 @@ class Player:
         key = cards, discards, plays, scores, tuple(sorted(self.levels.items()))
         if key != self._key:
             needed = scores[1] - scores[0] if scores else None
+            first = self.record and self.strategy.target is None
             self.strategy.target = scores[1] if scores else None
             if self.strategy.round is None:
-                self.strategy.round = read_round(_text(frame, task, (1627, 63, 1741, 107)))
+                self.strategy.round = read_round(_text(frame, task, ROUND_BOX))
             if self.strategy.money is None:
                 money = _text(frame, task, (330, 38, 430, 92))
                 if re.fullmatch(r'[0-9]{1,3}', money) and int(money) <= 150:
                     self.strategy.money = int(money)
+                elif first and money:
+                    self.record.old = None
+            if first:
+                self.record.hand(self.strategy, frame, task, plays, discards, scores[0])
+                key = cards, discards, plays, scores, tuple(sorted(self.levels.items()))
             started = perf_counter_ns()
             self._choice = self.strategy.decide(cards, discards, plays, needed, self.levels)
             self._audit_count += 1
@@ -871,6 +908,8 @@ class Player:
                                levels=dict(self.levels), knowers=[dict(k) for k in self.strategy.knowers],
                                decision_ms=round((perf_counter_ns() - started) / 1e6, 3),
                                decision=self.strategy.decision_trace)
+            if first:
+                self.record.save(self.strategy)
             if callable(getattr(task, 'info_set', None)):
                 hidden = '、'.join(str(i+1) for i, card in enumerate(cards) if card == MASKED)
                 skipped = f'跳过灰纹牌第{hidden}张，' if hidden else ''
