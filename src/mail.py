@@ -1,7 +1,7 @@
 """Mailbox indicators only; never retain a subject or the message body."""
 from dataclasses import replace
 
-from src.daily import DONE, READY, UNKNOWN, Item, Observation
+from src.daily_observation import DONE, READY, UNKNOWN, Item, Observation
 
 MAIL = '邮件'
 READ, UNREAD = '已读', '未读'
