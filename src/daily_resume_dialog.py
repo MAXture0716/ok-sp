@@ -223,6 +223,9 @@ def inspect_resume(
             and bool(current_cycle_key)
             and bool(current_account_digest)
         )
+    elif preview.reason_code == 'global_pending':
+        # 整轮禁止时不能再列出免费候选。没有具体归属的保护记录单独说明。
+        pending_titles = pending_titles or ('全局待核验记录',)
     else:
         # 即使因缺少周期/账号/待核验依据或方案变化而不能直接沿用旧进度，仍只读展示可继续候选与拦截项（绝不自动开跑）
         for item in (*preview.not_started, *preview.partial, *preview.failed):

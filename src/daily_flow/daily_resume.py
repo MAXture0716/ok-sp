@@ -21,8 +21,9 @@ from typing import Iterable
 
 from src.daily_flow import daily_order
 from src.daily_flow.contracts import ModuleStatus
-from src.daily_flow.journal import ActionJournal, affects, list_pending_records
-from src.daily_flow.journal_parse import BLOCKER, DAILY, LEGACY_ESTATE
+from src.daily_flow.failure import safe_note
+from src.daily_flow.journal import ActionJournal, affects, blocks_all_inputs, list_pending_records
+from src.daily_flow.journal_parse import LEGACY_ESTATE
 from src.daily_flow.report import DailyReport, final_modules
 
 CHECKPOINT_SCHEMA_VERSION = 1
@@ -85,6 +86,11 @@ def _clean_text(value, what: str, *, required: bool = False, max_len: int = 200)
         if pat.search(text):
             raise CheckpointError('unsafe', f'{what} 不得包含本机绝对路径')
     return text
+
+
+def _display_text(value, what, **limits):
+    """旧断点读回和新断点写入共用报告脱敏规则。先脱敏再截断，保留标识与摘要的校验。"""
+    return _clean_text(safe_note(value) if isinstance(value, str) else value, what, **limits)
 
 
 def _non_neg_int(value, what: str) -> int:
@@ -245,12 +251,12 @@ class ResumeItem:
 
     def __post_init__(self):
         object.__setattr__(self, 'module_id', _clean_text(self.module_id, 'module_id', required=True, max_len=64))
-        object.__setattr__(self, 'title', _clean_text(self.title, 'title', required=True, max_len=64))
+        object.__setattr__(self, 'title', _display_text(self.title, 'title', required=True, max_len=64))
         if self.state not in ITEM_STATES:
             raise CheckpointError('corrupt', f'无效的模块状态：{self.state!r}')
         _non_neg_int(self.verified_actions, 'verified_actions')
         _optional_non_neg_int(self.remaining_units, 'remaining_units')
-        object.__setattr__(self, 'note', _clean_text(self.note, 'note', required=False, max_len=160))
+        object.__setattr__(self, 'note', _display_text(self.note, 'note', max_len=160))
 
     def to_dict(self) -> dict:
         out = {
@@ -316,7 +322,7 @@ class DailyCheckpoint:
         object.__setattr__(self, 'order', order)
         object.__setattr__(self, 'items', items)
         object.__setattr__(self, 'pending_lock_files', locks)
-        object.__setattr__(self, 'stop_reason', _clean_text(self.stop_reason, 'stop_reason', required=False, max_len=120))
+        object.__setattr__(self, 'stop_reason', _display_text(self.stop_reason, 'stop_reason', max_len=120))
         object.__setattr__(self, 'requires_explicit_start', True)
 
     def to_dict(self) -> dict:
@@ -384,7 +390,7 @@ class ResumeStepDecision:
 class ResumePreview:
     """打开助手或结果页时展示的续跑预览（只读，绝不自动恢复输入）。"""
     can_resume: bool
-    reason_code: str  # 'ok' | 'missing' | 'corrupt' | 'cycle_changed' | 'account_changed' | 'config_changed' | 'already_running'
+    reason_code: str  # 见 preview_resume，含 pending_unverified 和 global_pending 两种整轮保护。
     message: str
     done: tuple[ResumeItem, ...] = ()
     not_started: tuple[ResumeItem, ...] = ()
@@ -414,7 +420,7 @@ class ResumePlan:
 def _status_to_state(status: ModuleStatus) -> str:
     if status in (ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK, ModuleStatus.SKIPPED_COOLDOWN):
         return 'done'
-    if status is ModuleStatus.UNCERTAIN:
+    if status in (ModuleStatus.UNCERTAIN, ModuleStatus.SKIPPED_PENDING):
         return 'pending'
     if status is ModuleStatus.PARTIAL:
         return 'partial'
@@ -449,13 +455,13 @@ def from_daily_report(
             ))
             continue
         state = _status_to_state(mod.status)
+        # 续跑只需状态和核验计数。模块原始说明可能含未标注的名字和识别文字，不写入断点。
         items.append(ResumeItem(
             module_id=mod_id,
             title=mod.display_name() or daily_order.KEYS.get(mod_id, mod_id),
             state=state,
             verified_actions=max(0, int(mod.verified_actions)),
             remaining_units=rem_map.get(mod_id) if state == 'partial' else None,
-            note=(mod.note or '')[:140],
         ))
     return DailyCheckpoint(
         run_id=report.run_id,
@@ -540,6 +546,8 @@ def _resolve_pending_records(journal: ActionJournal | None, live_records=None) -
     return False, ()
 
 
+_GLOBAL_PENDING = '存在阻止全部自动输入的待核验记录。请先在游戏中核对，再到「待核验记录」处理。'
+
 _MODULE_JOURNAL_SCOPE = {
     'weekly': 'weekly',
     'extra_coffee': 'coffee',
@@ -552,14 +560,14 @@ _MODULE_JOURNAL_SCOPE = {
 
 
 def _module_locked_by_pending(module_id: str, records) -> bool:
+    """区分记录归属和整轮阻断。不要把其他所有项目都显示成已发生待核操作。"""
     scope = _MODULE_JOURNAL_SCOPE.get(module_id, module_id)
     for rec in records:
         kind = getattr(rec, 'kind', rec)
-        if kind in (DAILY, BLOCKER):
-            return True
-        if kind == LEGACY_ESTATE and scope == 'estate':
-            return True
-        if affects(kind, scope):
+        if blocks_all_inputs(rec):
+            if kind == scope or (kind == LEGACY_ESTATE and scope == 'estate'):
+                return True
+        elif affects(kind, scope):
             return True
     return False
 
@@ -672,7 +680,8 @@ def preview_resume(
 ) -> ResumePreview:
     """只读生成续跑预览，区分已完成/未开始/部分完成/待核验/失败，并检查是否可安全沿用旧进度。"""
     pending_verified, records = _resolve_pending_records(journal, live_pending_records)
-    lock_files = tuple(sorted({getattr(r, 'file_name', str(r)) for r in records}))
+    lock_files = tuple(sorted({name for r in records
+                               if isinstance(name := getattr(r, 'file_name', r), str)}))
 
     if load_error is not None:
         return ResumePreview(
@@ -700,6 +709,12 @@ def preview_resume(
             effective_items.append(item)
 
     groups = {state: tuple(i for i in effective_items if i.state == state) for state in ITEM_STATES}
+
+    if any(blocks_all_inputs(record) for record in records):
+        return ResumePreview(
+            can_resume=False, reason_code='global_pending', message=_GLOBAL_PENDING,
+            live_pending_files=lock_files, budget=checkpoint.budget, **groups,
+        )
 
     if not pending_verified:
         return ResumePreview(
@@ -831,6 +846,11 @@ def decide_resume(
         )
 
     ordered = tuple(current_order)
+    if any(blocks_all_inputs(record) for record in records):
+        return ResumePlan(
+            mode=mode, allowed=False, reason_code='global_pending', message=_GLOBAL_PENDING,
+            blocked_pending_modules=ordered,
+        )
     free_overrides = frozenset(free_override_modules)
 
     if mode == 'new_round':

@@ -258,7 +258,7 @@ class ActionJournal:
             detail = ActionJournal(self._root)._format_pending_detail()
             return f'存在未核验的日常操作记录，禁止新的自动输入；请先人工核对（{detail}）。'
         for record in records.values():
-            if not record.archivable:
+            if blocks_all_inputs(record):
                 return self._item_message(record)
         for record in records.values():
             if affects(record.kind, self.kind):
@@ -403,6 +403,13 @@ _SCOPES = {
 
 def affects(kind, module):
     return kind == module or any(kind in group and module in group for group in (_ENERGY, _TRIPS))
+
+
+def blocks_all_inputs(record) -> bool:
+    """只有可归档的已知分项记录才能单独限项。旧记录、异常保护及未知来源均阻止整轮。"""
+    kind = getattr(record, 'kind', record)  # 离线计划也接受已核对的分项名称。
+    return not (isinstance(kind, str) and kind in _SCOPES
+                and getattr(record, 'archivable', True) is True)
 
 
 _TRIP_TEXT = '锁定咖啡、红藤和刷狼人消耗空闲行程的领奖。免费刷关和出牌不受影响。'
