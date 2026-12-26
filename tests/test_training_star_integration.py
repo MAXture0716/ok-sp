@@ -85,6 +85,25 @@ class StarSessionSamplingTests(unittest.TestCase):
         self.assertIs(view.reward_star_checked, True)
         self.assertIsNone(view.reward_star)
 
+    def test_walk_probe_uses_lightweight_frame_check_without_full_recognition(self):
+        from src.daily_flow.modules import training_reward_star
+
+        session = self.make_session(auto_rate=True)
+        with patch.object(tr, "recognize", side_effect=AssertionError("轻量探测不得走整帧识别")):
+            with patch.object(tr, "_walk_reward_ui", return_value=None) as ui:
+                with patch.object(training_reward_star, "daily_star_point",
+                                  return_value=(955, 400)) as detect:
+                    self.assertEqual(session.walk_probe(), (None, (955, 400)))
+        ui.assert_called_once_with(self.frame, self.task.executor.feature_set)
+        detect.assert_called_once_with(self.frame)
+
+        with patch.object(tr, "recognize", side_effect=AssertionError("轻量探测不得走整帧识别")):
+            with patch.object(tr, "_walk_reward_ui", return_value="reward_panel") as ui:
+                with patch.object(training_reward_star, "daily_star_point",
+                                  side_effect=AssertionError("已看到面板时不再找星芒")):
+                    self.assertEqual(session.walk_probe(), ("reward_panel", None))
+        ui.assert_called_once_with(self.frame, self.task.executor.feature_set)
+
 
 @unittest.skipIf(tr is None, "需要 NumPy")
 class StarRewardFlowTests(unittest.TestCase):
@@ -189,6 +208,184 @@ class StarRewardFlowTests(unittest.TestCase):
         self.assertFalse(self.journal.has_pending())
         self.assertTrue(any(call.args and "历练星芒" in str(call.args[0])
                             for call in self.task.info_set.call_args_list))
+
+    def test_walk_probe_stops_on_reward_panel_without_extra_f_and_keeps_reward(self):
+        def single():
+            return tr.Scene("single", (1132, 762), 240, alternate=(1314, 611))
+
+        def double():
+            return tr.Scene("double", (1132, 762), 240, alternate=(1314, 477))
+
+        state = [self.first]
+        clicks, walks, taps, probes = [], [], [], []
+
+        def click(name, point, guard):
+            guard()
+            clicks.append(name)
+            if name == "training_enter":
+                state[0] = tr.Scene("battle")
+            elif name == "training_single":
+                self.assertIs(self.journal.has_pending(), False)
+                state[0] = double()
+            elif name == "training_confirm":
+                self.assertTrue(self.journal.has_pending())
+                state[0] = tr.Scene("result", (708, 988), energy=240, double_badge=True)
+            elif name == "training_result":
+                state[0] = tr.Scene("open_prompt", energy=240)
+            else:
+                self.fail(f"星芒流程不应点击 {name}")
+
+        def keys(buttons, seconds, guard, release_when=None):
+            guard()
+            self.assertEqual(buttons, ("w", "shift"))
+            self.assertEqual(seconds, 6.0)
+            self.assertTrue(callable(release_when))
+            walks.append((buttons, seconds))
+            # 模拟长按期间每个 F 节拍后的新帧观察；命中面板后必须立刻返回 True 松手。
+            for _ in range(10):
+                if release_when():
+                    return
+            self.fail("领奖面板出现后仍未停止冲刺与连点 F")
+
+        def tap(key, guard):
+            guard()
+            self.assertEqual(key, "f")
+            taps.append(key)
+
+        def probe():
+            probes.append(1)
+            if len(probes) == 1:
+                return None, (966, 400)  # 第一拍后星芒仍居中，可继续。
+            state[0] = single()  # 第二拍后轻量新帧先看到面板，完整 sample 才会判单/双倍。
+            return "reward_panel", None
+
+        native = SimpleNamespace(click_client=click, activity_keys=keys,
+                                 activity_tap_during_hold=tap, walk_probe=probe)
+
+        def combat(*args, wait_reason, resume_wait, watch):
+            self.assertIs(wait_reason, tr.wait_for_clock)
+            state[0] = tr.Scene("reward_world", reward_star=(960, 400),
+                                reward_star_checked=True, energy=240)
+            return "模拟战斗结束"
+
+        ticks = iter(range(1, 10000))
+        with patch.object(time, "monotonic", side_effect=lambda: next(ticks)):
+            with patch.object(tr.combat, "run_combat", side_effect=combat):
+                message = tr.execute(self.task, native, Mock(), self.journal,
+                                     lambda _reward: state[0], lambda: None, auto_rate=True,
+                                     walk_probe=probe)
+
+        self.assertIn("已显示双倍奖励", message)
+        self.assertEqual(walks, [(("w", "shift"), 6.0)])
+        self.assertEqual(taps, ["f", "f"])
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(clicks, ["training_enter", "training_single",
+                                  "training_confirm", "training_result"])
+        self.assertFalse(self.journal.has_pending())
+        logs = " ".join(str(call.args) for call in self.task.info_set.call_args_list)
+        self.assertIn("提前松开：新帧确认单倍/双倍面板已出现", logs)
+        self.assertIn("连点 F 2 次", logs)
+
+    def test_walk_probe_lost_star_releases_hold_and_does_not_tap_again(self):
+        state = [self.first]
+        clicks, walks, taps, probes = [], [], [], []
+
+        def click(name, point, guard):
+            guard()
+            clicks.append(name)
+            if name == "training_enter":
+                state[0] = tr.Scene("battle")
+            else:
+                self.fail(f"提前松手后不应继续点击 {name}")
+
+        def keys(buttons, seconds, guard, release_when=None):
+            guard()
+            walks.append((buttons, seconds))
+            for _ in range(10):
+                if release_when():
+                    return
+            self.fail("轻量观察失败后仍未停止冲刺与连点 F")
+
+        def tap(key, guard):
+            guard()
+            taps.append(key)
+
+        def probe():
+            probes.append(1)
+            return None, None
+
+        native = SimpleNamespace(click_client=click, activity_keys=keys,
+                                 activity_tap_during_hold=tap, walk_probe=probe)
+
+        def combat(*args, wait_reason, resume_wait, watch):
+            state[0] = tr.Scene("reward_world", reward_star=(960, 400),
+                                reward_star_checked=True, energy=240)
+            return "模拟战斗结束"
+
+        ticks = iter(range(1, 10000))
+        with patch.object(time, "monotonic", side_effect=lambda: next(ticks)):
+            with patch.object(tr.combat, "run_combat", side_effect=combat):
+                with self.assertRaises(RuntimeError) as caught:
+                    tr.execute(self.task, native, Mock(), self.journal,
+                               lambda _reward: state[0], lambda: None, auto_rate=True,
+                               walk_probe=probe)
+        self.assertIn("提前松手原因：新帧未见领奖星芒", str(caught.exception))
+        self.assertEqual(taps, ["f"])
+        self.assertEqual(probes, [1])
+        self.assertEqual(clicks, ["training_enter"])
+        self.assertEqual(walks, [(("w", "shift"), 6.0)])
+        self.assertFalse(self.journal.has_pending())
+
+    def test_walk_probe_error_releases_hold_and_does_not_tap_again(self):
+        state = [self.first]
+        clicks, walks, taps, probes = [], [], [], []
+
+        def click(name, point, guard):
+            guard()
+            clicks.append(name)
+            if name == "training_enter":
+                state[0] = tr.Scene("battle")
+            else:
+                self.fail(f"提前松手后不应继续点击 {name}")
+
+        def keys(buttons, seconds, guard, release_when=None):
+            guard()
+            walks.append((buttons, seconds))
+            for _ in range(10):
+                if release_when():
+                    return
+            self.fail("轻量观察失败后仍未停止冲刺与连点 F")
+
+        def tap(key, guard):
+            guard()
+            taps.append(key)
+
+        def probe():
+            probes.append(1)
+            raise RuntimeError("窗口或前台校验失败")
+
+        native = SimpleNamespace(click_client=click, activity_keys=keys,
+                                 activity_tap_during_hold=tap, walk_probe=probe)
+
+        def combat(*args, wait_reason, resume_wait, watch):
+            state[0] = tr.Scene("reward_world", reward_star=(960, 400),
+                                reward_star_checked=True, energy=240)
+            return "模拟战斗结束"
+
+        ticks = iter(range(1, 10000))
+        with patch.object(time, "monotonic", side_effect=lambda: next(ticks)):
+            with patch.object(tr.combat, "run_combat", side_effect=combat):
+                with self.assertRaises(RuntimeError) as caught:
+                    tr.execute(self.task, native, Mock(), self.journal,
+                               lambda _reward: state[0], lambda: None, auto_rate=True,
+                               walk_probe=probe)
+        self.assertIn("提前松手原因：观察异常（RuntimeError: 窗口或前台校验失败）",
+                      str(caught.exception))
+        self.assertEqual(taps, ["f"])
+        self.assertEqual(probes, [1])
+        self.assertEqual(clicks, ["training_enter"])
+        self.assertEqual(walks, [(("w", "shift"), 6.0)])
+        self.assertFalse(self.journal.has_pending())
 
 
 class StarGuidanceAndCapabilityTests(unittest.TestCase):
@@ -424,6 +621,70 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
         self.assertTrue(tr._can_aim_sweep(SimpleNamespace(
             training_aim_sweep=sweep, training_aim_sweep_available=lambda: True)))
         self.assertFalse(tr._can_aim_sweep(SimpleNamespace(training_turn=lambda *_: "turned")))
+
+
+@unittest.skipIf(tr is None, "需要 NumPy")
+class WalkRewardUiTests(unittest.TestCase):
+    """冲刺途中只用既有模板/键帽内芯粗判提示或面板，阈值与真实模板名保持同源。"""
+
+    def setUp(self):
+        names = ("sp_auto_training_reward_f", "sp_auto_training_take",
+                 "sp_auto_training_interact", "sp_auto_training_reward_f",
+                 "sp_auto_training_payout")
+        self.features = SimpleNamespace(
+            feature_exists=lambda name: name in names,
+            feature_dict={name: SimpleNamespace(mat=name) for name in names})
+        self.frame = object()
+
+    def test_plain_key_with_take_text_fallback_returns_prompt(self):
+        with patch.object(tr, "prompt_key", return_value=True) as prompt, \
+                patch.object(tr, "unique_hit", return_value=None) as hit, \
+                patch.object(tr, "take_label", return_value=(1112, 567)) as label:
+            self.assertEqual(tr._walk_reward_ui(self.frame, self.features), "reward_prompt")
+        prompt.assert_called_once_with(self.frame, "sp_auto_training_reward_f")
+        label.assert_called_once_with(self.frame, "sp_auto_training_take")
+        self.assertEqual([call.args[2].name for call in hit.call_args_list],
+                         ["sp_auto_training_take"])
+        spec, threshold = hit.call_args.args[2:]
+        self.assertEqual(spec.region, (1021/1920, 505/1080, 1223/1920, 630/1080))
+        self.assertEqual(threshold, .84)
+
+    def test_interact_and_take_templates_return_prompt_without_text_ocr(self):
+        def hit(_frame, _features, spec, threshold):
+            return {"sp_auto_training_interact": (940, 560),
+                    "sp_auto_training_take": (1110, 566)}.get(spec.name)
+
+        with patch.object(tr, "prompt_key", return_value=False), \
+                patch.object(tr, "unique_hit", side_effect=hit) as unique, \
+                patch.object(tr, "take_label", side_effect=AssertionError("已有模板命中无需平滑文字")) as label:
+            self.assertEqual(tr._walk_reward_ui(self.frame, self.features), "reward_prompt")
+        label.assert_not_called()
+        self.assertEqual([(call.args[2].name, call.args[3]) for call in unique.call_args_list],
+                         [("sp_auto_training_interact", .81), ("sp_auto_training_take", .84)])
+
+    def test_payout_title_alone_releases_for_panel(self):
+        def hit(_frame, _features, spec, threshold):
+            return (570, 300) if spec.name == "sp_auto_training_payout" else None
+
+        with patch.object(tr, "prompt_key", return_value=False), \
+                patch.object(tr, "unique_hit", side_effect=hit) as unique, \
+                patch.object(tr, "take_label", side_effect=AssertionError("未确认 F 键不得读领取文字")) as label:
+            self.assertEqual(tr._walk_reward_ui(self.frame, self.features), "reward_panel")
+        label.assert_not_called()
+        self.assertEqual([call.args[2].name for call in unique.call_args_list],
+                         ["sp_auto_training_interact", "sp_auto_training_reward_f",
+                          "sp_auto_training_payout"])
+        self.assertEqual(unique.call_args.args[3], .90)
+
+    def test_no_prompt_and_no_panel_keeps_walking(self):
+        with patch.object(tr, "prompt_key", return_value=False), \
+                patch.object(tr, "unique_hit", return_value=None) as unique, \
+                patch.object(tr, "take_label", side_effect=AssertionError("未确认 F 键不得读领取文字")) as label:
+            self.assertIsNone(tr._walk_reward_ui(self.frame, self.features))
+        label.assert_not_called()
+        self.assertEqual([call.args[2].name for call in unique.call_args_list],
+                         ["sp_auto_training_interact", "sp_auto_training_reward_f",
+                          "sp_auto_training_payout"])
 
 
 if __name__ == "__main__":

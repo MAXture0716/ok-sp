@@ -100,6 +100,40 @@ def _require_foreground_training(native):
         raise RuntimeError('后台输入模式不支持自动历练，未发送输入')
 
 
+def _walk_reward_ui(frame, features):
+    """冲刺途中只看领奖提示或单倍/双倍面板的模板特征，不做 OCR、不读精力、不决定领取。
+
+    返回 'reward_prompt'、'reward_panel' 或 None。只用于提前松手；松手后的完整
+    sample(True) 仍要按原流程识别页面、读数并核验奖励，不能拿这里的粗判去提交。
+    """
+    def mark(name, x, y, r, b, threshold=.90):
+        return unique_hit(frame, features, Feature('sp_auto_training_'+name,
+                                                   (x/1920, y/1080, r/1920, b/1080)),
+                          threshold)
+
+    def plain_key():
+        return (features.feature_exists('sp_auto_training_reward_f')
+                and prompt_key(frame, features.feature_dict['sp_auto_training_reward_f'].mat))
+
+    # 与 recognize 的 reward_prompt 分支同源，优先用便宜的键帽内芯判断；模板命中也算。
+    plain = plain_key()
+    if plain:
+        key = True
+    else:
+        key = bool(mark('interact', 896, 504, 986, 628, .81)
+                   or mark('reward_f', 896, 504, 986, 628, .85))
+    if key:
+        take = mark('take', 1021, 505, 1223, 630, .84)
+        if (not take and plain and features.feature_exists('sp_auto_training_take')):
+            take = take_label(frame, features.feature_dict['sp_auto_training_take'].mat)
+        if take:
+            return 'reward_prompt'
+    # 领奖面板的 payout 标题区域独立于大世界；命中即先停，具体单/双倍由停稳后的完整识别决定。
+    if mark('payout', 438, 246, 701, 351):
+        return 'reward_panel'
+    return None
+
+
 def regenerated(before, now):
     """两次精力读数相同，或只多出自然恢复的几点。"""
     return before is not None and now is not None and 0 <= now-before <= ENERGY_REGEN_MAX
@@ -670,7 +704,7 @@ def _confirm_reward(journal, receipt, plan, label, *, check_budget, submit, wait
 
 
 def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, receipt=None,
-            direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None, from_restart=False,
+            direct_only=False, turn_probe=None, measure_turn=None, walk_probe=None, expected_energy=None, from_restart=False,
             retry_next=False, reserve=0, on_entry=None, remaining_authorization=None, auto_rate=False, single_only=False,
             charge_limit=None, reentered=False):
     if target not in TARGETS:
@@ -1468,6 +1502,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         turn_cap = 20          # 每次转向后都重新观察领奖点；不对同一帧重复发键
         walk_seconds = 6.0     # 驱动单次物理长按上限；中途弹窗压暗只提前松开，不拆段
         f_period = .10         # 长按期间固定节拍 F，不把 OCR 或截图判断放在点击间隙
+        walk_tol = center_tol * 2  # 冲刺时星芒可轻微晃动；明显偏离说明已不再对准
         current = initial
         turns = 0
         attempts = 0
@@ -1646,10 +1681,12 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         task.info_set('历练星芒', f'已对中：{source} x={point[0]:.0f}（容差±{center_tol}px），转向{turns}次；一次长按 W+Shift 并全程连点 F')
         taps = [0]
         next_f = [0.0]
+        stopped = [None]
 
         def tap_f_while_walking():
-            # 与周本同型：真正按住 W+Shift，只独立点 F。已对准中线后，
-            # 按住满整段、按稳定节拍连点 F，不在中途因画面明暗变化提前松手。
+            # 与周本同型：真正按住 W+Shift，只独立点 F；每拍 F 后用一帧轻量新画面观察，
+            # 出现领奖提示/面板、星芒丢失或观察异常就提前松手，绝不在弹窗后继续连点。
+            # 松手后的完整 sample(True) 才负责识别页面、精力和领取，不在这里做 OCR。
             now = clock()
             if now < next_f[0]:
                 return False
@@ -1657,13 +1694,38 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             native.activity_tap_during_hold('f', check_budget)
             taps[0] += 1
             next_f[0] = clock() + f_period
+            try:
+                if walk_probe is not None:
+                    ui, star = walk_probe()
+                else:
+                    # 旧调用方/测试替身没有轻量观察通道时退回完整采样；生产会话总会提供
+                    # walk_probe，避免长按期间反复 OCR。
+                    seen = sample(True)
+                    ui = seen.page if seen.page in ('reward_prompt', 'single', 'double') else None
+                    star = seen.reward_star
+            except Exception as exc:
+                stopped[0] = f'观察异常（{type(exc).__name__}: {exc}）'
+                return True
+            if ui == 'reward_prompt':
+                stopped[0] = '新帧确认领奖提示已出现'
+                return True
+            if ui in ('single', 'double', 'reward_panel'):
+                stopped[0] = '新帧确认单倍/双倍面板已出现'
+                return True
+            if star is None:
+                stopped[0] = '新帧未见领奖星芒'
+                return True
+            if abs(star[0] - 960) > walk_tol:
+                stopped[0] = f'星芒已偏离中线（x={star[0]:.0f}，允许 ±{walk_tol:.0f}px）'
+                return True
             return False
 
         walk_started = clock()
         native.activity_keys(('w', 'shift'), walk_seconds, check_budget,
                              release_when=tap_f_while_walking)
         walked = max(0.0, min(walk_seconds, clock() - walk_started))
-        task.info_set('历练星芒', f'冲刺一段已释放：{walked:.2f} 秒，全程连点 F {taps[0]} 次，到 6 秒上限松开')
+        released = f'提前松开：{stopped[0]}' if stopped[0] else '到 6 秒上限松开'
+        task.info_set('历练星芒', f'冲刺一段已释放：{walked:.2f} 秒，连点 F {taps[0]} 次，{released}')
         until = clock() + 8.0
         last = None
         while clock() < until:
@@ -1679,7 +1741,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 # 仍在可移动的战后世界且前推未产生面板：不在同一场里自动拆成第二段盲冲。
                 raise RuntimeError(f'一次 {walked:.1f} 秒长按后仍在战后移动页，F 连点 {taps[0]} 次；未确认领奖页，未重复按 F 或领取')
             task.sleep(.10)
-        raise RuntimeError(f'领奖点对中并冲刺 {walked:.1f} 秒后未确认领奖页；连点 F {taps[0]} 次，最后页面 {last}，未提交领取')
+        reason = f'；提前松手原因：{stopped[0]}' if stopped[0] else ''
+        raise RuntimeError(f'领奖点对中并冲刺 {walked:.1f} 秒后未确认领奖页；连点 F {taps[0]} 次，最后页面 {last}，未提交领取{reason}')
 
     view = wait(reward_routes | search_pages, 14,
                 reason='未确认战后大世界或奖励指引，未转动或领奖')
@@ -1851,8 +1914,8 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
             return frame if view.page in (*TURNS, 'reward_world', 'reward_search_world', 'reward_walk', 'reward_adjacent') else None
         return turn_rate.ready(native, picture, check, task.sleep)
 
-    def sample(reward=False, *, leaving=False, with_frame=False):
-        nonlocal checked, turn_last, turn_pending, marker_last, near_hint
+    def capture():
+        nonlocal checked
         guard()
         frame = gate.accept(task.next_frame(), task.executor, client_size=native.size)
         if (frame.shape[:2] != (1080,1920) or not supported_size(native.size)
@@ -1865,6 +1928,24 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
                     features.feature_exists('sp_auto_'+k) for k in (*NEEDS,*combat.NEEDS,*LEVEL_NEEDS)):
                 raise TrainingSkip('本地历练或战斗模板不完整')
             checked = True
+        return frame
+
+    def walk_probe():
+        """W+Shift 长按期间的一帧轻量观察：(领奖界面, 星芒位置)。
+
+        复用 sample 的 guard、窗口身份、客户区与 FrameGate 时间戳校验：重复/过期帧、
+        窗口变化或守卫失败都会抛出，由冲刺回调立刻松手。只比模板与星芒，不做 OCR。
+        """
+        frame = capture()
+        ui = _walk_reward_ui(frame, features)
+        if ui is not None:
+            return ui, None
+        from src.daily_flow.modules.training_reward_star import daily_star_point
+        return None, daily_star_point(frame)
+
+    def sample(reward=False, *, leaving=False, with_frame=False):
+        nonlocal turn_last, turn_pending, marker_last, near_hint
+        frame = capture()
 
         def hit(name,x,y,r,b,threshold=.90):
             point = unique_hit(frame,features,Feature('sp_auto_'+name, (x/1920,y/1080,r/1920,b/1080)),threshold)
@@ -1937,7 +2018,8 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
             view = replace(view, picture=frame)
         return (view, frame) if with_frame else view
 
-    return SimpleNamespace(sample=sample, guard=guard, turn_probe=arm_turn_probe, measure_turn=measure_turn)
+    return SimpleNamespace(sample=sample, guard=guard, turn_probe=arm_turn_probe, measure_turn=measure_turn,
+                           walk_probe=walk_probe)
 
 
 
@@ -2050,11 +2132,12 @@ def run_training(task, native, lease, journal, prepare=None, *, target=EXERCISE,
                       receipt=receipt, direct_only=direct_only, auto_rate=auto_rate, single_only=single_only,
                       single_last=single_last, charge_limits=charges,
                       turn_probe=session.turn_probe, measure_turn=session.measure_turn,
+                      walk_probe=getattr(session, 'walk_probe', None),
                       prepare=prepare)
 
 
 def run_rounds(policy, task, native, lease, journal, sample, guard, *,
-               target, receipt=None, direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None,
+               target, receipt=None, direct_only=False, turn_probe=None, measure_turn=None, walk_probe=None, expected_energy=None,
                auto_rate=False, prepare=None, single_only=False, single_last=False, charge_limits=None):
     """expected_energy：队列中相邻同一副本接续时，上一项末场入场前余额减本场费用；首场即按退回入口再进核对。"""
     if receipt is not None:
@@ -2112,7 +2195,8 @@ def run_rounds(policy, task, native, lease, journal, sample, guard, *,
                 message = execute(task, native, lease, journal, sample, guard, target=target, receipt=current,
                                   direct_only=direct_only, auto_rate=auto_rate, single_only=force_single,
                                   charge_limit=this_limit, expected_energy=expected, turn_probe=turn_probe,
-                                  from_restart=from_restart, measure_turn=measure_turn, reentered=reentered,
+                                  from_restart=from_restart, measure_turn=measure_turn, walk_probe=walk_probe,
+                                  reentered=reentered,
                                   retry_next=bool(shared is None and charge_limits is None and index+1 < policy.runs
                                                   and policy.allows(index+1) and not policy.reserve
                                                   and (auto_rate or not policy.verify_each)),
