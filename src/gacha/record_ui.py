@@ -94,14 +94,24 @@ def table(frame):
 
 def page(frame, task):
     """正在看的这一页；还在加载、有一处没认清或前后矛盾时为 None。"""
+    return _look(frame, task)[0]
+
+
+def doubt(frame, task):
+    """这一页显示出来了却不算数，是哪一处没认清；还没显示出来、或者认得出时是空的。"""
+    return _look(frame, task)[1]
+
+
+def _look(frame, task):
+    """(这一页, 哪一处没认清)，至少有一样是空的。"""
     import cv2
     import numpy as np
     shown = _shown(frame)
     if shown is None or not shown and find(frame, task, HEAD_AREA, '破幕时间') is None:
-        return None
+        return None, ''
     names = [_name(_cell(frame, line, NAME)) for line in range(shown)]
     if None in names:
-        return None
+        return None, f'第 {names.index(None)+1} 行的名字'
     # 要读的挤在一张图上，一次读完：每行是名字和时间，最下面是页码和第一行的卡池。时间换个大小再摆一份，两份一样才算
     high = 2*HALF+8
     sheet = np.full((high*(shown+1), 940, 3), 217, np.uint8)
@@ -125,13 +135,15 @@ def page(frame, task):
         again = sorted(read(frame, task, NUMBER, scale=2.5), key=lambda word: word[1])
         number = _number(''.join(text for text, _ in again))
     if not number or shown and pool not in POOLS.values():
-        return None
+        return None, '卡池名' if number else '页码'
     number, total = number
-    if (_lit(frame, NEXT) != (number < total) or _lit(frame, BACK) != (number > 1)    # 页码读错时和箭头对不上
-            or shown < LINES and number < total):
-        return None
+    if _lit(frame, NEXT) != (number < total) or _lit(frame, BACK) != (number > 1):    # 页码读错时和箭头对不上
+        return None, '翻页箭头'
+    if shown < LINES and number < total:
+        return None, '行数'
     rows = [_row(task, *names[line], *(words.get((line, column), '') for column in range(3))) for line in range(shown)]
-    return None if None in rows else Page(number, total, pool if shown else '', tuple(rows))
+    unclear = next((f'第 {line} 行的{row}' for line, row in enumerate(rows, 1) if isinstance(row, str)), '')
+    return None if unclear else Page(number, total, pool if shown else '', tuple(rows)), unclear
 
 
 def _cell(frame, line, column):
@@ -199,16 +211,19 @@ def _lit(frame, point):
 
 
 def _row(task, cell, star, up, name, time, again):
+    """一条记录；认不清时是「名字」或「时间」。"""
     name, digits = closest(name), re.sub(r'\D', '', time)
-    if len(digits) != 14 or digits != re.sub(r'\D', '', again) or STARS.get(name, 0) not in (0, star):
-        return None
+    if len(digits) != 14 or digits != re.sub(r'\D', '', again):
+        return '时间'
+    if STARS.get(name, 0) not in (0, star):
+        return '名字'
     if name not in STARS:       # 名单里没有的名字：换个大小再读一次，一样才照着存
         other = ''.join(text for text, _ in read(cell, task, (0, 0, cell.shape[1], cell.shape[0]), scale=2.5))
         if not name or closest(other) != name:
-            return None
+            return '名字'
     try:
         when = datetime.strptime(digits, '%Y%m%d%H%M%S')
     except ValueError:
-        return None
+        return '时间'
     now = datetime.now()
-    return Row(name, str(when), star, up) if now-KEPT < when < now+timedelta(days=1) else None
+    return Row(name, str(when), star, up) if now-KEPT < when < now+timedelta(days=1) else '时间'

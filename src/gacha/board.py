@@ -21,6 +21,7 @@ from src.look.motion import CLOSE, LEAD, LIGHT, PAGE, POP, TRAIL, WINDOW, Spring
 GAP = 14
 HAND, ARROW = Qt.CursorShape.PointingHandCursor, Qt.CursorShape.ArrowCursor
 PLAIN = QFont.Weight.Normal
+LEAST = '更早的没读到，抽数只多不少'
 
 
 def emblem(painter, center, size, parts=None):
@@ -430,10 +431,12 @@ class Pools(Painted):
         line = QRectF(rect.x(), rect.y()+10, rect.width(), 22)
         write(painter, line, stats.pool.name, 14, weight=BOLD)
         cap = write(painter, line, f' / {stats.pool.hard}', 12, 'text_tertiary', align=RIGHT)
-        write(painter, line.adjusted(0, -1, -cap, -1), counted(str(at), cut(grown)), 18, weight=BOLD, align=RIGHT)
+        shown = counted(f'{at}{"+"*stats.least}', cut(grown))
+        write(painter, line.adjusted(0, -1, -cap, -1), shown, 18, weight=BOLD, align=RIGHT)
         color = SPENT if stats.ended else BARS[tone(at, stats.pool.hard)]
         bar(painter, QRectF(rect.x(), rect.y()+38, rect.width(), 7), at/stats.pool.hard, color, grown)
-        write(painter, QRectF(rect.x(), rect.y()+50, rect.width(), 18), stats.status, 12, 'text_secondary')
+        color = DIGITS['mid'] if stats.gap else 'text_secondary'
+        write(painter, QRectF(rect.x(), rect.y()+50, rect.width(), 18), stats.status, 12, color)
 
     def _at(self, point):
         return next((key for key, rect, _ in self.cells() if rect.contains(point)), None) if self.summary else None
@@ -481,7 +484,15 @@ class Pools(Painted):
 
 def progress(stats):
     """本池抽了多少，离上次五星多远。"""
+    if stats.aside == 1:
+        return '暂存的记录未计入统计'
     words = [f'本池 {stats.total} 抽', f'距上次五星 {stats.since} 抽']
+    if stats.gap:
+        words = [f'第 {stats.gap["page"]} 页{stats.gap["why"]}']
+        if stats.aside:
+            words.append(f'分 {stats.aside} 段保存，未计入统计')
+        elif stats.staged:
+            words.append(f'暂存 {stats.staged} 条')
     return ' · '.join(words+['歪了仍累计 UP 保底']*(stats.since != stats.pity))
 
 
@@ -629,9 +640,10 @@ class Records(Painted):
             words.append(f'五星 {len(stats.golds)} 个')
             if stats.total:
                 words.append(f'平均 {short(stats.average)} 抽出金')
+        words += ['没读全']*bool(stats.gap and not self.only)
         write(painter, line.adjusted(used+12, 1, 0, 1), ' · '.join(words), 12, 'text_secondary')
         if self.only:
-            words = stats.status+(f' · {progress(stats)}' if stats.total else '')
+            words = stats.status+(f' · {progress(stats)}' if stats.total or stats.gap else '')
             write(painter, line.translated(0, 23), words, 12, 'text_secondary')
         if stats.total and not stats.golds:
             write(painter, line.translated(0, 52), '这个池还没有五星记录', color='text_secondary')
@@ -659,7 +671,7 @@ class Records(Painted):
         number = line.adjusted(0, 0, -34, 0)
         unit = write(painter, number.translated(0, 1), ' 抽', 12, 'text_secondary', align=RIGHT)
         color = DIGITS['full'] if gold.full else 'text' if weapon else DIGITS[gold.tone]
-        write(painter, number.adjusted(0, 0, -unit, 0), counted(str(gold.pulls), cut(grown)), 18, color, BOLD, RIGHT)
+        write(painter, number.adjusted(0, 0, -unit, 0), counted(gold.count, cut(grown)), 18, color, BOLD, RIGHT)
         left = line.x()+side+13
         text = QRectF(left, line.center().y()-(10 if weapon else 22), number.right()-left-64, 20)
         used = write(painter, text, gold.name, 14, FIVE, BOLD)+8
@@ -698,7 +710,7 @@ class Records(Painted):
         if gold.up:
             up_mark(painter, middle-13, center.y()+29)
         color = DIGITS['full' if gold.full else gold.tone]
-        write(painter, line.translated(0, 19), f'{counted(str(gold.pulls), cut(grown))} 抽', 14, color, BOLD, CENTER)
+        write(painter, line.translated(0, 19), f'{counted(gold.count, cut(grown))} 抽', 14, color, BOLD, CENTER)
         write(painter, line.translated(0, 37), day(gold.time), 11, 'text_secondary', align=CENTER)
         stamp(painter, QPointF(rect.right()-17, rect.y()+18), gold, 9)
 
@@ -787,6 +799,8 @@ def details(gold):
                       for name, pulls, off in gold.cycle]
     if gold.off:
         found.append((25, line('UP 保底继续累计', color='text')))
+    if gold.least:
+        found.append((25, line(LEAST)))
     return found
 
 
@@ -804,7 +818,7 @@ class Detail(Popover):
         name = Label(gold.name, 'subtitle')
         name.setStyleSheet(f'color: {paint(FIVE).name()}')
         first.addWidget(name, 1)
-        number = Label(f'{gold.pulls} 抽', 'subtitle')
+        number = Label(f'{gold.count} 抽', 'subtitle')
         tone = 'full' if gold.full else gold.tone
         color = 'text' if gold.pool.weapon and not gold.full else DIGITS[tone]
         number.setStyleSheet(f'color: {paint(color).name()}')
@@ -824,6 +838,8 @@ class Detail(Popover):
         if gold.off:
             words.addSpacing(6)
             words.addWidget(Label('UP 保底继续累计'))
+        if gold.least:
+            words.addWidget(Label(LEAST, 'secondary'))
 
 
 class Mark(Painted):

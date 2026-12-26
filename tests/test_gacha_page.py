@@ -81,6 +81,12 @@ class GachaPageTests(unittest.TestCase):
             widget.grab()
         return seen
 
+    def poster_words(self, summary):
+        from src.gacha.poster import Poster
+        with patch.object(Poster, '_say', autospec=True, side_effect=Poster._say) as said:
+            Poster(summary).draw()
+        return [call.args[1] for call in said.call_args_list]
+
     def turn(self, tabs, key):
         """换到分段里的另一格。新界面的是自画的，就真的点那一格。"""
         if not self.NEW:
@@ -140,6 +146,67 @@ class GachaPageTests(unittest.TestCase):
             self.assertEqual(page.what.text(), what)
             self.assertEqual(page.todo.text(), todo)
             self.assertEqual(page.summary.total, len(ROLES))
+
+    def test_a_half_read_pool_is_marked_until_it_is_whole(self):
+        """卡池列表、记录、总览和长图上都写着没读全；只看它时还写着停在第几页、为什么。读全以后这些字就没有了。"""
+        gap = dict(page=23, why='的页码没有认清', least=31, most=35, cut=True)
+        self.store.add('1', WEAPONS)
+        self.store.keep('1', '2001', ROLES[60:], gap)
+        page = self.page()
+        self.settle()
+        self.assertEqual((page.summary.total, page.summary.note), (len(ROLES)-60+len(WEAPONS), '限定角色没读全，先按读到的算'))
+        self.assertIn('没读全，还差 31 到 35 条', self.drawn_words(page.pools))
+        words = self.drawn_words(page.records)
+        self.assertIn('115 抽 · 五星 2 个 · 平均 38 抽出金 · 没读全', words)
+        self.assertEqual([word for word in words if word.endswith('+')], ['36+'])   # 缺口后面的第一个，只多不少
+        self.assertLessEqual({'115 抽 · 2 个五星 · 平均 38 抽出金 · 没读全', '36+'}, set(self.poster_words(page.summary)))
+        page.pools.pick('2001')
+        self.settle()
+        self.assertIn('没读全，还差 31 到 35 条 · 第 23 页的页码没有认清 · 暂存 115 条', self.drawn_words(page.records))
+        rect, gold = page.records._arrange(page.records.width())[1][0][2][-1]
+        self.click(page.records, rect.center())
+        if self.NEW:
+            sheet = page.records.sheets[id(gold)]
+            self.settle(lambda: sheet.grow.x > .99, 2)
+            self.assertIn('更早的没读到，抽数只多不少', self.drawn_words(sheet))
+        else:
+            self.assertIn('更早的没读到，抽数只多不少', self.words(page.records.detail))
+        self.store.add('1', ROLES, '2001')
+        page.pools.pick('')
+        page.reload()
+        self.settle()
+        drawn = self.drawn_words(page.pools)+self.drawn_words(page.records)+self.poster_words(page.summary)
+        self.assertEqual([word for word in drawn if '没读' in word or word.endswith('+')], [])
+
+    def test_only_the_remaining_entries_are_marked_as_staged(self):
+        gap = dict(page=3, why='没有翻过去', least=1, most=5, cut=True)
+        self.store.keep('1', '2001', ROLES[:10], gap)
+        self.store.keep('1', '2001', ROLES[20:30], gap)
+        page = self.page()
+        page.pools.pick('2001')
+        self.settle()
+        self.assertEqual(page.summary.note, '限定角色没读全，分开存的暂不算')
+        self.assertIn('没读全，暂存 20 条 · 第 3 页没有翻过去 · 分 2 段保存，未计入统计', self.drawn_words(page.records))
+        self.store.add('1', ROLES[5:], '2001')
+        page.reload()
+        self.settle()
+        self.assertIn('没读全，暂存 5 条', self.drawn_words(page.pools))
+        self.assertEqual(page.summary.total, len(ROLES)-5)
+
+    def test_a_pool_without_gold_still_shows_its_gap_on_the_poster(self):
+        gap = dict(page=2, why='没有翻过去', least=1, most=5, cut=True)
+        self.store.keep('1', '1001', pulls('1001', [], 5), gap)
+        page = self.page()
+        self.assertIn('常驻角色没读全', page.summary.note)
+        self.assertIn('5 抽 · 0 个五星 · 没读全', self.poster_words(page.summary))
+
+    def test_first_page_problem_stays_visible_after_reopening(self):
+        gap = dict(page=1, why='的页码没有认清', least=0, most=0, cut=True)
+        self.store.keep('1', '1001', [], gap)
+        page = self.page()
+        page.pools.pick('1001')
+        self.settle()
+        self.assertIn('没读全，还差几条不确定 · 第 1 页的页码没有认清', self.drawn_words(page.records))
 
     def test_second_press_cancels(self):
         def importer(store, progress, stop):

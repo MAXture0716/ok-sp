@@ -179,6 +179,8 @@ RATIO = ('在游戏里改成 16:9（如 1920×1080）再启动；「高级」里
          '再点一次开始，助手也会帮你改')
 REINSTALL = '完整解压或修复安装后重启助手'
 IMPORT_AGAIN = '回到大世界，再点「一键导入」'
+IMPORT_LATER = '过几分钟再点「一键导入」，助手会从第一页重读'
+IMPORT_SAME = '再点「一键导入」可从第一页重读。如果还停在这里，可把提示和遮住 UID 的本页截图发到交流群'
 
 
 @dataclass(frozen=True)
@@ -530,9 +532,12 @@ KNOWN = tuple((re.compile(pattern, re.S), kind, reason, action) for pattern, kin
     (r'主菜单里没找到「破幕」|破幕页上没找到「破幕记录」图标|破幕记录里没有(?:读出 UID|认出正在看的卡池)', _U, None, IMPORT_AGAIN),
     (r'没有打开(?:破幕页|破幕记录|卡池列表)|没有退回破幕页|主菜单没有翻回第一页|没有换到要读的卡池|导入后没有回到大世界', _O, None, IMPORT_AGAIN),
     (r'破幕记录中途关掉了', _S, None, IMPORT_AGAIN),
-    (r'游戏一直提示「网络繁忙」：停在「.{1,8}」第 \d+ 页', _S, None, '过几分钟再点「一键导入」'),
-    (r'有卡池没有读出来：(?:「.{1,8}」第 1 页(?:没有显示出来)；?)+', Kind.PARTIAL, None, '还没抽过的卡池不用管；抽过的，再点一次「一键导入」'),
-    (r'有卡池没有读出来：.+', Kind.PARTIAL, None, IMPORT_AGAIN),
+    (r'游戏一直提示「网络繁忙」：.+', _S, None, '过几分钟再点「一键导入」'),
+    (r'有卡池没有读出来：(?:「.{1,8}」（.{1,8}）第 1 页(?:没有显示出来)；?)+', Kind.PARTIAL, None,
+     '还没抽过的卡池不用管；抽过的，再点一次「一键导入」'),
+    (r'有卡池没有读(?:出来|全)：(?:「[^；]+）第 \d+ 页(?:的[^，；]+没有认清|有一次十连只看到 \d+ 条|有 \d+ 条在同一秒)[^；]*；?)+',
+     Kind.PARTIAL, None, IMPORT_SAME),
+    (r'有卡池没有读(?:出来|全)：.+', Kind.PARTIAL, None, IMPORT_LATER),
     (r'破幕记录里的 UID 前后不一致', _C, None, IMPORT_AGAIN),
     # 历练
     (r'(?:读到余额|预计余额（未核实）|.{0,20}余额.{0,10}) ?\d+，扣除本场 \d+ 后低于预留 \d+，.+', Kind.FINISHED, None, LESS_RESERVE),

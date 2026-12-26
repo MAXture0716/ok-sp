@@ -327,11 +327,12 @@ class GachaPage(QWidget):
     def _show(self):
         try:
             pulls, saved = self.store.load(self.uid) if self.uid else ([], 0)
+            partial = self.store.partial(self.uid) if self.uid else {}
         except GachaError as error:
-            pulls, saved = [], 0
+            pulls, saved, partial = [], 0, {}
             self._tell(error.problem)
         self.saved = saved
-        self.summary = summary = summarize(pulls)
+        self.summary = summary = summarize(pulls, partial)
         some = bool(self.uid)
         for widget in (*self.tools, self.hero, self.body):
             widget.setVisible(some)
