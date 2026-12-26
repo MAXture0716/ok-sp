@@ -35,6 +35,7 @@ _OPERATIONS = {
     'training': {('training_reward', 'single', 'training_confirm'), ('training_reward', 'double', 'training_confirm'),
                  ('training_restart', 'result', 'training_retry'), ('energy_potion', 'amount', 'energy_confirm')},
     'hotel': {('hotel_reward', 'result', '单倍领取'), ('hotel_reward', 'result', '双倍领取')},
+    'hotel_perks': {('activate', '会员特权', '激活')},
     'riding': {('riding_reward', 'result', 'riding_claim')},
     'street': {('street_reward', 'result', 'street_claim')},
     'vine': {('vine_reward', 'result', 'vine_claim')},

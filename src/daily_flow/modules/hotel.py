@@ -18,6 +18,7 @@ from src.daily_flow.modules import (
     hotel_entry,
     hotel_fight,
     hotel_free,
+    hotel_perks,
     hotel_reward,
     hotel_roster,
     hotel_team,
@@ -175,6 +176,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
 
     run = HotelProgress()
     receipt = receipt or HotelRound()
+    check_perks = not receipt.perks_failed and task.config.get(hotel_perks.CFG_PERKS, True) is True
     prepared = authorized = registered = roster_registered = False
     check_in = None  # 点过的那个登记或续订按钮
     expected = hotel_difficulty.target(task.config, None)
@@ -1275,6 +1277,19 @@ def run_hotel(task, native, lease, journal, receipt=None):
         guard()
         if by_hand:  # 开打了或弹出了能处理的页面，玩家也松了手：不再等
             go_on()
+
+        if check_perks and is_real_frame(current):
+            in_lobby = label in hotel_entry.OPEN_LEVEL
+            # 退房后也可能直接落在登记页。只从同一层级的空房登记页返回，不碰续订。
+            back = receipt.between_rounds and label_stage == 7 and hotel_free._difficulty(current, task) == chosen
+            if in_lobby or back:
+                check_perks = False
+            if back or in_lobby and hotel_perks.dot(current) is not False:
+                card_teleporting = wagon_entering = False
+                receipt.perks_failed = not hotel_perks.allocate(
+                    task, native, journal, current, lambda: sample()[0], guard, chosen if back else None)
+                changed = monotonic()
+                continue  # 回到大厅重新核对层级，不能沿用加点前的画面
 
         if target == 'combat':
             if not prepared:

@@ -19,8 +19,12 @@ HEADER = (100, 29, 297, 98)
 
 
 def _button(frame):
-    """右上角金色按钮。叉号的四瓣在中间，回箭头的弯在右边、长横在下边。"""
     mask = cv2.inRange(frame[30:90, 1815:1875, :3], (75, 150, 185), (255, 255, 255))
+    return button_shape(mask)
+
+
+def button_shape(mask):
+    """右上角金色按钮。叉号的四瓣在中间，回箭头的弯在右边、长横在下边。"""
     parts = (mask > 0).reshape(4, 15, 4, 15).sum(axis=(1, 3))
     if parts[1:3, 1:3].min() > 40 and parts[2, 3] < 25 and parts[3, 1:3].sum() < 40:
         return 'close'
@@ -43,11 +47,15 @@ def _dot(frame, x, y):
         return True
 
 
-def lobby(frame, task):
+def is_lobby(frame, task):
     # 每周报酬浮层后面也能读到大厅文字，标题必须仍然明亮。
-    if (_button(frame) != 'close' or (frame[29:98, 100:297, :3].min(axis=2) > 160).sum() < 200
-            or hotel_entry.HOTEL not in _text(frame, task, HEADER)
-            or (hotel_entry.entry_action(frame, task, None) or [None])[0] not in hotel_entry.OPEN_LEVEL):
+    return (_button(frame) == 'close' and (frame[29:98, 100:297, :3].min(axis=2) > 160).sum() >= 200
+            and hotel_entry.HOTEL in _text(frame, task, HEADER)
+            and (hotel_entry.entry_action(frame, task, None) or [None])[0] in hotel_entry.OPEN_LEVEL)
+
+
+def lobby(frame, task):
+    if not is_lobby(frame, task):
         return None
     dots = {WEEKLY: _dot(frame, 177, 290), POINTS: _dot(frame, 137, 395)}
     return dots if None not in dots.values() else None

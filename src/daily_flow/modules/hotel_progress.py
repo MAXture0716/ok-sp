@@ -13,6 +13,8 @@ class HotelRound:
     short: str = ''                              # 精力不够、放弃了宝箱的说明；这一局不算按设置完成
     left: bool = False                           # 退出结算后已回到旅馆页面或大世界
     collect_free: bool = False
+    between_rounds: bool = False
+    perks_failed: bool = False  # 加点没认准，本次启动的后几轮也跳过
 
     @property
     def complete(self):
