@@ -27,6 +27,8 @@ def create_app(config, close=None):
     install_template_scale()
     from src.ocr_button import install as install_ocr_button
     install_ocr_button()
+    from src.log_export import install as install_log_export
+    install_log_export()
     config['global_configs'] = [look.option(), ConfigOption(
         '高级', default={'红藤重新识别次数': 3, '红藤重试次数': 3, '红藤重试间隔（秒）': 2, '日志小窗': False,
                        '分辨率不对时自动改': True, 'F10 快捷开关常驻战斗': False, '失焦自动抢回焦点': False,
