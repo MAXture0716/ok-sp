@@ -5,7 +5,9 @@ from types import ModuleType, SimpleNamespace
 from threading import Event
 from unittest.mock import Mock, patch
 
-from src.daily_flow import consumption_plan as cp
+from src.daily_flow import consumption_plan as cp, daily_order
+from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
+from src.daily_flow.report import DailyReport
 from src.daily_flow.modules import weekly_review, weekly_review_runner
 from tests.test_daily_flow_estate import load_task
 
@@ -155,6 +157,45 @@ class DailyUnifiedWeeklyWiringTests(unittest.TestCase):
         migrate(raw, config)
         self.assertEqual(config[cp.WEEK_MODE_KEY], cp.MODE_COUNT)
         self.assertNotIn(cp.LEGACY_WEEK_MODE_KEY, config)
+
+
+class WeeklyBuildSkipOrderTests(unittest.TestCase):
+    """构建阶段跳过的历练/周本必须按各自的实际顺序写进报告。"""
+
+    def setUp(self):
+        self.task, _ = load_task()
+        self.config = self.task.config
+        self.config.update({'自动重案回顾': True, '自动历练': True,
+                            cp.TRAIN_MODE_KEY: cp.MODE_ALL, '允许消耗精力领奖': False})
+        self.task.build_modules()
+        self.assertEqual([skip.module_id for skip in self.task._build_skips], ['training', 'weekly_review'])
+        self.insert_skips = self.task.__class__.__init__.__globals__['_insert_build_skips']
+
+    def report_order(self, *, shown, order=None):
+        report = DailyReport.create()
+        report.modules = [
+            ModuleResult('mail', ModuleStatus.COMPLETED, '邮件', EvidenceLevel.LIVE_PARTIAL),
+            ModuleResult('gift', ModuleStatus.COMPLETED, '每日送礼', EvidenceLevel.LIVE_PARTIAL),
+        ]
+        orders = {'mail': daily_order.place('邮件', self.config, 30),
+                  'gift': daily_order.place('每日送礼', self.config, 38)}
+        with patch.object(daily_order, 'shown', shown):
+            if order is not None:
+                daily_order.save(self.config, order)
+                orders = {'mail': daily_order.place('邮件', self.config, 30),
+                          'gift': daily_order.place('每日送礼', self.config, 38)}
+            self.insert_skips(report, self.task._build_skips, self.config, orders)
+        return [module.module_id for module in report.modules]
+
+    def test_both_default_build_skips_follow_the_original_weekly_before_training_order(self):
+        self.assertEqual(self.report_order(shown=False), ['mail', 'weekly_review', 'training', 'gift'])
+
+    def test_training_before_weekly_in_saved_order_places_each_skip_at_its_own_position(self):
+        wanted = [key for key in daily_order.DEFAULT if key not in ('自动历练', '自动重案回顾')]
+        index = wanted.index('邮件') + 1
+        wanted[index:index] = ['自动历练', '自动重案回顾']
+        self.assertEqual(self.report_order(shown=True, order=wanted),
+                         ['mail', 'training', 'weekly_review', 'gift'])
 
 
 class WeeklyReviewTaskEntryTests(unittest.TestCase):

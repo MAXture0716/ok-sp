@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from src.daily_flow import consumption_plan as consumption
+from src.daily_flow import consumption_plan as consumption, reward_budget
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.modules import weekly_review_runner
 from src.daily_flow.modules.weekly_review import WeeklyLedger
@@ -46,6 +46,7 @@ class WeeklyPlanModule:
             return self._result(ModuleStatus.NOT_AUTHORIZED, problem)
         actions = verified = completed = 0
         notes = []
+        budget_note = None
         for dungeon, count in self.entries:
             for _index in range(count):
                 # 每场开战前重新核对授权与清单：设置被关闭或改动就立即停手。
@@ -54,6 +55,15 @@ class WeeklyPlanModule:
                     status = ModuleStatus.PARTIAL if completed else ModuleStatus.NOT_AUTHORIZED
                     return self._result(status, '\n'.join([*notes, problem]),
                                         actions=actions, verified=verified)
+                # 共享预算在结算页才拦住的话，这一场已经白打且只能按未确认硬停。
+                # 用最近一笔核验余额与账面剩余逐场预检；额度已尽或按已知余额
+                # 已低于预留时，这是可预见的计划边界，不再进入下一场。
+                shared = reward_budget.shared_resource(task, 'energy')
+                budget_stop = shared.cannot_start(weekly_review_runner.CLAIM_COST) if shared is not None else ''
+                if budget_stop:
+                    budget_note = (f'共享精力预算不允许再领一场（{budget_stop}），'
+                                   '未进入下一场；按已核验场次收尾。')
+                    break
                 single = weekly_review_runner.WeeklyReviewModule(
                     self.ledger, dungeon=dungeon, claim_allowed=True)
                 result = single.run(task, lease, gateway, keep_menu=keep_menu)
@@ -69,6 +79,10 @@ class WeeklyPlanModule:
                                         actions=actions, verified=verified)
                 completed += 1
                 notes.append(f'第 {completed} 场 · {dungeon}：{result.note}')
+            if budget_note:
+                break
+        if budget_note:
+            notes.append(budget_note)
         planned = sum(count for _, count in self.entries)
         if completed == 0:
             if notes and any('本周' in note and ('用尽' in note or '为 0' in note) for note in notes):

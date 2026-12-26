@@ -2,7 +2,7 @@
 import unittest
 from types import SimpleNamespace
 
-from src.daily_flow import consumption_plan as cp
+from src.daily_flow import consumption_plan as cp, reward_budget
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.modules import weekly_plan_runner as wpr
 from src.daily_flow.modules import weekly_review
@@ -33,7 +33,7 @@ class FakeSingle:
     def run(self, task, lease, gateway, *, keep_menu=False):
         outcome = FakeSingle.script.pop(0)
         if callable(outcome):
-            outcome(task)
+            outcome = outcome(task) or outcome
         return outcome
 
 
@@ -52,6 +52,49 @@ class WeeklyPlanModuleTests(unittest.TestCase):
     def run_module(self, entries=((D0, 2), (D1, 1))):
         module = wpr.WeeklyPlanModule(entries, ledger=self.ledger)
         return module.run(self.task, object(), object())
+
+    def use_shared_budget(self, *, limit, reserve=0):
+        self.task.config.update({reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: limit,
+                                 reward_budget.ENERGY_RESERVE: reserve})
+        self.task.shared_budget = reward_budget.SharedBudget.start(self.task.config)
+        return self.task.shared_budget.energy
+
+    def test_budget_remaining_after_two_claims_finishes_before_third_battle(self):
+        self.task.config = config(3, 0)
+        self.use_shared_budget(limit=120)
+        balances = iter((180, 120, 60))
+
+        def completed_claim(task):
+            before = next(balances)
+            after = before - 60
+            energy = task.shared_budget.energy
+            token = f'claim-{before}'
+            self.assertTrue(energy.begin(token, 60, balance=before, authorized=60))
+            self.assertTrue(energy.confirm(token, balance=after, verified=True))
+            return result(ModuleStatus.COMPLETED)
+
+        FakeSingle.script = [completed_claim] * 3
+        done = self.run_module(entries=((D0, 3),))
+        self.assertIs(done.status, ModuleStatus.COMPLETED)
+        self.assertEqual(len(FakeSingle.calls), 2)
+        self.assertEqual((done.actions, done.verified_actions, done.returned_home), (2, 2, True))
+        self.assertIn('共享精力预算不允许再领一场（共享额度剩余 0，不足 60）', done.note)
+        self.assertEqual((self.task.shared_budget.energy.spent, self.task.shared_budget.energy.remaining), (120, 0))
+        self.assertIsNone(self.task.shared_budget.energy.pending)
+        self.assertFalse(self.task.shared_budget.locked)
+
+    def test_zero_balance_after_prior_task_skips_before_first_weekly_battle(self):
+        self.task.config = config(1, 0)
+        energy = self.use_shared_budget(limit=120)
+        self.assertTrue(energy.begin('training-before', 60, balance=60, authorized=60))
+        self.assertTrue(energy.confirm('training-before', balance=0, verified=True))
+        FakeSingle.script = [lambda _: self.fail('预算为零时不应进入周本')]
+        done = self.run_module(entries=((D0, 1),))
+        self.assertIs(done.status, ModuleStatus.SKIPPED_NO_WORK)
+        self.assertEqual(FakeSingle.calls, [])
+        self.assertEqual((done.actions, done.verified_actions, done.returned_home), (0, 0, True))
+        self.assertIn('共享精力预算不允许再领一场（余额 0 扣除 60 后低于预留 0）', done.note)
+        self.assertFalse(self.task.shared_budget.locked)
 
     def test_runs_entries_in_order_sharing_ledger_and_granting_claim(self):
         FakeSingle.script = [result(ModuleStatus.COMPLETED)] * 3

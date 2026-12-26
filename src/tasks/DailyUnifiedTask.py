@@ -33,6 +33,19 @@ TIMEOUT = '总超时（秒）'
 WEEKLY_TOGGLE = '自动重案回顾'
 
 
+def _insert_build_skips(report, skippeds, config, orders):
+    """把未启动的历练/周本按各自模块的实际先后补进报告。"""
+    for skipped in skippeds:
+        key, default = (
+            (daily_order.MODULES[skipped.module_id], weekly_plan_runner.WeeklyPlanModule.order)
+            if skipped.module_id == weekly_plan_runner.WeeklyPlanModule.module_id
+            else (training_run.training_options.AUTO, DailyTraining.order))
+        order = daily_order.place(key, config, default)
+        # 后续补项（如周本排在历练前）也必须看得见已经插入的跳过项。
+        orders[skipped.module_id] = order
+        insert_skipped(report, skipped, order, orders)
+
+
 def migrate_config(raw, config):
     """迁移旧版历练设置并补上新消耗计划；原有预算、倍率、预留与明确授权保留，只收紧不放宽。
 
@@ -405,9 +418,7 @@ class DailyUnifiedTask(BaseSPTask):
             report = orchestrator.run()
             last_report = report
             orders = {module.module_id: getattr(module, 'order', 0) for module in modules}
-            for skipped in getattr(self, '_build_skips', ()):
-                order = daily_order.place(training_run.training_options.AUTO, config, DailyTraining.order)
-                insert_skipped(report, skipped, order, orders)
+            _insert_build_skips(report, getattr(self, '_build_skips', ()), config, orders)
             recorder.on_progress(report)
             more = extras.chosen(config)
             if more and extras.run(self, report, more):
