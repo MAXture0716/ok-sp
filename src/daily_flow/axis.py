@@ -255,12 +255,13 @@ class Track:
 class Store:
     """configs/axes 里的轴，一条一个文本文件；另记正在用哪一条。"""
     USING = '正在使用.txt'
+    LONGEST = 40  # 文件名只取名字的前这么多字
 
     def __init__(self, folder=FOLDER):
         self.folder = Path(folder)
 
     def _file(self, name):
-        return self.folder/(re.sub(r'[\\/:*?"<>|\r\n\t]', '_', name).strip(' .')[:40] + '.axis')
+        return self.folder/(re.sub(r'[\\/:*?"<>|\r\n\t]', '_', name).strip(' .')[:self.LONGEST] + '.axis')
 
     def names(self):
         return sorted(p.stem for p in self.folder.glob('*.axis')) if self.folder.is_dir() else []
@@ -270,10 +271,14 @@ class Store:
         return replace(parse(self._file(name).read_text('utf-8'), draft=draft), name=name)
 
     def free(self, name):
-        """不和已有的重名。"""
+        """不和已有的重名，按实际存成的文件名比较。
+
+        文件名只取前 LONGEST 个字：名字太长时先截短，给序号留出位置，序号才不会被截掉。
+        否则一直撞上同一个文件，永远找不到空名字（#431）。"""
         names, n, found = {v.casefold() for v in self.names()}, 2, name
         while self._file(found).stem.casefold() in names:
-            found, n = f'{name} {n}', n+1
+            mark = f' {n}'
+            found, n = name[:self.LONGEST-len(mark)] + mark, n+1
         return found
 
     def save(self, axis):

@@ -257,7 +257,8 @@ class Client:
     def supports_preview(self, item):
         return item.kind != 'plugin' and (item.kind, item.schema) in self.previews
 
-    def preview(self, item):
+    def data(self, item):
+        """下载并核对数据作品的外层格式，返回其中的 data。只做校验，不调用任何处理函数。"""
         if not self.supports_preview(item):
             raise ValueError('不支持该作品类型或格式版本')
         if item.size > ws.LIMIT:
@@ -268,7 +269,11 @@ class Client:
                 or doc['kind'] != item.kind or type(doc['schema']) is not int or doc['schema'] != item.schema
                 or not isinstance(doc['data'], dict)):
             raise ValueError('数据格式与目录不一致')
-        text = self.previews[item.kind, item.schema](doc['data'])
+        return doc['data']
+
+    def preview(self, item):
+        payload = self.data(item)  # 先校验：不支持的类型在这里报错，不会去查处理函数
+        text = self.previews[item.kind, item.schema](payload)
         if not isinstance(text, str) or not text.strip() or len(text) > 32768:
             raise ValueError('预览内容无效')
         return text

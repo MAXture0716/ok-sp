@@ -389,6 +389,12 @@ def build_page(store=None, parent=None):
             return card
 
         # 数据 --------------------------------------------------------------
+        def showEvent(self, event):
+            super().showEvent(event)
+            # 工坊另存的轴直接写进同一个目录。回到这页时补进列表，正在用的那条不变（#378）。
+            if [self.names.itemText(i) for i in range(self.names.count())] != self.store.names():
+                self.reload()
+
         def reload(self):
             names = self.store.names()
             self._loading = True

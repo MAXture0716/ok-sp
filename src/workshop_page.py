@@ -2,11 +2,50 @@
 from pathlib import Path
 from time import monotonic
 
-from src import workshop
+from src import workshop, workshop_axis
 from src.workshop_cloud import Client, Work
 
 TITLE = '创意工坊'
 STATUS = {'published': '已发布', 'pending': '待审核', 'rejected': '已退回', 'withdrawn': '已下架'}
+# 桌面端认得的纯数据格式（#387、#378）。只在这里登记，不按投稿内容找处理函数。
+AXIS = (workshop_axis.KIND, workshop_axis.SCHEMA)
+PREVIEWS = {AXIS: workshop_axis.preview}
+# 能另存的格式：(按钮文字, 另存函数, 存好后的提示)。另存函数只收校验过外层的 data，返回存下的名字。
+SAVERS = {AXIS: ('另存到打轴', workshop_axis.save, '已另存为「{}」，到「打轴」里选用。正在使用的轴没有改动。')}
+# 数据作品下载、校验失败时给玩家看的原因。只用固定说法，不回显投稿里的文字（#378）。
+CHANGED = '下载到的内容和工坊登记的不一致，可能在传输中被改动，已拒绝。'
+UNAVAILABLE = '这个版本现在不能下载，可能还没发布、已下架或需要升级助手。'
+MISSING = '工坊没有返回这件作品，请刷新目录后再试。'
+UNSUPPORTED = '助手暂不支持这种作品格式。'
+MALFORMED = '作品内容不符合格式要求，需要作者更新，已拒绝。'
+OFFLINE = '连不上工坊，请检查网络后再试。'
+UNWRITABLE = '「打轴」的文件夹写不进去，请检查磁盘空间和权限。'
+
+
+def data_problem(error):
+    """把下载和校验时的异常归成一句玩家看得懂的原因。workshop_cloud 和处理函数的校验错误都是 ValueError。"""
+    if not isinstance(error, ValueError):
+        return OFFLINE  # requests 的连接、超时等错误
+    text = str(error)
+    if '摘要' in text or '响应超过限制' in text:
+        return CHANGED
+    if '不可下载' in text:
+        return UNAVAILABLE
+    if '请求未完成' in text:
+        return MISSING
+    if '不支持该作品类型' in text:
+        return UNSUPPORTED
+    return MALFORMED
+
+
+def explained(operation, *, writing=False):
+    """在后台任务里运行，失败时换成固定的原因再抛出：任务框架只把异常文字交给 on_error。
+
+    writing：这一步只写本地文件，系统错误按写不进去说明，不当成网络问题。"""
+    try:
+        return operation()
+    except Exception as error:
+        raise ValueError(UNWRITABLE if writing and isinstance(error, OSError) else data_problem(error)) from None
 
 
 def add_workshop(window):
@@ -25,7 +64,7 @@ def build_page(window, *, online=False, client=None):
     from ok import og
     from ok.core.plugin_staging import pending_plugin_changes
     from ok.core.script_packager import get_ok_import_folder, scan_import_folders
-    from ok.ui.qt.kit import Button, Card, ComboBox, Dialog, Label, icon, theme
+    from ok.ui.qt.kit import Button, Card, ComboBox, Dialog, Label, icon, show_toast, theme
     from src.start_queue import busy
 
     manager = window.plugin_tab
@@ -272,7 +311,7 @@ def build_page(window, *, online=False, client=None):
         def showEvent(self, event):
             nonlocal client
             if client is None:
-                client = Client()
+                client = Client(previews=PREVIEWS)  # 战斗轴等纯数据格式只在这里登记（#378）
             super().showEvent(event)
             if self.state != (installed(), pending_ids()):  # 卡片很费时，装过或删过插件才重搭
                 self.rebuild()
@@ -431,16 +470,42 @@ def build_page(window, *, online=False, client=None):
 
             def show(text):
                 self.working(False, '仅预览，未应用任何设置。')
-                dialog = Dialog(self, item.name, '', ok_text='关闭', scroll_message=True)
+                saver = SAVERS.get((item.kind, item.schema))
+                if saver:
+                    dialog = Dialog(self, item.name, '', ok_text=saver[0], cancel_text='关闭', scroll_message=True)
+                else:
+                    dialog = Dialog(self, item.name, '', ok_text='关闭', scroll_message=True)
+                    dialog.set_cancel_visible(False)
                 dialog.message_label.setTextFormat(Qt.TextFormat.PlainText)
                 dialog.message_label.setText(text)
                 dialog.message_label.setVisible(True)
-                dialog.set_cancel_visible(False)
-                dialog.exec()
+                chosen = dialog.exec()
                 dialog.deleteLater()
+                if saver and chosen:
+                    self.save_data(item, saver)
 
-            manager._start_job(lambda: client.preview(item), show, on_error=lambda _: self.working(
-                False, '无法预览，请检查网络、作品格式和摘要。'), quiet=True)
+            manager._start_job(lambda: explained(lambda: client.preview(item)), show,
+                               on_error=lambda reason: self.failed('无法预览', reason), quiet=True)
+
+        def failed(self, title, reason):
+            """数据作品的预览和另存失败时，状态行留一份，再弹出提示。只写在状态行实测容易看漏（#378）。"""
+            self.working(False, f'{title}：{reason}')
+            show_toast(self, reason, title=title, tone='danger', duration=8000)
+
+        def save_data(self, item, saver):
+            """用户在预览里确认后才另存。重新下载的内容要与目录摘要一致，并再校验一遍；失败时什么都不改。"""
+            if self.running or manager._busy:
+                return self.info.setText('请等待当前操作完成后再另存。')
+            _, save, note = saver
+
+            def store():
+                payload = explained(lambda: client.data(item))
+                return explained(lambda: save(payload), writing=True)
+
+            self.working(True, '正在另存…')
+            manager._start_job(store, lambda name: self.working(False, note.format(name)),
+                               on_error=lambda reason: self.failed('没有另存', reason + '已有的轴没有改动。'),
+                               quiet=True)
 
         def details(self, item):
             cloud = isinstance(item, Work)
