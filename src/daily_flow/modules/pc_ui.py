@@ -5,7 +5,8 @@ from src.daily_flow.modules.reward_types import (
 )
 from src.daily_flow.template_match import Feature, unique_hit
 from src.daily_flow.key_vision import hud_key
-from src.daily_flow.modules import detective
+from src.daily_flow.modules import detective_reader as detective
+from src.daily_flow.modules.pc_page import _red, page
 
 COMMON = ('hud_h', 'hud_j', 'hud_esc', 'hud_alt', 'menu_anchor', 'menu_label',
           'obtained', 'mail_got', 'close_text')
@@ -30,16 +31,6 @@ def templates(mode, *, required_only=False):
         if mode == 'roam':
             keys.extend(('todo_training', 'training_on', 'roam_off'))
     return ['sp_auto_' + k for k in keys]
-
-
-def page(name, targets=(), payload=()):
-    return Snapshot(name, (Target(ESC, None), *targets), payload)
-
-
-def _red(frame, x, y):
-    import cv2
-    return cv2.countNonZero(cv2.inRange(frame[y-13:y+13, x-13:x+13, :3],
-                                        (0, 0, 165), (115, 120, 255))) >= 65
 
 
 def _calendar(frame, hit, opening):
@@ -202,7 +193,7 @@ def read_pc(frame, task, features, mode, *, read_page=None):
             if task is not None:
                 task.info_set('漫游复核', '已选中漫游，等待足迹面板')
             return Snapshot()
-        from src.daily_flow.modules.roam import read_roam
+        from src.daily_flow.modules.roam_reader import read_roam
         return read_roam(frame, task, hit)
     if mode == 'mail' and not (h or tab or j or esc or alt):
         return Snapshot()

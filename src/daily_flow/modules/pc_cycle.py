@@ -6,11 +6,11 @@ from src.daily_flow.modules.reward_types import (
     TRACK, TASKS, READY, DONE, FlowError, PRESEND_REJECTED, UnstableEvidence,
 )
 from src.daily_flow.window_retry import INTERRUPTIONS
-from src.daily_flow.modules.detective import verified as pass_verified, weekly_refused
+from src.daily_flow.modules.detective_reader import verified as pass_verified, weekly_refused
 from src.daily_flow.modules.pass_xp import WEEKLY_FULL, WEEKLY_LIMIT
 from src.daily_flow.modules import roam_paging
-from src.daily_flow.modules.roam import Arrival, ReceiptWatch, recheck_reason, receipt_same
-from src.daily_flow.modules.signin import readable, recheck, template_loaded, unread_note
+from src.daily_flow.modules.roam_reader import Arrival, ReceiptWatch, recheck_reason, receipt_same
+from src.daily_flow.modules.signin_reader import readable, recheck, template_loaded, unread_note
 
 
 _RETREAT = {
