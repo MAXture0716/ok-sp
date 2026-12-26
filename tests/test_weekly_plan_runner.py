@@ -113,7 +113,7 @@ class WeeklyPlanModuleTests(unittest.TestCase):
             FakeSingle.run = saved
         self.assertIs(done.status, ModuleStatus.PARTIAL)
         self.assertEqual(len(FakeSingle.calls), 1)
-        self.assertIn('尚未选择周本', done.note)
+        self.assertIn('尚未选择重案回顾', done.note)
         self.assertIn('已核验领奖并回到大世界 1 场', done.note) if '已核验' in done.note else None
 
     def test_invalid_or_mismatched_plan_is_not_authorized_before_constructing_runner(self):
@@ -128,8 +128,9 @@ class WeeklyPlanModuleTests(unittest.TestCase):
 
     def test_assemble_switch_is_left_to_single_runner_and_does_not_expand_authorization(self):
         self.task.config[wpr.weekly_review_runner.ASSEMBLE_KEY] = True
+        assemble_key = wpr.weekly_review_runner.ASSEMBLE_KEY
         FakeSingle.script = [result(ModuleStatus.NOT_IMPLEMENTED, actions=0, verified=0,
-                                    note='「周本自动一键装配」尚未实机验证')]
+                                    note=f'「{assemble_key}」尚未实机验证')]
         done = self.run_module()
         self.assertIs(done.status, ModuleStatus.NOT_IMPLEMENTED)
         self.assertEqual(len(FakeSingle.calls), 1)

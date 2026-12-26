@@ -44,10 +44,11 @@ class CoreTests(unittest.TestCase):
                                                    ['src.tasks.AssistTask', 'AxisTask'],
                                                    ['src.tasks.AssistTask', 'StoryAssist'],
                                                    ['src.tasks.AssistTask', 'TravelAssist']])
-        # #142：普通手动任务只有八项，按首屏顺序；独立地产入口已移除。最后一项由「抽卡总结」页启动，不在列表里。
+        # #142：普通手动任务按首屏顺序；独立地产入口已移除。最后一项由「抽卡总结」页启动，不在列表里。
         self.assertEqual(config['onetime_tasks'], [
             ['src.tasks.DailyUnifiedTask', 'DailyUnifiedTask'],
             ['src.tasks.CombatTask', 'CombatTask'],
+            ['src.tasks.WeeklyReviewTask', 'WeeklyReviewTask'],
             ['src.tasks.TrainingTask', 'TrainingTask'],
             ['src.tasks.ActivityTask', 'CoffeeTask'],
             ['src.tasks.ActivityTask', 'CoffeeIdleTask'],

@@ -6,6 +6,7 @@ from threading import Event
 from unittest.mock import Mock
 
 from src.daily_flow import consumption_plan as cp
+from src.daily_flow.modules import weekly_review, weekly_review_runner
 from tests.test_daily_flow_estate import load_task
 
 
@@ -35,6 +36,10 @@ def _load_weekly_review_task_class():
     names = ('ok', 'ok.ui.qt.kit', 'ok.task.exceptions', 'src.tasks.DailyUnifiedTask',
              'src.tasks.WeeklyReviewTask', 'src.tasks.BaseSPTask')
     saved = {name: sys.modules.get(name) for name in names}
+    import src.tasks as tasks_package
+    children = ('DailyUnifiedTask', 'WeeklyReviewTask', 'BaseSPTask')
+    saved_children = {name: (name in vars(tasks_package), getattr(tasks_package, name, None))
+                      for name in children}
     try:
         sys.modules.update({'ok': ok, 'ok.ui.qt.kit': kit, 'ok.task.exceptions': errors})
         for name in names[3:]:
@@ -50,6 +55,11 @@ def _load_weekly_review_task_class():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = value
+        for name, (existed, value) in saved_children.items():
+            if existed:
+                setattr(tasks_package, name, value)
+            elif name in vars(tasks_package):
+                delattr(tasks_package, name)
 
 
 class DailyUnifiedWeeklyWiringTests(unittest.TestCase):
@@ -65,9 +75,9 @@ class DailyUnifiedWeeklyWiringTests(unittest.TestCase):
         self.assertEqual(defaults[cp.WEEK_MODE_KEY], cp.MODE_NONE)
         self.assertEqual([defaults[key] for key in cp.WEEK_COUNT_KEYS.values()], [0, 0])
         self.assertEqual(defaults['重案回顾阶段'], '最高已解锁')
-        self.assertIs(defaults['周本自动一键装配'], False)
-        self.assertIn('周本耗尽记录', self.task.advanced_keys)
-        self.assertNotIn('周本耗尽记录', defaults)
+        self.assertIs(defaults[weekly_review_runner.ASSEMBLE_KEY], False)
+        self.assertIn(weekly_review.LEDGER_UI_KEY, self.task.advanced_keys)
+        self.assertNotIn(weekly_review.LEDGER_UI_KEY, defaults)
         self.assertNotIn(cp.WEEK_MODE_KEY, self.task.advanced_keys)
 
     def test_disabled_weekly_never_adds_a_module(self):
@@ -119,6 +129,33 @@ class DailyUnifiedWeeklyWiringTests(unittest.TestCase):
         self.assertEqual(config[cp.WEEK_MODE_KEY], cp.MODE_COUNT)
         self.assertEqual([config[self.D0 + '次数'], config[self.D1 + '次数']], [2, 1])
 
+    def test_renamed_public_weekly_keys_keep_saved_values_and_drop_old_keys(self):
+        migrate = self.task.__class__.__init__.__globals__['migrate_config']
+        raw = {
+            cp.LEGACY_WEEK_MODE_KEY: cp.MODE_COUNT,
+            self.D0 + '次数': 2, self.D1 + '次数': 1,
+            weekly_review_runner.LEGACY_ASSEMBLE_KEY: True,
+            weekly_review.LEGACY_LEDGER_UI_KEY: '旧按钮项',
+            cp.LEGACY_WEEK_PREVIEW_KEY: True,
+        }
+        config = {**self.task.default_config, **raw}
+        notes = migrate(raw, config)
+        self.assertEqual(config[cp.WEEK_MODE_KEY], cp.MODE_COUNT)
+        self.assertIs(config[weekly_review_runner.ASSEMBLE_KEY], True)
+        self.assertEqual([config[self.D0 + '次数'], config[self.D1 + '次数']], [2, 1])
+        for old in (cp.LEGACY_WEEK_MODE_KEY, weekly_review_runner.LEGACY_ASSEMBLE_KEY,
+                    weekly_review.LEGACY_LEDGER_UI_KEY, cp.LEGACY_WEEK_PREVIEW_KEY):
+            self.assertNotIn(old, raw)
+            self.assertNotIn(old, config)
+        self.assertTrue(any('重案回顾精力消耗' in note for note in notes))
+
+        raw = {cp.LEGACY_WEEK_MODE_KEY: cp.MODE_ALL, cp.WEEK_MODE_KEY: cp.MODE_COUNT,
+               self.D0 + '次数': 1, self.D1 + '次数': 0}
+        config = {**self.task.default_config, **raw}
+        migrate(raw, config)
+        self.assertEqual(config[cp.WEEK_MODE_KEY], cp.MODE_COUNT)
+        self.assertNotIn(cp.LEGACY_WEEK_MODE_KEY, config)
+
 
 class WeeklyReviewTaskEntryTests(unittest.TestCase):
     D0, D1 = '永恒与瞬息', '告别与焚毁'
@@ -133,7 +170,7 @@ class WeeklyReviewTaskEntryTests(unittest.TestCase):
         self.assertEqual(defaults[cp.WEEK_MODE_KEY], cp.MODE_NONE)
         self.assertEqual([defaults[key] for key in cp.WEEK_COUNT_KEYS.values()], [0, 0])
         self.assertEqual(defaults['重案回顾阶段'], '最高已解锁')
-        self.assertEqual(self.task.advanced_keys, ('保存执行报告', '总超时（秒）', '周本耗尽记录'))
+        self.assertEqual(self.task.advanced_keys, ('保存执行报告', '总超时（秒）', weekly_review.LEDGER_UI_KEY))
         self.assertEqual(self.task.icon, 'scan')
         self.assertEqual(self.task.name, '自动重案回顾')
         self.assertEqual(self.task.config_type['重案回顾阶段']['options'],
@@ -165,7 +202,7 @@ class WeeklyReviewTaskEntryTests(unittest.TestCase):
         from src.daily_flow.modules.weekly_review_runner import WeeklyReviewModule
 
         self.task.config.update({cp.WEEK_MODE_KEY: cp.MODE_COUNT, self.D0 + '次数': 1,
-                                 '周本自动一键装配': True})
+                                 weekly_review_runner.ASSEMBLE_KEY: True})
         self.assertEqual([m.module_id for m in self.task.build_modules()], ['weekly_review'])
         self.assertIsNone(cp.execution_reason_for_weekly(self.task.config))
 
@@ -181,7 +218,7 @@ class WeeklyReviewTaskEntryTests(unittest.TestCase):
         self.assertIn('尚未实机验证', result.note)
         self.assertIn('未发送输入', result.note)
 
-        self.task.config['周本自动一键装配'] = 'yes'
+        self.task.config[weekly_review_runner.ASSEMBLE_KEY] = 'yes'
         result = module.run(task, _MustNotBeTouched(), _MustNotBeTouched())
         self.assertEqual(result.status, ModuleStatus.NOT_AUTHORIZED)
         self.assertEqual(result.actions, 0)

@@ -126,8 +126,8 @@ def configure_weekly(task):
         'type': 'button', 'buttons': weekly_preview_buttons(task), 'hidden': True}
     if hasattr(task, 'config_description'):
         task.config_description.update({
-            cp.WEEK_MODE_KEY: f'每周最多 {cp.WEEKLY_MAX_COUNT} 次，两项合计不能超过；填 0 表示不打对应周本。',
-            **{key: f'每场60精力；0=不打，两项合计最多{cp.WEEKLY_MAX_COUNT}次，仍受周本次数与余额限制。'
+            cp.WEEK_MODE_KEY: f'每周最多 {cp.WEEKLY_MAX_COUNT} 次，两项合计不能超过；填 0 表示不打对应重案回顾副本。',
+            **{key: f'每场60精力；0=不打，两项合计最多{cp.WEEKLY_MAX_COUNT}次，仍受重案回顾次数与余额限制。'
                for key in cp.WEEK_COUNT_KEYS.values()},
         })
     return task
@@ -135,7 +135,7 @@ def configure_weekly(task):
 
 def weekly_preview_buttons(task):
     return [{'text': '试算', 'callback': lambda *_: _show_plan(cp.weekly_plan(task.config),
-                                                               '周本精力消耗试算')}]
+                                                               '重案回顾精力消耗试算')}]
 
 
 def _show_plan(plan, title):

@@ -16,7 +16,8 @@ GROUP = '重案回顾'
 # v0.34 的历练目录只保留「永恒与瞬息」，但实测周本页仍有两张副本卡；周本独立维护。
 DUNGEONS = ('永恒与瞬息', '告别与焚毁')
 COUNT_PATTERN = re.compile(r'本周可收取奖励次数[:：]?(\d+)[/／](\d+)')
-LEDGER_UI_KEY = '周本耗尽记录'
+LEDGER_UI_KEY = '重案回顾耗尽记录'
+LEGACY_LEDGER_UI_KEY = '周本耗尽记录'
 
 
 @dataclass(frozen=True)
@@ -157,7 +158,7 @@ class WeeklyLedger:
             rows.append(f"{dungeon} · {entry.get('stage', '未知阶段')}：已记录用尽"
                         f"（0/{entry.get('limit', '?')}）")
         if not rows:
-            return f'{current_week} 暂无本周周本耗尽缓存。'
+            return f'{current_week} 暂无本周重案回顾耗尽缓存。'
         return f'{current_week} 本周已记录用尽：\n' + '\n'.join(rows) + '\n\n仅代表本机记录，不是游戏实际次数。'
 
     def clear_current_week(self, *, now=None):

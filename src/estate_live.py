@@ -654,6 +654,7 @@ class LiveInput(PynputInteraction):
         if win32gui.WindowFromPoint(win32gui.ClientToScreen(self.target, (x+units, y))) != self.target:
             raise RuntimeError('转向落点被其他窗口遮挡，未调整视角')
 
+    @one_action
     def weekly_scan_turn(self, guard, units=600):
         """周本战后转动视角：真正连续按住右键，每 6ms 发 20 单位。
 
@@ -694,6 +695,7 @@ class LiveInput(PynputInteraction):
         time.sleep(.12)
         return 'turned'
 
+    @one_action
     def weekly_scan_for_glow(self, guard, observe, *, max_units=WEEKLY_SCAN_MAX_UNITS):
         """原地连续转一整圈找白光；取帧/识别在调用线程，鼠标在独立线程同步连续走。
 
@@ -765,6 +767,7 @@ class LiveInput(PynputInteraction):
             raise observer_error
         return point
 
+    @one_action
     def weekly_look_up(self, guard):
         """周本战后稍抬视角：两次共约 1400 像素；仍能看见地板和屋顶缺口，不把镜头抬到只见天花板。"""
         if not supported_size(self.size):
@@ -980,6 +983,7 @@ class LiveInput(PynputInteraction):
             raise RuntimeError('不支持的操作')
         LiveInput._guarded_activity_keys(self, keys, seconds, guard, release_when)
 
+    @one_action
     def activity_tap_during_hold(self, key, guard, *, down_time=.06):
         """在本模块自己用 activity_keys 长按期间点按一个独立键。
 

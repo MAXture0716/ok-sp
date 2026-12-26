@@ -44,9 +44,20 @@ def migrate_config(raw, config):
         # config 已合并了新默认值；只有旧文件里还没有新键时才继承旧开关。
         if WEEKLY_TOGGLE not in raw:
             config[WEEKLY_TOGGLE] = raw.get('重案回顾（每周）') is True
-            notes.append('已将旧周本设置「重案回顾（每周）」迁移为「自动重案回顾」')
+            notes.append('已将旧重案回顾设置「重案回顾（每周）」迁移为「自动重案回顾」')
         raw.pop('重案回顾（每周）', None)
         config.pop('重案回顾（每周）', None)
+    for old, new in (
+        (consumption.LEGACY_WEEK_MODE_KEY, consumption.WEEK_MODE_KEY),
+        (consumption.LEGACY_WEEK_PREVIEW_KEY, consumption.WEEK_PREVIEW_KEY),
+        (weekly_review.LEGACY_LEDGER_UI_KEY, weekly_review.LEDGER_UI_KEY),
+        (weekly_review_runner.LEGACY_ASSEMBLE_KEY, weekly_review_runner.ASSEMBLE_KEY),
+    ):
+        if old in raw:
+            # 旧公开键改名：仅当新键未保存且类型与新默认一致时继承旧值，旧键不再落盘。
+            notes += task_settings.rename(raw, config, {old: new})
+            raw.pop(old, None)
+            config.pop(old, None)
     return notes + consumption.migrate_training(raw, config) + consumption.migrate_weekly(raw, config)
 
 
@@ -152,8 +163,8 @@ class DailyUnifiedTask(BaseSPTask):
                           **combat.DESCRIPTIONS, combat.ATTACK: '仅在本轮开启并授权的历练战斗中生效。',
                           WEEKLY_TOGGLE: '开启后自动处理重案回顾每周奖励。',
                           weekly_review_runner.STAGE_KEY: '选择要挑战的阶段；最高已解锁需要进入副本后确认。',
-                          weekly_review_runner.ASSEMBLE_KEY: '默认不改反应釜。尚未适配，开启时周本会拒绝执行。',
-                          weekly_review.LEDGER_UI_KEY: '查看或清除本机本周的周本耗尽缓存；清除后会重新向游戏确认次数。',
+                          weekly_review_runner.ASSEMBLE_KEY: '默认不改反应釜。尚未适配，开启时重案回顾会拒绝执行。',
+                          weekly_review.LEDGER_UI_KEY: '查看或清除本机本周的重案回顾耗尽缓存；清除后会重新向游戏确认次数。',
                           **estate_assist.DESCRIPTIONS, **gift_plan.DESCRIPTIONS, **extras.DESCRIPTIONS},
             tips=combat.TIPS)
 

@@ -34,7 +34,8 @@ MODE_LEGACY = '旧版预算'
 MODES = (MODE_NONE, MODE_COUNT, MODE_ALL, MODE_LEGACY)
 
 TRAIN_MODE_KEY = '历练精力消耗'
-WEEK_MODE_KEY = '周本精力消耗'
+WEEK_MODE_KEY = '重案回顾精力消耗'
+LEGACY_WEEK_MODE_KEY = '周本精力消耗'
 RATE_KEY = '领取倍率'
 LEGACY_WEEK_EXPECTED_KEY = '周本预计消耗'
 LEGACY_PLAN_KEY = '_周本刷取清单'
@@ -47,7 +48,8 @@ WEEK_COUNT_EDIT_KEY = '设置周本次数'
 # 上一版单目标字段只用于迁移清理，不再出现在界面或新配置里。
 WEEK_COUNT_TARGET_KEY = '周本次数目标'
 WEEK_COUNT_VALUE_KEY = '周本次数'
-WEEK_PREVIEW_KEY = '查看周本试算'
+WEEK_PREVIEW_KEY = '查看重案回顾试算'
+LEGACY_WEEK_PREVIEW_KEY = '查看周本试算'
 
 RATE_AUTO = '自动选择'
 RATE_OPTIONS = (SINGLE, DOUBLE, RATE_AUTO)
@@ -456,12 +458,12 @@ def weekly_plan(config) -> Plan:
     """周本试算：次数消耗逐行选择周本与次数；全部消耗直接读两个次数。"""
     mode = config.get(WEEK_MODE_KEY, MODE_NONE)
     if mode == MODE_NONE:
-        return _no('尚未选择周本的消耗方式。请选择「次数消耗」或「全部消耗」；未选择时不会打周本。')
+        return _no('尚未选择重案回顾的消耗方式。请选择「次数消耗」或「全部消耗」；未选择时不会挑战重案回顾。')
     dungeons = tuple(weekly_review.DUNGEONS)
     if mode == MODE_COUNT:
         legacy = weekly_count_entries_from_config(config)
         if legacy is None:
-            return _no('周本次数配置格式无效，请在设置页重新填写两个周本的次数。')
+            return _no('重案回顾次数配置格式无效，请在设置页重新填写两个重案回顾副本的次数。')
         # 新界面直接编辑两个内嵌次数；保留旧逐行清单的只读兼容供试算迁移。
         counts = _weekly_counts(config) or ()
         entries = legacy or tuple((dungeon, count) for dungeon, count in counts if count > 0)
@@ -473,15 +475,15 @@ def weekly_plan(config) -> Plan:
                  for index, (target, count) in enumerate(entries, 1)]
         lines += [
             f'合计 {total} 次，每次固定 {WEEKLY_COST} 精力，计划最多消耗 {total * WEEKLY_COST} 精力。',
-            '按以上顺序执行；每个周本达到所填次数、本周可用次数用尽或余额不足即停，'
-            '不自动增加次数或改打未选择的周本。',
+            '按以上顺序执行；每个重案回顾副本达到所填次数、本周可用次数用尽或余额不足即停，'
+            '不自动增加次数或改打未选择的重案回顾副本。',
         ]
-        return _yes(f'次数消耗 · {len(entries)} 个周本 · 共 {total} 次 · 最多 {total * WEEKLY_COST} 精力', *lines,
+        return _yes(f'次数消耗 · {len(entries)} 个重案回顾副本 · 共 {total} 次 · 最多 {total * WEEKLY_COST} 精力', *lines,
                     allocations=entries)
     if mode != MODE_ALL:
         return _no(f'未知的消耗方式：{mode!r}')
     if len(dungeons) != 2:
-        return _no('周本列表与预期不符，停止试算。')
+        return _no('重案回顾副本列表与预期不符，停止试算。')
     entries = _weekly_counts(config)
     if entries is None:
         return _no(f'每周最多 {WEEKLY_MAX_COUNT} 次；「{dungeons[0]}次数」和「{dungeons[1]}次数」须为 0–{WEEKLY_MAX_COUNT} 的整数。')
@@ -491,7 +493,7 @@ def weekly_plan(config) -> Plan:
     total = sum(count for _, count in entries)
     lines = [f'{dungeon}：{count} 次（最多 {count * WEEKLY_COST} 精力）' for dungeon, count in entries]
     lines.append(f'合计 {total} 次，计划最多消耗 {total * WEEKLY_COST} 精力。')
-    lines.append('按以上顺序执行；每个周本达到所填次数、本周可用次数用尽或余额不足即停止，不自行把次数加到另一个周本。')
+    lines.append('按以上顺序执行；每个重案回顾副本达到所填次数、本周可用次数用尽或余额不足即停止，不自行把次数加到另一个重案回顾副本。')
     return _yes('全部消耗 · 每周刷取次数', *lines, allocations=tuple(entries))
 
 
@@ -515,7 +517,7 @@ def weekly_count_to_config(entries) -> str:
     rows = []
     for target, count in entries:
         if type(count) is not int:
-            raise ValueError('周本次数必须是整数')
+            raise ValueError('重案回顾次数必须是整数')
         rows.append({'target': target, 'count': count})
     return json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
 
@@ -523,13 +525,13 @@ def weekly_count_to_config(entries) -> str:
 def validate_weekly_count_entries(entries) -> str | None:
     entries = tuple(entries)
     if not entries:
-        return '尚未选择周本。请直接在设置页填写「永恒与瞬息次数」「告别与焚毁次数」；填 0 表示不打。'
+        return '尚未选择重案回顾副本。请直接在设置页填写「永恒与瞬息次数」「告别与焚毁次数」；填 0 表示不打。'
     seen = set()
     for target, count in entries:
         if target not in weekly_review.DUNGEONS:
-            return f'未知的周本：{target!r}'
+            return f'未知的重案回顾副本：{target!r}'
         if target in seen:
-            return f'周本「{target}」重复；同一周本的次数合并写在一行即可。'
+            return f'重案回顾副本「{target}」重复；同一副本的次数合并写在一行即可。'
         seen.add(target)
         if type(count) is not int or not 1 <= count <= WEEKLY_MAX_COUNT:
             return f'「{target}」的次数须为 1–{WEEKLY_MAX_COUNT} 的整数。'
@@ -564,7 +566,7 @@ def migrate_weekly(raw, config) -> list[str]:
                 key = WEEK_COUNT_KEYS.get(dungeon)
                 if key and count is not None and 0 <= count <= WEEKLY_MAX_COUNT and key not in raw:
                     dict.__setitem__(config, key, count)
-                    notes.append(f'已将周本旧清单的「{dungeon}」次数 {count} 搬到「{key}」')
+                    notes.append(f'已将重案回顾旧清单的「{dungeon}」次数 {count} 搬到「{key}」')
 
     old_weekly_mode = raw.get(WEEK_MODE_KEY, config.get(WEEK_MODE_KEY))
     legacy_markers = (LEGACY_WEEK_EXPECTED_KEY, LEGACY_PLAN_KEY, '分配方式', '编辑刷取清单', '编辑周本清单',
@@ -575,7 +577,7 @@ def migrate_weekly(raw, config) -> list[str]:
     if (old_weekly_mode == MODE_COUNT and WEEK_COUNT_PLAN_KEY not in raw and has_legacy_shape
             and not any(key in raw for key in WEEK_COUNT_KEYS.values())):
         dict.__setitem__(config, WEEK_MODE_KEY, MODE_NONE)
-        notes.append('旧版单目标周本次数设置已取消，已恢复为「未选择」，请重新选择各周本和次数')
+        notes.append('旧版单目标重案回顾次数设置已取消，已恢复为「未选择」，请重新选择各重案回顾副本和次数')
     for key in (LEGACY_WEEK_EXPECTED_KEY, LEGACY_PLAN_KEY, '分配方式', '编辑刷取清单', '编辑周本清单',
                 WEEK_COUNT_TARGET_KEY, WEEK_COUNT_VALUE_KEY, WEEK_COUNT_EDIT_KEY):
         raw.pop(key, None)

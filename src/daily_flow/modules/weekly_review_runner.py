@@ -49,7 +49,8 @@ STAGE_POINTS = {
     '五阶': (225, 490),
     '六阶': (225, 560),
 }
-ASSEMBLE_KEY = '周本自动一键装配'
+ASSEMBLE_KEY = '重案回顾自动一键装配'
+LEGACY_ASSEMBLE_KEY = '周本自动一键装配'
 DUNGEON_KEY = '重案回顾副本'
 STAGE_KEY = '重案回顾阶段'
 INTERACTION_KEY = '重案回顾（每周）'
@@ -1205,10 +1206,10 @@ class WeeklyReviewModule:
         if assemble is not False:
             if assemble is True:
                 return self._result(ModuleStatus.NOT_IMPLEMENTED,
-                                    '「周本自动一键装配」尚未实机验证（确认按钮坐标与替换结果未核对），'
-                                    '周本已停止；未发送输入。', home=True)
+                                    f'「{ASSEMBLE_KEY}」尚未实机验证（确认按钮坐标与替换结果未核对），'
+                                    '重案回顾已停止；未发送输入。', home=True)
             return self._result(ModuleStatus.NOT_AUTHORIZED,
-                                f'「周本自动一键装配」设置无效（{type(assemble).__name__}），应为开或关；未发送输入。',
+                                f'「{ASSEMBLE_KEY}」设置无效（{type(assemble).__name__}），应为开或关；未发送输入。',
                                 home=True)
         try:
             problem = ledger.problem()

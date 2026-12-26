@@ -155,7 +155,7 @@ class WeeklyLedgerDeskButtonTests(unittest.TestCase):
         from types import SimpleNamespace
         from src.look import desk
 
-        key = '周本耗尽记录'
+        key = '重案回顾耗尽记录'
         task = SimpleNamespace(
             default_config={'开关': False, '次数': 1},
             config={'开关': False, '次数': 1},

@@ -207,8 +207,9 @@ def daily_items(task):
     fight = [k for k in fighting() if k in getattr(task, 'advanced_keys', ())]
     from src.daily_flow import consumption_plan as cp
     from src.daily_flow import reward_budget
+    from src.daily_flow.modules import weekly_review_runner
     weekly_keys = (cp.WEEK_MODE_KEY, *cp.WEEK_COUNT_KEYS.values(),
-                   '重案回顾阶段', '周本自动一键装配')
+                   weekly_review_runner.STAGE_KEY, weekly_review_runner.ASSEMBLE_KEY)
     training_keys = (cp.TRAIN_MODE_KEY, cp.EDIT_TRAIN_PLAN_KEY, cp.RATE_KEY, run.ALLOW,
                      energy_refill.LIMIT, reward_budget.ENABLED, run.BUDGET, run.RESERVE, *fight)
     return [

@@ -620,6 +620,7 @@ class ChildInputBase:
             raise RuntimeError("周本无法读取子会话游戏客户区内的光标位置，未调整视角")
         return int(point[0]), int(point[1])
 
+    @one_action
     def weekly_scan_turn(self, guard, units=600):
         """周本战后转动视角：约定见 LiveInput.weekly_scan_turn（单位、释放兜底一致）。"""
         if not supported_size(self.size):
@@ -652,6 +653,7 @@ class ChildInputBase:
             time.sleep(.12)
         return "turned"
 
+    @one_action
     def weekly_scan_for_glow(self, guard, observe, *, max_units=WEEKLY_SCAN_MAX_UNITS):
         """原地连续转一整圈找白光；约定见 LiveInput.weekly_scan_for_glow。
 
@@ -760,6 +762,7 @@ class ChildInputBase:
             raise observer_error
         return point
 
+    @one_action
     def weekly_look_up(self, guard):
         """周本战后稍抬视角：约定见 LiveInput.weekly_look_up（两次共约 1400 像素）。"""
         if not supported_size(self.size):
@@ -922,6 +925,7 @@ class ChildInputBase:
             raise RuntimeError("不支持的操作")
         self._guarded_activity_keys(keys, seconds, guard, release_when)
 
+    @one_action
     def activity_tap_during_hold(self, key, guard, *, down_time=.06):
         """在本模块自己长按期间点按一个独立键；约定见 LiveInput.activity_tap_during_hold。
 

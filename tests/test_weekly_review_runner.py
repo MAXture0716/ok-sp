@@ -267,8 +267,8 @@ class _FakeGameCase(TestCase):
 class WeeklyBuildModulesTests(TestCase):
     def test_weekly_options_default_and_assemble_is_off(self):
         task, _ = load_task()
-        self.assertIs(task.default_config['周本自动一键装配'], False)
-        self.assertIn('尚未适配', task.config_description['周本自动一键装配'])
+        self.assertIs(task.default_config[runner.ASSEMBLE_KEY], False)
+        self.assertIn('尚未适配', task.config_description[runner.ASSEMBLE_KEY])
 
     def test_enabled_weekly_or_training_without_new_mode_is_explicitly_blocked(self):
         task, _ = load_task()
@@ -370,7 +370,7 @@ class WeeklyRunnerFlowTests(_FakeGameCase):
         self.assertIs(result.status, ModuleStatus.NOT_IMPLEMENTED)
         self.assertIs(result.returned_home, True)
         self.assertIn('最高已解锁', result.note)
-        result = self._run(重案回顾阶段='最高已解锁', 周本自动一键装配=True)
+        result = self._run(重案回顾阶段='最高已解锁', **{runner.ASSEMBLE_KEY: True})
         self.assertIs(result.status, ModuleStatus.NOT_IMPLEMENTED)
         self.assertIs(result.returned_home, True)
         self.assertIn('一键装配', result.note)

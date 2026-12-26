@@ -20,7 +20,7 @@ def show_ledger():
     try:
         text = WeeklyLedger().describe()
     except Exception as error:
-        text = f'无法读取周本耗尽记录：{error}'
+        text = f'无法读取重案回顾耗尽记录：{error}'
     QMessageBox.information(None, LEDGER_UI_KEY, text)
 
 
@@ -31,7 +31,7 @@ def clear_ledger():
     try:
         text = ledger.describe()
     except Exception as error:
-        QMessageBox.warning(None, LEDGER_UI_KEY, f'无法读取周本耗尽记录：{error}')
+        QMessageBox.warning(None, LEDGER_UI_KEY, f'无法读取重案回顾耗尽记录：{error}')
         return
     box = QMessageBox(QMessageBox.Icon.Question, LEDGER_UI_KEY,
                       f'{text}\n\n确认清除本周缓存？下次运行时将重新向游戏确认次数。',
