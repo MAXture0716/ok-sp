@@ -14,7 +14,7 @@ from src.daily_flow.modules import bounty_ui as ui, story
 from src.daily_flow.modules.combat import run_combat
 from src.daily_flow.modules.marker_vision import BOUNTY, FOCAL
 from src.daily_flow.modules.marker_walk import ARRIVED, Eyes, start_gain, walk_to
-from src.daily_flow.modules.reward_ui import HOME, MENU
+from src.daily_flow.modules.reward_types import HOME, MENU
 from src.daily_flow.window_retry import WindowRetry, WindowTemporarilyBlocked
 from src.resolution import supported_size
 

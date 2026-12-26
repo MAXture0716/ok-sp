@@ -6,7 +6,7 @@
 from src.daily_flow.modules.bounty import BountyRun
 from src.daily_flow.modules.hotel_entry import _ocr_boxes, _text
 from src.daily_flow.modules.hotel_free import CORNER, HEADER, _button
-from src.daily_flow.modules.reward_ui import HOME, MENU
+from src.daily_flow.modules.reward_types import HOME, MENU
 
 PAGES = 6       # 旅馆的层级页 → 大厅 → 大世界，两三页就到；再多就是在原地打转
 LOADING = 25    # 走出旅馆、咖啡店要读盘，最多等这么多秒

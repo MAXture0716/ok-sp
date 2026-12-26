@@ -14,7 +14,7 @@ from src.daily_flow.modules import bounty_ui as ui, combat, fight_icon, street_u
 from src.daily_flow.modules.bounty import AGAIN, FIGHT, FIGHT_LOST, BountyRun
 from src.daily_flow.modules.marker_vision import PATROL, Stillness, find_marker
 from src.daily_flow.modules.marker_walk import ARRIVED, Eyes, Limits, Sight, Walker, walk_to, wrap
-from src.daily_flow.modules.reward_ui import HOME, MENU
+from src.daily_flow.modules.reward_types import HOME, MENU
 from src.daily_flow.modules.street_ui import SPOTS
 from src.daily_flow.modules.street_vision import (BESIDE, FAR, GOLD, LOCK, NEAR, RED, Ring, can_expose, read_ring,
                                                   targeted, watching)

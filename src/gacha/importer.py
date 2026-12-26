@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.modules.bounty_ui import menu_entry
-from src.daily_flow.modules.reward_ui import HOME, MENU
+from src.daily_flow.modules.reward_types import HOME, MENU
 from src.daily_flow.window_retry import INTERRUPTIONS, WindowRetry, WindowTemporarilyBlocked
 from src.gacha import PROBLEMS, PROGRESS, GachaError, record_ui as ui
 from src.gacha.records import fragments
