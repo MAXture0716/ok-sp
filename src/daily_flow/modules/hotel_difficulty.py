@@ -52,13 +52,18 @@ def levels(frame):
     return dark, white - dark
 
 
+def _stripe(frame, x):
+    # 红底和蓝底的档位都有光带，按每个像素最亮的通道比较。
+    return frame[1001:1009, x-25:x+139, :3].max(axis=2)
+
+
 def _slot(frame, x, dark, span):
     badge = frame[940:994, x-26:x+26, :3].min(axis=2)
     name = frame[969:996, x+28:x+115, :3].min(axis=2)
     if (badge > dark + .70*span).sum() >= 165 and (name > dark + .65*span).sum() >= 160:
-        # 底边光带与下溢蓝光都要比其他解锁档亮。
-        stripe = frame[1001:1009, x-25:x+139, 0]
-        glow = frame[1009:1017, x-25:x+125, 0]
+        # 底边光带与下方光晕都要比其他解锁档亮。
+        stripe = _stripe(frame, x)
+        glow = frame[1009:1017, x-25:x+125, :3].max(axis=2)
         return (stripe.mean()-dark)/span, (glow.mean()-dark)/span
     # 手动点开辉煌岁月后，光标会停在第五档徽章下半部，锁标本身仍须完整。
     if (badge[:34] > dark + .50*span).sum() > 30 or (name > dark + .80*span).sum() > 40:
@@ -89,13 +94,18 @@ def read_slots(frame):
     stripe, glow = lights[selected]
     if stripe < .24 or glow < .12:
         return None
-    x = CENTERS[selected]
-    if (frame[1001:1009, x-25:x+139, 0] > dark + .48*span).sum() < 65:
+    if (_stripe(frame, CENTERS[selected]) > dark + .48*span).sum() < 65:
         return None
     # 其余档应同样暗，不能把两条亮度不同的选中光带当成一条。
     others = lights[:selected] + lights[selected+1:]
     if others and (np.ptp(others, axis=0) > (.09, .08)).any():
         return None
+    if count == 2:
+        # 只有一个对照档，没法比较其余档的亮度差。若它也有亮边和明显高于背景的光晕，就停手。
+        x = CENTERS[1-selected]
+        below = frame[1017:1025, x-25:x+125, :3].max(axis=2).mean()
+        if others[0][1] - (below-dark)/span >= .12 and (_stripe(frame, x) > dark + .48*span).sum() >= 65:
+            return None
     for line, halo in others:
         if stripe - line < .08 or glow - halo < .07:
             return None
