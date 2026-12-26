@@ -82,6 +82,7 @@ class ResumeOverviewModel:
     saved_at: str = ''
     requires_explicit_confirm: bool = True
     auto_start: bool = False
+    effective_budget: resume.BudgetSnapshot | None = None
 
 
 def inspect_resume(
@@ -89,6 +90,7 @@ def inspect_resume(
     *,
     current_order: Iterable[str] | None = None,
     current_config_digest: str | None = None,
+    current_config: Mapping | None = None,
     current_cycle_key: str = '',
     current_account_digest: str = '',
     current_budget=None,
@@ -152,16 +154,23 @@ def inspect_resume(
     if not pending_verified:
         missing_evidences.append(pending_read_error or '缺少实时待核验记录依据（不能按无锁处理）')
 
-    budget_obj = (
-        resume.BudgetSnapshot.from_shared_budget(current_budget)
-        if current_budget is not None
-        else None
+    budget_obj = checkpoint_runtime.snapshot_shared_budget(
+        current_budget,
+        config=current_config,
+        journal=journal if pending_verified and live_pending_records is None else None,
+        live_pending_records=resolved_records if pending_verified else None,
+        checkpoint_budget=checkpoint.budget,
     )
     budget_missing_for_spend = (
-        budget_obj is None
-        or (budget_obj.enabled and (not budget_obj.confirmed or budget_obj.locked))
+        budget_obj.enabled and (not budget_obj.confirmed or budget_obj.locked)
     )
-    if budget_missing_for_spend:
+    if budget_obj.source == 'restart_reset_blocked':
+        missing_evidences.append('检测到重启后共享预算已用额度低于断点记录，已阻止清零重算与继续消费')
+    elif budget_obj.source == 'checkpoint_preserved':
+        missing_evidences.append('已保留断点中的共享预算已用/锁定记录，禁止清零或按关闭放行消费')
+    elif budget_obj.source in ('budget_config_changed', 'budget_config_mismatch', 'invalid_budget_config'):
+        missing_evidences.append('共享预算配置与实时账本不一致或开关无效，禁止执行消费操作')
+    elif budget_missing_for_spend:
         missing_evidences.append('缺少实时剩余预算依据（或共享预算未核实/已锁定），禁止执行消费操作')
 
     order_to_check = tuple(current_order) if current_order is not None else checkpoint.order
@@ -195,22 +204,34 @@ def inspect_resume(
             current_config_digest=digest_to_check,
             current_order=order_to_check,
             live_pending_records=resolved_records,
-            current_budget=budget_obj if budget_obj is not None else resume.BudgetSnapshot(enabled=True, confirmed=False, source='unverified'),
+            current_budget=budget_obj,
             free_override_modules=free_set,
             in_progress=in_progress,
         )
+        runnable_spend_count = 0
         for step in plan.steps:
-            is_extra_spend = (
-                budget_missing_for_spend
-                and step.module_id in _PREVIEW_SPENDING_MODULES
-                and step.module_id not in free_set
+            is_spend_mod = step.module_id in _PREVIEW_SPENDING_MODULES and step.module_id not in free_set
+            extra_energy_state = (
+                budget_obj.state_for('energy')
+                if step.module_id == 'extra_hotel' and is_spend_mod
+                else None
             )
-            if step.action in ('run', 'run_remaining') and is_extra_spend:
+            if step.action == 'skip_budget_exhausted':
+                budget_blocked_titles.append(f'{step.title}（本轮额度已用尽）')
+            elif step.action in ('run', 'run_remaining') and extra_energy_state == ('unconfirmed', None):
+                budget_blocked_titles.append(step.title)
+            elif step.action in ('run', 'run_remaining') and extra_energy_state == ('verified', 0):
+                budget_blocked_titles.append(f'{step.title}（本轮额度已用尽）')
+            elif step.action in ('run', 'run_remaining') and budget_missing_for_spend and is_spend_mod:
                 budget_blocked_titles.append(step.title)
             elif step.action == 'run':
                 runnable_titles.append(step.title)
+                if is_spend_mod:
+                    runnable_spend_count += 1
             elif step.action == 'run_remaining':
                 runnable_titles.append(f'{step.title}（仅续剩余 {step.remaining_units} 次/步）')
+                if is_spend_mod:
+                    runnable_spend_count += 1
             elif step.action == 'block_pending':
                 if step.title not in pending_titles:
                     pending_titles = (*pending_titles, step.title)
@@ -218,12 +239,14 @@ def inspect_resume(
                 budget_blocked_titles.append(step.title)
             elif step.action == 'recheck_partial':
                 recheck_titles.append(step.title)
+        has_any_spend_pending = runnable_spend_count > 0 or bool(budget_blocked_titles)
         can_execute_spending = (
             not budget_missing_for_spend
             and not pending_titles
             and pending_verified
             and bool(current_cycle_key)
             and bool(current_account_digest)
+            and (runnable_spend_count > 0 or not has_any_spend_pending)
         )
     elif preview.reason_code == 'global_pending':
         # 整轮禁止时不能再列出免费候选。没有具体归属的保护记录单独说明。
@@ -261,6 +284,7 @@ def inspect_resume(
         saved_at=checkpoint.saved_at,
         requires_explicit_confirm=True,
         auto_start=False,
+        effective_budget=budget_obj,
     )
 
 
@@ -328,12 +352,14 @@ def show_resume_preview(
     cp_path = checkpoint_path_for(task) if store is None else store.path
     active_store = store or resume.CheckpointStore(cp_path)
     active_journal = journal or journal_for(cp_path)
-    order, digest = current_order_and_digest(getattr(task, 'config', None), task=task)
+    task_config = getattr(task, 'config', None)
+    order, digest = current_order_and_digest(task_config, task=task)
 
     model = inspect_resume(
         active_store,
         current_order=order,
         current_config_digest=digest,
+        current_config=task_config,
         current_cycle_key=current_cycle_key,
         current_account_digest=current_account_digest,
         current_budget=current_budget,
