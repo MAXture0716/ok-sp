@@ -46,6 +46,7 @@ class RefreshTests(unittest.TestCase):
         self.enterContext(patch.object(shop, '_read', new=self.words))
         self.enterContext(patch.object(shop, '_extra_offers', new=self.offers))
         self.enterContext(patch.object(shop, 'lettering_confirmed', new=lambda *a: False))
+        self.enterContext(patch.object(goods, 'lettering_confirmed', new=lambda *a: False))
 
     def hit(self, key, x, y, *args, **kwargs):
         if key in self.missing:

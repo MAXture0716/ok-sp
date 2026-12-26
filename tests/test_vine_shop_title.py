@@ -11,7 +11,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from src.daily_flow.modules import vine, vine_shop
+from src.daily_flow.modules import vine, vine_shop, vine_shop_goods
 from src.resolution import normalize_frame
 from tests.test_vine_discard import PixelFeatures, hit_on, paste, template
 
@@ -84,7 +84,7 @@ class ShopTitleTests(unittest.TestCase):
     def test_dark_room_keeps_the_original_path(self):
         frame = page(0.)
         self.assertGreater(whole(frame), .90)
-        with patch.object(vine_shop, 'lettering_confirmed', new=lambda *a: self.fail('达到原门槛时不应再核对')):
+        with patch.object(vine_shop_goods, 'lettering_confirmed', new=lambda *a: self.fail('达到原门槛时不应再核对')):
             self.assertEqual(both(frame), ('shop', True))
 
     def test_other_words_are_refused_in_both_places(self):

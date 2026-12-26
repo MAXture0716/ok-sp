@@ -1,10 +1,51 @@
 """桌边商品价格、库存上限和九张手牌准入，不发送游戏输入。"""
+from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 import numpy as np
 
 from src.daily_flow.modules import vine_shop_goods as goods
+
+
+class ShopBoundaryTests(unittest.TestCase):
+    def test_reading_the_table_and_goods_does_not_load_transactions(self):
+        code = """
+import sys
+import numpy as np
+from src.daily_flow.modules import vine, vine_shop_goods as goods
+
+frame = np.zeros((1080, 1920, 3), np.uint8)
+def hit(name, *args, **kwargs):
+    if name in ('vine_refresh', 'vine_shop', 'vine_next', 'vine_shop_ledger'):
+        return (10, 20)
+
+assert vine.shop_page(frame, hit) == (10, 20)
+assert goods.read_offers(frame, None, hit, 5) == ()
+for name in ('vine_shop', 'vine_sale'):
+    assert 'src.daily_flow.modules.' + name not in sys.modules, name
+"""
+        subprocess.run([sys.executable, '-B', '-c', code], cwd=Path(__file__).resolve().parents[1], check=True)
+
+    def test_transaction_entry_reuses_the_reader_and_keeps_its_extra_checks(self):
+        from src.daily_flow.modules import vine_shop
+        self.assertIs(vine_shop.Offer, goods.Offer)
+        self.assertIs(vine_shop.shop_page, goods.shop_page)
+        self.assertIs(vine_shop._shop, goods.shop_ready)
+        visible = {'vine_refresh', 'vine_shop', 'vine_next'}
+
+        def hit(name, *args, **kwargs):
+            if name in visible:
+                return (10, 20)
+
+        self.assertEqual(goods.shop_page(None, hit), (10, 20))
+        self.assertFalse(goods.shop_ready(None, hit))
+        visible.add('vine_shop_ledger')
+        self.assertTrue(goods.shop_ready(None, hit))
+        visible.add('vine_notice')
+        self.assertFalse(goods.shop_ready(None, hit))
 
 
 class GoodsTests(unittest.TestCase):
@@ -14,7 +55,7 @@ class GoodsTests(unittest.TestCase):
         self.stock = {'white': '知情者3/5', 'red': '火漆印章1/2'}
         self.slots = {}
         self.notices = {}
-        self.enterContext(patch('src.daily_flow.modules.vine_shop._shop', return_value=True))
+        self.enterContext(patch.object(goods, 'shop_ready', return_value=True))
         self.enterContext(patch.object(goods, '_read', side_effect=self.read))
 
     def add(self, slot, category, name, text, price):

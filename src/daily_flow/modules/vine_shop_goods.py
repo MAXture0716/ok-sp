@@ -1,11 +1,52 @@
 """桌边服务商品与库存，只读当前画面，不生成刷新或账号资源操作。"""
+from dataclasses import dataclass, replace
 import re
 
-from src.daily_flow.ocr import read_region_words as _read
+from src.daily_flow.modules.vine_prompt import Line, lettering_confirmed
 from src.daily_flow.modules.vine_rules import VALUES
+from src.daily_flow.ocr import read_region_words as _read
 
 SLOTS = ((0, 0), (540, 0), (0, 222), (540, 222))
 CAPACITY = {'white': 5, 'red': 2}
+# 标题下面的深红徽记有镂空又半透明，亮房间的墙会透上来，整块得分随之下降，字不变（#336）。
+# 两个按钮仍按原门槛认，所以标题不设整块下限，也不复读文字。
+TITLE = Line('桌边服务', ('shop', (421, 225), (52, 168, 3)), (4, 44), ((11, 50), (49, 88), (88, 126), (126, 164)),
+             (342, 192, 677, 298), (508, 249), 0, .70, ())
+
+
+@dataclass(frozen=True)
+class Offer:
+    kind: str
+    delta: tuple[int, int]
+    clues: int
+    slot: tuple[int, int]
+    point: tuple[int, int]
+    price: int = 3
+    category: str = 'upgrade'
+    name: str = ''
+    owned: int | None = None
+    effect: str = ''
+    description: str = ''
+    capacity: int | None = None
+
+    def matches(self, other):
+        # 悬停、缩放会让按钮检测中心略移。按格位、商品、价格和库存复核。
+        return other is not None and replace(other, point=self.point) == self
+
+
+def shop_page(frame, hit):
+    """「桌边服务」页：标题、刷新和下一回合都在时，返回「下一回合」的位置。牌局循环和购物都问这里。
+
+    标题整块达到原门槛就认，不够时逐字比笔画。"""
+    return (hit('vine_refresh', 612, 902, 866, 1020, threshold=.80)
+            and (hit('vine_shop', *TITLE.region) or lettering_confirmed(frame, TITLE))
+            and hit('vine_next', 1060, 901, 1335, 1037, threshold=.80))
+
+
+def shop_ready(frame, hit):
+    """看得到线索账本且没有确认弹窗时才读商品，是否买卖仍由交易流程核验。"""
+    return (shop_page(frame, hit) and hit('vine_shop_ledger', 279, 15, 355, 104)
+            and not hit('vine_notice', 870, 355, 1050, 469, threshold=.86))
 
 
 def stock(frame, task, category):
@@ -49,8 +90,7 @@ def _category(frame, x, y):
 
 
 def read_offers(frame, task, hit, clues, *, include_full=False):
-    from src.daily_flow.modules.vine_shop import Offer, _shop
-    if (frame is None or frame.shape[:2] != (1080, 1920) or not _shop(frame, hit)
+    if (frame is None or frame.shape[:2] != (1080, 1920) or not shop_ready(frame, hit)
             or type(clues) is not int or clues < 1):
         return ()
     offers = []

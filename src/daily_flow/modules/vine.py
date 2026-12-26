@@ -17,7 +17,7 @@ from src.daily_flow.modules.vine_prompt import BLANK, CLUE, PROMPT_POINT, START,
 from src.daily_flow.modules.vine_roles import (
     ROLES, assess_carousel, chapter_from_carousel, chapter_from_stage, carousel_progress, role_from_rules,
 )
-from src.daily_flow.modules.vine_shop import shop_page
+from src.daily_flow.modules.vine_shop_goods import shop_page
 
 KEYS = ('title', 'rose', 'challenge', 'start', 'goal', 'blank', 'shop', 'next',
         'refresh', 'failed', 'items', 'again', 'again2', 'exit', 'exit_free', 'cost',
