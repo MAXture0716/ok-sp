@@ -49,7 +49,7 @@ MEMBERS = ['task', 'self.native', 'self.lease', 'self.journal']
 STREET = {'untimed': 'True', 'lost_after': 'FIGHT_LOST'}
 CALLS = {'src/tasks/CombatTask.py': (['self', *COMMON], {}),
          'src/daily_flow/modules/training_run.py': (['task', *COMMON], {
-             'training': 'True', 'watch': 'training_combat_nav.recorder(task)'}),
+             'wait_reason': 'wait_for_clock', 'resume_wait': '12', 'watch': 'training_combat_nav.recorder(task)'}),
          'src/daily_flow/modules/hotel.py': (['task', *COMMON], {
              'allow_manual_skills': 'False', 'player': 'hotel_fight.RoomPlayer(boss, task)'}),
          'src/tasks/AssistTask.py': (['self', *COMMON], {**STREET, 'person': 'player'}),
@@ -81,7 +81,8 @@ def call_options(path, task, person):
         from src.daily_flow.modules.hotel import BossObjective
         names[options['player']] = hotel_fight.RoomPlayer(BossObjective(task), task)
     if 'watch' in options:
-        from src.daily_flow.modules import training_combat_nav
+        from src.daily_flow.modules import training_combat_nav, training_run
+        names['wait_for_clock'] = training_run.wait_for_clock
         names[options['watch']] = training_combat_nav.recorder(task)
     return {k: names[v] if v in names else ast.literal_eval(v) for k, v in options.items()}
 
@@ -129,6 +130,9 @@ SCENES = {
     'S': {**HUD, 'combat_dodge_key': (960, 705, .85)},              # 中央常驻 Shift 键帽，没有「闪避」
     'N': {**PARRY, **DODGE},                                        # 非战斗页面上的同款图标
     'U': {}, 'C': {},                                               # 画面不明；战后选卡
+    'R': {'combat_clock': HUD['combat_clock']},                     # 只剩倒计时
+    'I': {'combat_cinematic': (960, 360), 'combat_clock': HUD['combat_clock']},
+    'J': {'combat_cinematic': (960, 360)},                          # 演出中倒计时消失
     'W': {'combat_objective_done': (100, 270)},                     # 目标完成
     'X': {k: HUD[k] for k in ('combat_e_key', 'combat_shift_key')},  # 无倒计时，另贴交叉剑
 }
@@ -173,11 +177,11 @@ def picture_buffers():
 
 
 def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at=None, event=None,
-         covers=(), fail_release=0, player=None):
+         covers=(), fail_release=0, **combat_options):
     """返回 (sim, 结束信息或异常, 信息栏)。
 
     event 自 at 秒起发生：focus/f10/takeover/manual/identity/pause/window/error。covers：[(起, 止)] 光标处被其他窗口遮挡。
-    fail_release：前几次松键抛出异常。player：替身玩法交来的 Player 子类实例。
+    fail_release：前几次松键抛出异常。combat_options：替身玩法交给 run_combat 的参数。
     """
     sim = Sim()
     sim.pictures = sim.readings = 0
@@ -296,7 +300,7 @@ def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at
     task = SimpleNamespace(executor=executor, config=config, sleep=sleep, next_frame=next_frame,
                            ocr=ocr, info_set=shown.show)
     person = SimpleNamespace(acting=lambda: happened('manual'), take_click=lambda: False)
-    options = {'player': player} if player else call_options(ENTRIES[entry][1], task, person)
+    options = combat_options or call_options(ENTRIES[entry][1], task, person)
     hold = combat.AttackHold(timer_factory=sim.timer)
     # 画面没有圆盘、亮起的技能或简化模式标志，省去逐帧搜索。只在贴了交叉剑的画面上跑图标匹配。
     visible = combat.fight_icon.visible
@@ -388,6 +392,15 @@ def sequences():
     lost = [(t, 'U') for t in (6.2, 6.24, 8.2, 8.24, 12.2, 12.24, 25.24)]
     yield '倒计时消失且目标10/10', frames('6A 6T') + lost, {}
     yield '战斗画面消失', frames('6A U') + lost, {}
+    yield '开战前只有倒计时', [(t, 'R') for t in (0, 8.04, 12.04, 25.04, 45, 45.04)], {}
+    # 跨过各入口的等待上限。倒计时最后一次出现在第 13 秒，历练到第 25 秒仍应等待。
+    clock = frames('6A R') + [(t, 'R') for t in (6.2, 6.24, 8.2, 8.24, 12.2, 12.24, 13)]
+    yield '只剩倒计时后恢复', clock + frames('4A 4P 6A 4D 6A C W', start=13.04), {}
+    yield '倒计时消失后未恢复', clock + [(t, 'U') for t in (13.04, 25, 25.04)], {}
+    # 演出帧先于常规战斗识别返回，不能只看 Player.clock。
+    yield '演出中倒计时消失', frames('6A I') + [(6.2, 'I'), (6.24, 'I'), (7, 'I'), (7.04, 'J'),
+                                         (12.24, 'J'), (19, 'J'), (19.04, 'J')], {}
+    yield '倒计时残留后交接', frames('6A 3P 4A 4R C W'), {}
     yield '无倒计时战斗', frames('6X 4Y 8X 4Z 6X U') + [(9.08, 'U'), (9.12, 'U'), (12.04, 'U'), (45.04, 'U')], {}
     yield '战后选卡', frames('6A 4C') + lost, {}
     yield '始终未知', [(t, 'U') for t in (0, 8, 8.04, 12.04, 45, 45.04)], {}
@@ -452,6 +465,32 @@ class BaselineTests(unittest.TestCase):
                     self.assertAlmostEqual(sim.now-1, 9.12)
                 else:
                     self.assertEqual(sim.events, [])
+
+    def test_skills_stay_in_order_across_a_transition(self):
+        step = combat.Player.step
+
+        def ready(player, frame, task, hit, now):
+            state = step(player, frame, task, hit, now)
+            if state['page'] == 'combat':
+                state.update(ultimate_ready=True, skill_ready=True, ultimate_dim=False, skill_dim=False)
+            return state
+
+        # 演出前按过 Q，恢复后仍亮，不能重按。只开启各入口已有的手动技能。
+        for entry in ENTRIES:
+            with self.subTest(entry=entry), patch.object(combat.Player, 'step', new=ready):
+                config = settings(entry)
+                for key in ('大招 Q', '技能 E'):
+                    if key in config:
+                        config[key] = True
+                sim, result, shown = play(entry, frames('4A 5I 4R 14A 5P 6A 5D 6A C W'), config=config)
+                self.assertNotIsInstance(result, Exception)
+                manual = entry not in ('一键日常历练', '旅馆')
+                first = [(.04, 'q'), (.56, 'e'), (.76, 'left')] if manual else [(.04, 'left'), (.56, 'left')]
+                self.assertEqual([(t, key) for t, kind, key in sim.events if kind == 'down'],
+                                 first + [(1.12, 'right'), (1.36, 'left'), (1.56, 'shift'), (1.8, 'left')])
+                self.assertFalse(sim.down)
+                self.assertEqual(shown.history.count(('战斗识别', '计时仍在，已松键等候战斗提示恢复')),
+                                 int(entry in ('独立历练', '一键日常历练')))
 
     def test_training_recorder_and_hotel_handoff(self):
         from src.daily_flow.modules import training_combat_nav as nav
@@ -1086,6 +1125,18 @@ class SlowCaptureTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_OK, '需要 NumPy 与 ok-script')
 class NewModeTests(unittest.TestCase):
+    def test_arena_waits_for_its_own_transition(self):
+        def wait_reason(hit):
+            if hit('combat_cinematic', 700, 120, 1220, 600, .95):
+                return '竞技场演出中'
+
+        sequence = frames('6A J') + [(4, 'J'), (7, 'U'), (7.04, 'U')]
+        sim, result, shown = play('独立战斗', sequence, wait_reason=wait_reason, resume_wait=3)
+        self.assertEqual(sim.events, [(.04, 'down', 'left'), (.24, 'up', 'left')])
+        self.assertEqual(shown.history.count(('战斗识别', '竞技场演出中')), 1)
+        self.assertEqual(result, '战斗画面消失，已停止。共操作 1 次')
+        self.assertAlmostEqual(sim.now-1, 7.04)
+
     def test_a_new_mode_only_brings_its_own_player(self):
         """替身玩法：开关、识别补充、战后页面和说明都在自己的 Player 子类里，公共循环不用改。"""
         class Arena(combat.Player):
@@ -1119,8 +1170,8 @@ class CallReadingTests(unittest.TestCase):
 
     @unittest.skipIf(combat is None, '需要 NumPy')
     def test_non_literal_and_expanded_arguments_are_not_dropped(self):
-        self.assertEqual(read_call('run_combat(task, training=flag, **extra)'),
-                         (['task'], {'training': 'flag', None: 'extra'}))
+        self.assertEqual(read_call('run_combat(task, untimed=flag, **extra)'),
+                         (['task'], {'untimed': 'flag', None: 'extra'}))
 
 
 if __name__ == '__main__':

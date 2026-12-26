@@ -133,13 +133,14 @@ class ArchitectureTests(unittest.TestCase):
         if errors:
             self.fail('请核对 docs/architecture.md\n' + '\n'.join(errors))
 
-    def test_hotel_uses_player_instead_of_a_mode_switch(self):
+    def test_combat_has_no_mode_switch(self):
         path = ROOT / 'src/daily_flow/modules/combat.py'
         tree = ast.parse(path.read_text(encoding='utf-8-sig'))
         functions = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
         args = functions['run_combat'].args
         names = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
         self.assertNotIn('hotel', names, '旅馆专属判断由 RoomPlayer 提供，不恢复 hotel 开关')
+        self.assertNotIn('training', names, '历练自己决定何时等候战斗恢复，不恢复 training 开关')
 
     def test_relative_and_local_imports(self):
         code = ('import sys, src.daily_flow.modules.hotel_walk as walk\n'

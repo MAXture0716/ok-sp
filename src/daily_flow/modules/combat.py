@@ -936,11 +936,13 @@ class AttackHold:
                 raise RuntimeError('普攻释放失败，停止战斗任务') from self.error
 
 
-def run_combat(task, native, lease, journal, *, training=False, player=None, allow_manual_skills=True,
-               lost_after=None, untimed=False, person=None, choose_attack=None, watch=None):
+def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills=True,
+               lost_after=None, untimed=False, person=None, choose_attack=None, watch=None,
+               wait_reason=None, resume_wait=6):
     """只打眼前这一场，不操作战后页面。player：玩法自己的 Player 子类实例，不传就是普通的单场战斗。
 
-    untimed、lost_after 只供实时辅助：也接无倒计时战斗；战斗画面消失 lost_after 秒算打完。
+    untimed 也接无倒计时战斗。开战前等 45 秒，开战后等 resume_wait 秒；lost_after 同时指定两段时长。
+    开战后画面不明时，wait_reason(hit) 返回等候理由就从当前帧重新计时，仍不出招。
     只有轮到普攻时才调用 choose_attack(frame, state, now)，返回 Attack 或 None（停手）。
     watch(state, now) 每张画面认完后调用，只供记录，不影响出招。"""
     from time import monotonic
@@ -1171,14 +1173,13 @@ def run_combat(task, native, lease, journal, *, training=False, player=None, all
                 if not lost:
                     task.info_set('战斗识别', f'已松键，等待{rules.place}战斗恢复或战后画面')
                     lost = True
-            elif training and entered and hit('combat_clock', 870, 140, 999, 214, .74):
-                # 此帧没有足够信息操作，但倒计时仍在，不可提前去找奖励。
+            elif entered and wait_reason is not None and (reason := wait_reason(hit)):
                 last_seen = now
                 if not lost:
-                    task.info_set('战斗识别', '计时仍在，已松键等候战斗提示恢复')
+                    task.info_set('战斗识别', reason)
                     lost = True
             elif now-last_seen > (CLEARED_LOST if entered and cleared >= 2 else
-                                  lost_after or ((12 if training else 6) if entered else 45)):
+                                  lost_after or (resume_wait if entered else 45)):
                 return f'战斗画面消失，已停止。共操作 {total} 次' if entered else '未确认战斗，未发送输入'
             if action:
                 journal.assert_clear()

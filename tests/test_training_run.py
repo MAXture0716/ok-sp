@@ -107,8 +107,9 @@ class TrainingRunTest(unittest.TestCase):
                         'reward_prompt': one() if initial == 'single' else two()
                         }[state[0].page]
 
-        def combat(*args, training, watch):
-            self.assertTrue(training)
+        def combat(*args, wait_reason, resume_wait, watch):
+            self.assertIs(wait_reason, tr.wait_for_clock)
+            self.assertEqual(resume_wait, 12)
             self.moves.append('combat')
             if outcome == 'switch_rate':
                 self.task.config[tr.RATE] = tr.DOUBLE

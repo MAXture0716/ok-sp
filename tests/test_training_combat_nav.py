@@ -6,10 +6,11 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from src.daily_flow.modules import combat, hotel_fight, training_combat_nav as nav
+from src.daily_flow.modules import combat, training_combat_nav as nav
 from src.daily_flow.modules.training_combat_nav import (
     BATTLE_OVER, HAND_BACK, MIRROR_ACTION, MOVES, REOBSERVE, STEP, STOP, TURN_LEFT, TURN_RIGHT,
     YIELD, Limits, Observation, Seeker, mirror, replay)
+from tests.test_combat_entries import ENTRIES, call_options, combat_clock
 
 DT = .1
 
@@ -353,20 +354,20 @@ class CombatWiringTests(unittest.TestCase):
     def setUp(self):
         self.window = SimpleNamespace(hwnd=7)
 
-    def play(self, config, **kwargs):
+    def play(self, entry, config):
         now = [0.]
         events = []
         scenes = iter([(0, 'combat'), (.05, 'combat'), (.1, 'combat'), (.15, 'done')])
         native = SimpleNamespace(hwnd_window=self.window, target=7, size=(1920, 1080), check=Mock())
         executor = SimpleNamespace(feature_set=Mock(), method=SimpleNamespace(hwnd_window=self.window),
                                    check_enabled=Mock(), _last_frame_time=1.)
+        executor.feature_set.check_size = lambda frame: True
         task = SimpleNamespace(executor=executor, info_set=Mock(), sleep=Mock(), ocr=Mock(),
                                config={'总超时（秒）': 90, combat.ATTACK: True, combat.SINGLE: True,
                                        '技能 E': False, '大招 Q': False, **config})
         image = np.full((1080, 1920, 3), 255, np.uint8)
         scene = ['']
-        if 'training' in kwargs:
-            kwargs['watch'] = nav.recorder(task)
+        kwargs = call_options(ENTRIES[entry][1], task, None)
         device = SimpleNamespace(press=lambda k: events.append((now[0], 'down', k)),
                                  release=lambda k: events.append((now[0], 'up', k)))
         hold = combat.AttackHold(timer_factory=Mock())
@@ -387,36 +388,33 @@ class CombatWiringTests(unittest.TestCase):
                 return 1, 1
 
         task.next_frame = capture
-        with (patch('time.monotonic', side_effect=lambda: now[0]),
+        with (combat_clock(lambda: now[0], task.sleep),
               patch.object(combat, 'AttackHold', return_value=hold),
               patch.object(combat, '_controller', return_value=lambda k: (device, k)),
               patch.object(combat, 'send_action', side_effect=AssertionError('不应发技能')),
-              patch('src.daily_flow.template_match.unique_hit', side_effect=hit),
-              patch('src.daily_flow.ocr.read_region_words', return_value=())):
+              patch('src.daily_flow.template_match.unique_hit', new=hit),
+              patch('src.daily_flow.ocr.read_region_words', new=lambda *args, **kwargs: ())):
             result = combat.run_combat(task, native, SimpleNamespace(assert_valid=Mock()),
                                        SimpleNamespace(assert_clear=Mock()), **kwargs)
         keys = {c.args[0] for c in task.info_set.call_args_list}
         return result, events, keys
 
     def test_hotel_standalone_and_default_training_never_create_seeker(self):
-        cases = (({nav.OPTION: True}, dict(player=hotel_fight.RoomPlayer())),
-                 ({nav.OPTION: True}, {}),
-                 ({}, dict(training=True)),
-                 ({nav.OPTION: False}, dict(training=True)),
-                 ({nav.OPTION: 1}, dict(training=True)))
-        for config, kwargs in cases:
-            with self.subTest(config=config, kwargs=kwargs), \
+        cases = (('旅馆', {nav.OPTION: True}), ('独立战斗', {nav.OPTION: True}),
+                 ('独立历练', {}), ('独立历练', {nav.OPTION: False}), ('独立历练', {nav.OPTION: 1}))
+        for entry, config in cases:
+            with self.subTest(entry=entry, config=config), \
                     patch.object(nav, 'ShadowRecorder', side_effect=AssertionError('不应创建寻敌')), \
                     patch.object(nav.Seeker, 'decide', side_effect=AssertionError('不应决策')):
-                result, events, keys = self.play(config, **kwargs)
+                result, events, keys = self.play(entry, config)
                 self.assertNotIn(nav.OPTION, keys)
                 self.assertIn('目标完成', result)
 
     def test_enabled_shadow_only_records_and_input_is_unchanged(self):
-        baseline = self.play({}, training=True)
+        baseline = self.play('独立历练', {})
         with patch.object(nav.ShadowRecorder, 'record', autospec=True,
                           side_effect=nav.ShadowRecorder.record) as record:
-            shadow = self.play({nav.OPTION: True}, training=True)
+            shadow = self.play('独立历练', {nav.OPTION: True})
         self.assertEqual(record.call_count, 4)
         self.assertIn(nav.OPTION, shadow[2])
         self.assertEqual(shadow[:2], baseline[:2])
