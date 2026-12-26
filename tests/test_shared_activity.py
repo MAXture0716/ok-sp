@@ -1,5 +1,6 @@
 """咖啡、速清与红藤共用真实行程预算，画面、点击和待核记录使用替身。"""
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -177,11 +178,21 @@ class ActivityTapPhysicalKeyTests(unittest.TestCase):
 
     def test_background_post_tap_keeps_existing_contract_without_physical_check(self):
         live_module, LiveInput, driver, calls = self.live(background=True)
-        with patch.object(live_module.win32api, 'GetAsyncKeyState',
-                          side_effect=AssertionError('后台 PostMessage 点按不应读取物理按键')) as key_state:
+        owner = threading.current_thread()
+        reads = []
+
+        def physical_read(vk):
+            # 同一进程里其它测试留下的窗口恢复/F10 轮询线程也会读这块全局键表；
+            # 它们不属于本测试的输入路径，放行即可，不混入本驱动的物理键断言。
+            if threading.current_thread() is not owner:
+                return 0
+            reads.append(vk)
+            raise AssertionError(f'后台 PostMessage 点按不应读取物理按键：{vk}')
+
+        with patch.object(live_module.win32api, 'GetAsyncKeyState', side_effect=physical_read):
             LiveInput.activity_tap_during_hold(
                 driver, 'f', lambda: calls.append(('guard',)))
-        key_state.assert_not_called()
+        self.assertEqual(reads, [])
         self.assertEqual([x for x in calls if x[0] in ('press', 'release')],
                          [('press', 'f'), ('release', 'f')])
         self.assertNotIn(('check', None), calls)
