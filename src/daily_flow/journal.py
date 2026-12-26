@@ -167,7 +167,7 @@ class ActionJournal:
         try:
             data = self.path.read_bytes()
             if _json_record_fields(VINE_SHOP, data)[3]:
-                self.archive_problem = '记录不是局内商店的升级或出售'
+                self.archive_problem = '记录不是局内商店的购买、出售或更换'
                 return False
             if expected is None or _digest(data) != expected:
                 self.archive_problem = '记录在开新局后出现或有变化'
@@ -423,6 +423,7 @@ _ACTION_CHECK = {
     'vine:vine_reward': '红藤秘弈整局结算领奖：查看结算页领奖按钮是否已变为已领取、空闲行程是否已扣减、奖励道具是否已到账。',
     'vine:shop_upgrade': '红藤秘弈局内商店升级：在本局商店查看该牌型等级是否已提升、秘密线索是否已扣减。',
     'vine:shop_sell': '红藤秘弈局内商店出售：在本局查看该牌是否已从库存移除、秘密线索是否已返还。',
+    'vine:shop_refresh': '红藤秘弈更换商品：查看桌边服务是否出现新商品、秘密线索是否按标价扣减。',
     'gift:gift_give': '每日送礼：打开送礼页，查看「今日可赠送」次数和背包里的礼物是否已减少。',
     'gift:gift_buy': '每日送礼购买：打开银河商港的「内幕交换」，查看古董币是否已减少、背包里的礼物是否已增加。',
     'street:street_reward': '自动刷狼人领奖：查看空闲行程是否已扣减 10 或 20、古董币是否已到账。',

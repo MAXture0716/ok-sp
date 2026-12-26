@@ -130,25 +130,26 @@ class VineTask(_ActivityTask):
         super().__init__(*args, **kwargs)
         self.description = '从大世界、主菜单或已解锁挑战启动，优先续局。默认不领奖。按住 F10 停止。'
         self.instructions = ('从大世界、主菜单或当前已解锁挑战启动，优先续局。默认不领奖；'
-                             '「领取次数」按份数计，每份消耗 5 点空闲行程，一次可领多份，失败结算也会领取。局内线索商店只用本局线索，不刷新、不消耗行程。'
+                             '「领取次数」按份数计，每份消耗 5 点空闲行程，一次可领多份，失败结算也会领取。购买和更换商品只用本局线索，不消耗行程。'
                              '出售知情者不可撤销。按住 F10 停止。')
         from src.daily_flow.modules.vine_plan import ES_POLICY, POLICIES, POLICY_OPTION
         from src.daily_flow.modules.vine_sale import SALE_OPTION
         from src.daily_flow.modules.vine_roles import AUTO_ROLE_OPTION
-        from src.daily_flow.modules.vine_shop import OPTION as SHOP_OPTION
-        self.default_config.update({POLICY_OPTION: ES_POLICY, SHOP_OPTION: True, SALE_OPTION: True,
+        from src.daily_flow.modules.vine_shop import OPTION as SHOP_OPTION, REFRESH_OPTION
+        self.default_config.update({POLICY_OPTION: ES_POLICY, SHOP_OPTION: True, REFRESH_OPTION: True, SALE_OPTION: True,
                                     AUTO_ROLE_OPTION: True, vine.PAID_ADVANCE_OPTION: True, vine.RETRY_OPTION: 3,
                                     TIMEOUT: 7200})
         self.config_type[POLICY_OPTION] = {'options': list(POLICIES)}
         self.config_type[vine.RETRY_OPTION] = {'min': 0, 'max': 4}
         task_settings.arrange(
             self, [CLAIMS],
-            [POLICY_OPTION, SHOP_OPTION, SALE_OPTION, AUTO_ROLE_OPTION, vine.PAID_ADVANCE_OPTION,
+            [POLICY_OPTION, SHOP_OPTION, REFRESH_OPTION, SALE_OPTION, AUTO_ROLE_OPTION, vine.PAID_ADVANCE_OPTION,
              vine.RETRY_OPTION, NEXT, LAST, TIMEOUT],
             descriptions={
                 CLAIMS: '按份数计，0 不领奖，每份消耗 5 点行程。',
                 POLICY_OPTION: '默认 E_s。',
-                SHOP_OPTION: '只用本局线索，不刷新商店，不消耗行程。',
+                SHOP_OPTION: '只用本局线索，不消耗行程。关闭后不买、不卖、不更换。',
+                REFRESH_OPTION: '只花本局的秘密线索，每家店最多换两次。',
                 SALE_OPTION: '出售不可撤销。',
                 AUTO_ROLE_OPTION: '全部通关后切换下一位已解锁角色。',
                 vine.PAID_ADVANCE_OPTION: '胜利到账后打下一关，没有下一关就重打，领满即停。',
@@ -158,6 +159,7 @@ class VineTask(_ActivityTask):
             },
             tips={
                 CLAIMS: '失败结算也会领取。大于 0 时按已核验份数重开当前关，达到即停。一次可领多份，不超过剩余次数和空闲行程。',
+                REFRESH_OPTION: '仅在线索商店开启时生效。上游经典和 E_s 在符合条件的 14 回合局每店最多花 9 枚线索更换商品。',
                 SALE_OPTION: '仅 E_s 和线索商店同时开启时生效。',
                 vine.RETRY_OPTION: '失败后最多免费重开几次；通关后重新计数。',
                 NEXT: '免费模式胜利后跳过奖励并前往下一关；付费模式由「胜利领奖后继续下一关」控制。标记末关不切关。',

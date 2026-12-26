@@ -150,7 +150,8 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(coffee.config_description['领取次数'], '0 不领奖，每次领取按关卡消耗 4～20 点行程。')
         self.assertEqual(vine.config_description['领取次数'], '按份数计，0 不领奖，每份消耗 5 点行程。')
         self.assertIn('不可撤销', vine.config_description['E_s 自动出售知情者换卡'])
-        self.assertIn('不刷新', vine.config_description['使用秘密线索升级牌型'])
+        self.assertEqual(vine.config_description['自动更换商品'], '只花本局的秘密线索，每家店最多换两次。')
+        self.assertIn('不消耗行程', vine.config_description['使用秘密线索升级牌型'])
         self.assertIn('不消耗精力', texts['DailyUnifiedTask'].config_description[tr.ALLOW])
         self.assertIn('不消耗精力', texts['TrainingTask'].config_description[tr.ALLOW])
         for name in ('DailyUnifiedTask', 'TrainingTask'):
@@ -365,6 +366,16 @@ class SavedConfigTests(unittest.TestCase):
         self.assertIn(key, task.advanced_keys)
         task.config[key] = False
         self.assertIs(self.load('HotelTask').config[key], False)
+
+    def test_vine_refresh_default_and_saved_off(self):
+        key = '自动更换商品'
+        self.write('VineTask', {'使用秘密线索升级牌型': False})
+        task = self.load('VineTask')
+        self.assertIs(task.config[key], True)
+        self.assertIs(task.config['使用秘密线索升级牌型'], False)
+        self.assertEqual(task.advanced_keys.index(key), task.advanced_keys.index('使用秘密线索升级牌型') + 1)
+        task.config[key] = False
+        self.assertIs(self.load('VineTask').config[key], False)
 
     def test_vine_total_limit_default_and_saved_values(self):
         """#178：只有红藤新配置用 7200 秒；OK 保留文件里类型相符的旧值，900 秒不会被改写。"""

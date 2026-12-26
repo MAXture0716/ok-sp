@@ -74,11 +74,11 @@ def valid_time(value) -> bool:
 
 
 def is_vine_shop_record(record) -> bool:
-    """局内红藤商店的升级或出售记录（可迁移到红藤商店作用域）。"""
+    """局内红藤商店的购买、出售或更换记录（可迁移到红藤商店作用域）。"""
     return (isinstance(record, dict) and record.get('module_id') == 'vine'
             and record.get('expected_page') == 'shop'
             and (record.get('action_id'),record.get('target_key')) in (
-                ('shop_upgrade','vine_upgrade'),('shop_sell','vine_sell'))
+                ('shop_upgrade','vine_upgrade'),('shop_sell','vine_sell'),('shop_refresh','vine_refresh'))
             and isinstance(record.get('token'), str)
             and record['token'].startswith('vine:'+record['action_id']+':'))
 

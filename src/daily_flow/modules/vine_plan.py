@@ -165,6 +165,8 @@ class Strategy:
                     k['mult'] = round(k.get('mult', 1) + .3, 2)
 
     def rate(self, offer):
+        if offer.name == '弃子之冠' and not self.shop_round():
+            return None
         slots = getattr(offer, 'capacity', None) or 5
         if offer.category == 'white':
             if type(offer.owned) is not int or not 0 <= offer.owned < slots:
@@ -174,11 +176,25 @@ class Strategy:
         st = dict(knowers=self.knowers, slots=slots, played=self.played, cur_round=self.round)
         return market.rate(st, offer.name, offer.description)
 
+    def shop_round(self):
+        """中途接手后重挑战可能没有角色记录，只能用已见过的手牌和次数判断购物条件。"""
+        resumed = self.role is None and self.round_shape == (8, 4, 3)
+        if (self.role == 1 or resumed) and self.policy in (CLASSIC_POLICY, ES_POLICY):
+            match = re.fullmatch(r'([1-9]|1[0-3])/14', self.round or '')
+            if match:
+                return int(match[1])
+
+    def should_refresh(self, money, price, count):
+        rnd = self.shop_round()
+        if not rnd or count not in (0, 1) or not 4 <= price <= 4+count:
+            return False
+        # 前期保留四档利息。最后三店逐步放开，换完至少还买得起一瓶拉格。
+        return money-price >= min(20, 3+6*(13-rnd))
+
     def _enhanced_shop(self, offers):
         # 上游估值曲线仅对应 14 回合。只评价我们已核验可购买的商品。
-        # 出售、刷新不生成点击：仍走旧购买回执，不新增交易接口。
-        match = re.fullmatch(r'([1-9]|1[0-3])/14', self.round or '')
-        if self.role != 1 or not match or not self.round_shape:
+        rnd = self.shop_round()
+        if self.role != 1 or not rnd or not self.round_shape:
             return None, False
         white = [o for o in offers if o.category == 'white']
         if not white or any(o.owned != len(self.knowers) for o in white):
@@ -196,32 +212,40 @@ class Strategy:
         state = dict(knowers=self.knowers, levels=self.latest_levels, slots=capacities.pop(),
                      base_hand=max(1, hand-sum(k['name']=='特权' for k in self.knowers)),
                      max_plays=plays, max_disc=disc)
-        shop = es_value.ValueShop(state, candidates[0].clues, int(match[1]), es_value.TARGETS)
+        shop = es_value.ValueShop(state, candidates[0].clues, rnd, es_value.TARGETS)
         kind, slot, _ = shop.choose(items, rerolls=2)
         return (candidates[slot] if kind == 'buy' else None), True
 
     def sell_pair(self, offers):
-        match = re.fullmatch(r'([1-9]|1[0-3])/14', self.round or '')
-        if self.policy != ES_POLICY or self.role != 1 or not match or not self.round_shape:
+        rnd = self.shop_round()
+        if self.policy != ES_POLICY or self.role != 1 or not rnd or not self.round_shape:
             return None
         held = self.knowers
         white = [o for o in offers if o.category == 'white' and o.owned == o.capacity == len(held)
-                 and o.name in es_value.MODELED]
+                 and o.name in es_value.MODELED and o.name in market.WEIGHTS]
         if not (white and 1 <= len(held) <= 6 and all(k.get('paid') and k.get('description') for k in held)):
             return None
         hand, plays, disc = self.round_shape
         state = dict(knowers=held,levels=self.latest_levels,slots=len(held),base_hand=hand,
                      max_plays=plays,max_disc=disc)
-        shop=es_value.ValueShop(state,white[0].clues,int(match[1]),es_value.TARGETS)
+        shop=es_value.ValueShop(state,white[0].clues,rnd,es_value.TARGETS)
         kind, slot, index=shop.choose([dict(name=o.name,desc=o.description,price=o.price)
                                      for o in white],rerolls=2)
         if kind=='swap':
+            # 换卡后也必须能按同一套规则登记新牌，否则卖掉旧牌就无法恢复。
+            remaining = held[:index] + held[index+1:]
+            if not market.rate(dict(state, knowers=remaining), white[slot].name, white[slot].description):
+                return None
             refund=shop.refund(held[index])
             if refund and refund+white[slot].clues>=white[slot].price:
                 return white[slot],index,refund
         return None
 
     def prefer(self, offers):
+        rnd = self.shop_round()
+        if rnd and rnd < 13:
+            # 反复进店时，先把成对和同族升起来。最后一店再用余钱补其他牌型。
+            offers = [o for o in offers if o.category != 'upgrade' or o.kind in ('成对', '同族')]
         if self.policy == ES_POLICY:
             chosen, active = self._enhanced_shop(offers)
             if active:
@@ -243,7 +267,7 @@ class Strategy:
                 continue
             if not rec and market.LAGER[offer.name] != (offer.kind, *offer.delta):
                 continue
-            if market.affordable(weight, offer.price, offer.clues, rec, offer.owned is not None):
+            if market.affordable(weight, offer.price, offer.clues, rec, offer.owned is not None, last=rnd == 13):
                 rows.append((weight, offer.name, offer))
         if rows:
             main = market.select_lagers({'played': self.played}, rows)

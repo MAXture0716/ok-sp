@@ -443,6 +443,10 @@ class PageTests(unittest.TestCase):
             self.assertEqual(full, desk.common(other))
             self.assertLessEqual(set(quick), other.default_config.keys())
         vine = tasks['VineTask']
+        cards = next(keys for title, _, keys, _ in desk.groups(vine) if title == '出牌')
+        quick = next(row[4] for row in after if row[0] == '红藤秘弈')
+        for keys in (cards, quick):
+            self.assertEqual(keys.index('自动更换商品'), keys.index('使用秘密线索升级牌型') + 1)
         keys = next(keys for title, _, keys, _ in desk.groups(vine) if title == '换关和换人')
         self.assertNotIn('末关额外次数', desk.shown(vine, keys))
         vine.config['当前关为末关'] = True

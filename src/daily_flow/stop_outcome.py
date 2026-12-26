@@ -392,6 +392,8 @@ def vine_result(task, outcome, info, run):
     if uncertain is not None or any(local.get('token') for local, _ in _frames(chain, vine_reward.claim_once)):
         detail = getattr(uncertain, 'detail', '')
         claim = Claim('结算领奖', detail == vine_reward.REASONS['receipt'] or detail.startswith('回执与预期不符'))
+    elif any(local.get('token') for local, _ in _frames(chain, vine_shop._refresh)):
+        claim = Claim(SHOP, what='更换商品')
     elif (any(isinstance(error, vine_shop.VineShopUncertain) for error in chain)
           or any(local.get('token') for function in (vine_shop._buy_one, vine_sale.execute_sale)
                  for local, _ in _frames(chain, function))):
