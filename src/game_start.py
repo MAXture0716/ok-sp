@@ -19,6 +19,14 @@ PLAY_LABEL, PLAY_CLASS = '开始游戏', 'GameStatusButton'
 GLOBAL_ROOT = 'silverpalacelauncherglobal'
 GLOBAL_EXE = GLOBAL_ROOT + '.exe'
 GLOBAL_TITLE = '白银之城Global'
+CLOSE_LAUNCHER_SWITCH = '游戏关闭后关闭启动器'
+_CN_ROOT = 'silverpalacelaunchercn'
+_CN_EXE = _CN_ROOT + '.exe'
+_CN_MONITOR_EXE = 'silverpalacemonitorcn.exe'
+_LAUNCHER_WEB_HELPER_EXE = 'epicwebhelper.exe'
+_LAUNCHER_MAIN_EXES = frozenset({_CN_EXE, GLOBAL_EXE, 'launcher.exe'})
+_LAUNCHER_HELPER_EXES = frozenset({_CN_MONITOR_EXE, _LAUNCHER_WEB_HELPER_EXE})
+_CREATE_TIME_TOLERANCE = 1e-4
 # Qt 主窗口类名含 Qt 版本号，独立版实测为 Qt693QWindowOwnDCIcon。菜单、提示等小窗口不带 Icon。
 LAUNCHER_CLASS_RE = re.compile(r'Qt\d+QWindow\w*Icon')
 _LAUNCHER_MIN_SIZE = (400, 250)
@@ -468,6 +476,337 @@ def _game_process_present():
     import psutil
     return any((p.info.get('name') or '').casefold() == GAME_EXE.casefold()
                for p in psutil.process_iter(['name']))
+
+
+def close_launcher_enabled(og=None):
+    """读取「高级 → 游戏关闭后关闭启动器」，默认关闭。"""
+    if og is None:
+        return False
+    global_config = getattr(og, 'global_config', None)
+    if global_config is None:
+        return False
+    return global_config.get_config('高级').get(CLOSE_LAUNCHER_SWITCH, False) is True
+
+
+def _norm_path(path):
+    """规范化 Windows/POSIX 路径用于目录边界核对；空或相对路径返回空串。"""
+    import posixpath
+    if not path:
+        return ''
+    text = str(path).strip().replace('\\', '/')
+    if not text:
+        return ''
+    # 拒绝相对路径，防止用 .. 或相对路径绕过根目录核对
+    if not (text.startswith('//') or text.startswith('/') or (len(text) >= 3 and text[1:3] == ':/')):
+        return ''
+    prefix = '//' if text.startswith('//') else ''
+    body = text[2:] if prefix else text
+    norm = posixpath.normpath(body)
+    if norm in ('.', '..', ''):
+        return ''
+    return (prefix + norm).rstrip('/').casefold()
+
+
+def _path_in_root(exe_path, launcher_root):
+    norm_exe = _norm_path(exe_path)
+    norm_root = _norm_path(launcher_root)
+    if not norm_exe or not norm_root:
+        return False
+    return norm_exe.startswith(norm_root + '/')
+
+
+def _launcher_root_from_game(game_path):
+    launcher = native_launcher(game_path)
+    if launcher is None:
+        return ''
+    return _norm_path(launcher.parent)
+
+
+def _valid_session_id(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _valid_create_time(value):
+    import math
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _same_create_time(left, right):
+    if not _valid_create_time(left) or not _valid_create_time(right):
+        return False
+    return abs(float(left) - float(right)) <= _CREATE_TIME_TOLERANCE
+
+
+def _default_session_of(pid):
+    try:
+        from src.child_session_guard import _default_session_of as query_session
+        session = query_session(int(pid))
+        return session if _valid_session_id(session) else None
+    except Exception:
+        return None
+
+
+def _read_proc_exe(proc, info=None):
+    exe_path = (info or {}).get('exe') or ''
+    if exe_path:
+        return exe_path
+    try:
+        return proc.exe() or ''
+    except Exception:
+        return ''
+
+
+def _read_proc_create_time(proc, info=None):
+    value = (info or {}).get('create_time')
+    if value is not None:
+        return float(value) if _valid_create_time(value) else None
+    try:
+        value = proc.create_time()
+        return float(value) if _valid_create_time(value) else None
+    except Exception:
+        return None
+
+
+def _in_own_process_tree(proc, self_pid, error_types):
+    if self_pid is None:
+        return False
+    try:
+        pid = (getattr(proc, 'info', None) or {}).get('pid', getattr(proc, 'pid', None))
+        if pid == self_pid:
+            return True
+        parents_fn = getattr(proc, 'parents', None)
+        if not callable(parents_fn):
+            return False
+        if any(getattr(parent, 'pid', None) == self_pid for parent in parents_fn()):
+            return True
+        return False
+    except error_types:
+        # 无法确认不属于自身进程树时按跳过处理
+        return True
+
+
+def _is_official_launcher_process(name, exe_path='', *, launcher_root=''):
+    """仅按已绑定的安装根目录识别启动器进程：1 主进程，2 辅助进程，0 不匹配。"""
+    low_name = (name or '').strip().casefold()
+    if not launcher_root or not exe_path or not _path_in_root(exe_path, launcher_root):
+        return 0
+    if low_name in _LAUNCHER_MAIN_EXES:
+        return 1
+    if low_name in _LAUNCHER_HELPER_EXES:
+        return 2
+    return 0
+
+
+def inspect_game_processes(*, game_path=None, target_session=None, bound_game=None,
+                           process_iter=None, session_of=None):
+    """检查同会话、同安装目录下是否有游戏进程。
+
+    返回 (has_dying_bound, has_other_or_unknown)。无法确认归属时置 has_other_or_unknown=True。
+    """
+    if process_iter is None:
+        import psutil
+        process_iter = lambda: psutil.process_iter(['pid', 'name', 'exe', 'create_time'])
+        error_types = (psutil.Error, OSError)
+    else:
+        error_types = (OSError, RuntimeError)
+    if session_of is None:
+        session_of = _default_session_of
+    norm_game = _norm_path(game_path)
+    bound_pid = (bound_game or {}).get('pid')
+    bound_ctime = (bound_game or {}).get('create_time')
+    has_bound_identity = (isinstance(bound_pid, int) and not isinstance(bound_pid, bool)
+                          and _valid_create_time(bound_ctime))
+    has_dying = False
+    has_other = False
+    for proc in process_iter():
+        try:
+            info = getattr(proc, 'info', None) or {}
+            name = (info.get('name') or '').strip().casefold()
+            if name != GAME_EXE.casefold():
+                continue
+            pid = info.get('pid', getattr(proc, 'pid', None))
+            if not isinstance(pid, int) or isinstance(pid, bool):
+                has_other = True
+                continue
+            proc_session = session_of(pid)
+            if not _valid_session_id(proc_session):
+                # 无法确认会话归属：保守视为可能冲突
+                has_other = True
+                continue
+            if _valid_session_id(target_session) and proc_session != target_session:
+                continue
+            exe_path = _norm_path(_read_proc_exe(proc, info))
+            if not exe_path:
+                # 同会话但读不到路径：无法排除同安装新局
+                has_other = True
+                continue
+            if norm_game and exe_path != norm_game:
+                continue
+            proc_ctime = _read_proc_create_time(proc, info)
+            if has_bound_identity and pid == bound_pid and _same_create_time(proc_ctime, bound_ctime):
+                has_dying = True
+                continue
+            has_other = True
+        except error_types:
+            has_other = True
+    return has_dying, has_other
+
+
+def _make_process_provider(process_iter):
+    if process_iter is None:
+        import psutil
+        return lambda: psutil.process_iter(['pid', 'name', 'exe', 'create_time']), (psutil.Error, OSError)
+    return process_iter, (OSError, RuntimeError)
+
+
+def kill_official_launchers(*, game_path=None, launcher_root=None, target_session=None, bound_game=None,
+                            process_iter=None, session_of=None, self_pid=None, cancelled=None):
+    """仅强制结束与已绑定安装路径及会话归属一致的官方启动器进程；归属不明则跳过。"""
+    is_cancelled = (lambda: False) if cancelled is None else cancelled
+    if is_cancelled():
+        return []
+    provider, error_types = _make_process_provider(process_iter)
+    if session_of is None:
+        session_of = _default_session_of
+    if self_pid is None:
+        self_pid = os.getpid()
+    if bound_game:
+        game_path = game_path or bound_game.get('game_path')
+        launcher_root = launcher_root or bound_game.get('launcher_root')
+        if target_session is None:
+            target_session = bound_game.get('session_id')
+    root = _norm_path(launcher_root) if launcher_root else _launcher_root_from_game(game_path)
+    if not root:
+        return []
+    if target_session is None:
+        target_session = session_of(self_pid)
+    if not _valid_session_id(target_session):
+        return []
+    if not _norm_path(game_path):
+        return []
+    try:
+        snapshot = list(provider())
+    except error_types:
+        return []
+    _, has_other = inspect_game_processes(
+        game_path=game_path,
+        target_session=target_session,
+        bound_game=bound_game,
+        process_iter=lambda: snapshot,
+        session_of=session_of,
+    )
+    if has_other or is_cancelled():
+        return []
+    targets = []
+    for proc in snapshot:
+        try:
+            info = getattr(proc, 'info', None) or {}
+            pid = info.get('pid', getattr(proc, 'pid', None))
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid == self_pid:
+                continue
+            name = info.get('name') or ''
+            low_name = name.strip().casefold()
+            if low_name not in _LAUNCHER_MAIN_EXES and low_name not in _LAUNCHER_HELPER_EXES:
+                continue
+            if _in_own_process_tree(proc, self_pid, error_types):
+                continue
+            proc_session = session_of(pid)
+            if not _valid_session_id(proc_session) or proc_session != target_session:
+                continue
+            exe_path = _read_proc_exe(proc, info)
+            norm_exe = _norm_path(exe_path)
+            if not norm_exe:
+                continue
+            priority = _is_official_launcher_process(name, norm_exe, launcher_root=root)
+            if not priority:
+                continue
+            ctime = _read_proc_create_time(proc, info)
+            if ctime is None:
+                continue
+            targets.append((priority, pid, name, proc, norm_exe, proc_session, ctime))
+        except error_types:
+            continue
+    targets.sort(key=lambda item: (item[0], item[1]))
+    killed = []
+    for _, pid, name, proc, norm_exe, proc_session, ctime in targets:
+        if is_cancelled():
+            break
+        try:
+            # 强杀前复核会话、路径和创建时间，避免 PID 复用或新局切换误杀
+            cur_session = session_of(pid)
+            cur_exe = _norm_path(_read_proc_exe(proc))
+            cur_ctime = _read_proc_create_time(proc)
+            if (cur_session != proc_session or cur_exe != norm_exe
+                    or not _same_create_time(cur_ctime, ctime)):
+                continue
+            if is_cancelled():
+                break
+            proc.kill()
+            killed.append((pid, name))
+            logger.info(f'已强制关闭官方启动器进程: {name} (pid={pid})')
+        except error_types as exc:
+            logger.warning(f'强制关闭官方启动器进程失败: {name} (pid={pid}): {exc}')
+    return killed
+
+
+class _NewGameDetected(Exception):
+    """等待旧游戏退出期间检测到新游戏或归属不明的游戏进程。"""
+
+
+def wait_and_kill_launchers(*, timeout=30.0, poll_interval=0.25, game_path=None, launcher_root=None,
+                            target_session=None, bound_game=None, should_run=None, cancelled=None,
+                            sleep=time.sleep, clock=time.monotonic, game_present=None, killer=None,
+                            process_iter=None, session_of=None):
+    """等待已绑定游戏进程退出后再强杀对应启动器；新局启动、取消、超时或开关关闭时跳过。"""
+    check = (lambda: True) if should_run is None else should_run
+    is_cancelled = (lambda: False) if cancelled is None else cancelled
+    if killer is None:
+        killer = lambda: kill_official_launchers(
+            game_path=game_path,
+            launcher_root=launcher_root,
+            target_session=target_session,
+            bound_game=bound_game,
+            process_iter=process_iter,
+            session_of=session_of,
+            cancelled=is_cancelled,
+        )
+    if game_present is None:
+        def game_present():
+            has_dying, has_other = inspect_game_processes(
+                game_path=game_path,
+                target_session=target_session,
+                bound_game=bound_game,
+                process_iter=process_iter,
+                session_of=session_of,
+            )
+            if has_other:
+                raise _NewGameDetected()
+            return has_dying
+    deadline = clock() + max(0.0, float(timeout))
+    while True:
+        if is_cancelled() or not check():
+            return False
+        try:
+            still_running = game_present()
+        except _NewGameDetected:
+            return False
+        if not still_running:
+            break
+        if clock() >= deadline:
+            return False
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return False
+        sleep(min(poll_interval, remaining))
+    if is_cancelled() or not check():
+        return False
+    killer()
+    return True
 
 
 class UiaError(RuntimeError):
