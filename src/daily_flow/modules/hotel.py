@@ -3,7 +3,6 @@ import re
 from dataclasses import replace
 from time import monotonic, sleep
 
-from src import log_overlay
 from src.daily_flow import battle_mode
 
 from src.daily_flow.char_recog import CharacterRecognizer
@@ -54,9 +53,8 @@ PAGE_SECONDS = 1.5  # 去旅馆的路上停在别的页面这么久，就按 Esc
 MAX_PAGES = 8  # 最多退几层
 MARK_SECONDS = 2.  # 进门后房号先出来，录像里过了 0.75 秒才显示门标和餐桌上的字；多留些余量，最多等这么久
 HAND_SECONDS = 180.  # 走不进下一扇门时，停手等玩家自己走进去这么久
-HAND_NOTE = ((log_overlay.WARN, '请手动走进下一扇门'),
-             (log_overlay.INFO, '进门后松手就接着打（最多等 3 分钟）'))
-GO_ON_NOTE = log_overlay.GOOD, '自动接着打了，键盘鼠标先别动'
+HAND_NOTE = ('请手动走进下一扇门', '进门后松手就接着打（最多等 3 分钟）')
+GO_ON_NOTE = '自动接着打了，键盘鼠标先别动'
 HANDS_OFF = 1.  # 玩家松手这么久才接着来：走路时常松一下再按，抢在中间会被当成手动接管而停下
 TAKEN_OVER = '检测到手动按键，停止活动输入。'  # 已经进门，玩家却一直没有松手
 # 鼠标键、Shift Ctrl Alt Esc Win、空格、123、WASD、EFQ
@@ -149,6 +147,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
     features = task.executor.feature_set
     boss = BossObjective(task)
     detector = hotel_fight.RoomPlayer(boss)
+    show_handoff = getattr(task, 'show_hotel_handoff', None)
 
     def alive():
         lease.assert_valid()
@@ -292,14 +291,15 @@ def run_hotel(task, native, lease, journal, receipt=None):
         door_kind = None  # 玩家走哪扇门都行；这时弹出来的页面照常处理
         run.door_walked, run.passed = True, False  # 他可能已经走进下一间，读到房号才算
         task.info_set('旅馆走不进门', message.split('，已')[0])
-        task.info_set('旅馆寻路', '，'.join(text for _, text in HAND_NOTE))
+        task.info_set('旅馆寻路', '，'.join(HAND_NOTE))
         return True
 
     def go_on():
         nonlocal by_hand, changed
         by_hand, changed = None, monotonic()
-        task.info_set('旅馆寻路', GO_ON_NOTE[1])
-        log_overlay.alert([GO_ON_NOTE], 5.)
+        task.info_set('旅馆寻路', GO_ON_NOTE)
+        if show_handoff is not None:
+            show_handoff(waiting=False)
 
     def free_choice(frame, reason):
         souvenir = reason == hotel_special.SOUVENIR_STOP
@@ -792,7 +792,8 @@ def run_hotel(task, native, lease, journal, receipt=None):
             if window_away() and not wait_until_ready(  # 玩家切出去看说明：等他切回来，F10 和暂停照样管用
                     window_away, check=alive, sleep=sleep, clock=monotonic, timeout=changed+HAND_SECONDS-monotonic()):
                 return stop(by_hand)
-            log_overlay.alert(HAND_NOTE, 4.)  # 用大字显示在游戏画面上；任务一停，几秒后自己收起
+            if show_handoff is not None:
+                show_handoff(waiting=True)
         frame, hit = sample()
         taken = monotonic()
         battle = battle_view(frame, hit)

@@ -425,6 +425,17 @@ class CombatTests(RunCase):
 
 
 class HotelTests(RunCase):
+    def test_door_handoff_alerts_keep_their_text_level_and_duration(self):
+        from src import log_overlay
+        task = self.make('HotelTask')
+        with patch.object(log_overlay, 'alert') as alert:
+            task.show_hotel_handoff(waiting=True)
+            alert.assert_called_once_with(((log_overlay.WARN, '请手动走进下一扇门'),
+                                           (log_overlay.INFO, '进门后松手就接着打（最多等 3 分钟）')), 4.)
+            alert.reset_mock()
+            task.show_hotel_handoff(waiting=False)
+            alert.assert_called_once_with([(log_overlay.GOOD, '自动接着打了，键盘鼠标先别动')], 5.)
+
     def stay(self, scenes, error=None, info=None, settings=None, **options):
         """用 tests/test_hotel_flow.py 的画面替身，但从 HotelTask.run 进入真实 run_hotel。"""
         real = hotel.run_hotel

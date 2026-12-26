@@ -46,7 +46,8 @@
 - 城市地产、地产协助和只读任务共用 [地产识别](../src/estate_reader.py) 的 `read_estate`。流程只在需要读画面时加载 OK 模板。流程和识别模块都不得反向导入任务入口。历练观察器由历练入口传入，公共战斗不再直接导入它。
 - 抽卡的 `page/board/paint/poster` 负责显示；`names/sheets/records/stats` 是数据层；`record_ui` 只读画面；`importer` 对接任务队列和输入，页面只经 `run`/返回类型 `Result` 交接。不要把整个 `src.gacha` 归入界面，也不要把读取画面当成可以发输入。
 - 日常方案和设置表单从 [任务登记表](../src/task_registry.py) 共用 `ADVANCED` 设置键。抽卡导入和停止说明从 [抽卡包](../src/gacha/__init__.py) 共用 `PROGRESS` 进度键。原有 `task_settings.ADVANCED`、`gacha.importer.PROGRESS` 仍可用，流程层直接读取数据定义。
-- 检查显示文件、行号和静态导入链。遇到未分层的辅助模块会沿依赖继续找，已分层模块按各自规则单独检查。任务登记和平台组装入口不会被当成页面的直接输入。`LEGACY` 仅保留旅馆人工接管提示对日志叠层的引用，改由上层传入提示回调后移除。新模块、其他符号或借辅助模块间接引入均不继承例外。间接导入不等于实际运行时调用，回调、字符串分派仍需要行为测试。
+- 旅馆流程判断何时等待玩家过门、何时恢复自动操作。任务入口通过 `HotelTask.show_hotel_handoff` 把状态显示在游戏画面上。没有显示回调时仍保留任务进度和停止保护。
+- 检查显示文件、行号和静态导入链。遇到未分层的辅助模块会沿依赖继续找，已分层模块按各自规则单独检查。任务登记和平台组装入口不会被当成页面的直接输入。当前没有历史导入豁免。间接导入不等于实际运行时调用，回调、字符串分派仍需要行为测试。
 - [冷启动入口检查](../tests/test_architecture_entries.py) 在独立解释器里分别先登记再分派、先分派再登记。具体活动的按需导入由 [activity_dispatch](../tests/test_activity_dispatch.py) 验证；替身的模块缓存/父包清理由 [#421](https://github.com/Xicheng-Z/ok-sp/pull/421) 和 [#439](https://github.com/Xicheng-Z/ok-sp/issues/439) 各自的回归负责，本检查不改测试顺序或放宽断言。两份架构测试均匹配现有 Windows PR 和便携发布测试的 `unittest discover` 分组，不需要改工作流。
 
 改共享接口时，在 [PR 模板](../.github/pull_request_template.md) 说明入口、交接、失败时如何停手、对照测试和未测项。协作方式见[贡献说明](../CONTRIBUTING.md#架构自检)。

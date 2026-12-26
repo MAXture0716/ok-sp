@@ -44,7 +44,7 @@ class HotelFlowTests(unittest.TestCase):
         now = [0]
         actions = []
         self.taken, self.walked, self.sent_at = [], [], []  # 每次取帧的时间；每趟走门结束的时间；每次操作的时间
-        self.shown = []  # 游戏画面上的大字提醒：(时间, 各行文字, 显示几秒)
+        self.shown = []  # 任务入口收到的提醒：(时间, 是否等待玩家过门)
         window = SimpleNamespace(hwnd=17)
 
         def next_frame():
@@ -55,6 +55,7 @@ class HotelFlowTests(unittest.TestCase):
         task = SimpleNamespace(
             config=config or {}, executor=SimpleNamespace(feature_set=object(), method=SimpleNamespace(hwnd_window=window)),
             next_frame=next_frame,
+            show_hotel_handoff=lambda *, waiting: self.shown.append((now[0], waiting)),
             sleep=lambda n: now.__setitem__(0, now[0]+n),
             check_exit_policy=lambda: None, info_set=Mock(), log_info=self.logs.append,
         )
@@ -164,8 +165,6 @@ class HotelFlowTests(unittest.TestCase):
             patch.object(hotel, 'player_pressing', side_effect=lambda: self.holding(now[0])),
             patch.object(hotel, 'window_away', side_effect=lambda: self.away(now[0])),
             patch.object(hotel, 'sleep', side_effect=task.sleep),
-            patch.object(hotel.log_overlay, 'alert', side_effect=lambda lines, seconds: self.shown.append(
-                (now[0], '，'.join(text for _, text in lines), seconds))),
             patch.object(hotel, 'DoorEyes', autospec=True, side_effect=eyes),
             patch.object(hotel, 'walk_through', autospec=True, side_effect=walk),
             patch.object(hotel, 'walk_to', autospec=True, side_effect=walk_to),
@@ -1439,10 +1438,10 @@ class HotelFlowTests(unittest.TestCase):
                 self.assertEqual(self.told('旅馆房间')[-1], room)
                 self.assertEqual([t for t in self.told() if t in (self.ASK, self.GO_ON)], [self.ASK, self.GO_ON])
                 self.assertEqual(self.told('旅馆走不进门'), ['换了几个地方环视，都没看到门标'])
-                texts = [text for _, text, _ in self.shown]   # 日志小窗默认关着，等的时候在游戏画面上也要一直看得到
-                self.assertEqual((set(texts[:-1]), texts[-1]), ({self.ASK}, self.GO_ON))
+                waiting = [state for _, state in self.shown]
+                self.assertEqual((set(waiting[:-1]), waiting[-1]), ({True}, False))
                 self.assertLess(self.shown[0][0]-self.walked[-1], 1)
-                self.assertTrue(all(b[0]-a[0] < a[2] for a, b in zip(self.shown, self.shown[1:])))
+                self.assertTrue(all(b[0]-a[0] < 4. for a, b in zip(self.shown, self.shown[1:])))
 
     def test_walking_by_hand_into_a_fight_with_the_frames_of_a_real_run(self):
         """12-25 实机：跨过门口时读到一次 3/12，接着没有房号就开打，方向键又按了五秒才松；打完、选完两张牌才读到两次 3/12。"""
@@ -1531,6 +1530,7 @@ class HotelFlowTests(unittest.TestCase):
                 msg, actions = self.by_hand(*[door]*40, failed=failed)
                 self.assertEqual((msg, actions), (text, []))
                 self.assertNotIn(self.ASK, self.told())
+                self.assertFalse(self.shown)
 
     def test_pausing_works_while_waiting(self):
         def paused(now):

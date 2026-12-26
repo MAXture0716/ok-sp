@@ -5,7 +5,7 @@ from src import task_settings
 from src.daily_flow import stop_outcome
 from src.tasks.CombatTask import TIMEOUT, CombatTask
 from src.daily_flow.modules import combat, hotel_difficulty, hotel_fight, hotel_roster, hotel_strategy, hotel_policy, hotel_special
-from src.daily_flow.modules.hotel import run_hotel
+from src.daily_flow.modules.hotel import GO_ON_NOTE, HAND_NOTE, run_hotel
 from src.daily_flow.modules.hotel_free import CFG_FREE
 from src.daily_flow.modules.hotel_perks import CFG_PERKS
 from src.daily_flow.modules.hotel_progress import HotelRound
@@ -130,3 +130,12 @@ class HotelTask(CombatTask):
             return last_result if total == 1 else f'已完成 {completed}/{total} 轮旅馆（末轮：{last_result}）。'
         finally:
             self._hotel_deadline = None
+
+    @staticmethod
+    def show_hotel_handoff(*, waiting):
+        """等待玩家过门时持续刷新大字提示，恢复自动操作时只提示一次。"""
+        from src import log_overlay
+        if waiting:
+            log_overlay.alert(((log_overlay.WARN, HAND_NOTE[0]), (log_overlay.INFO, HAND_NOTE[1])), 4.)
+        else:
+            log_overlay.alert([(log_overlay.GOOD, GO_ON_NOTE)], 5.)

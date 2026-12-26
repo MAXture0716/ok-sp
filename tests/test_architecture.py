@@ -49,9 +49,7 @@ GATEWAYS = ('src.start_queue', 'src.windows', 'src.child_session_runtime')
 # 页面只持有任务入口和返回值类型，不在 UI 内执行识图、翻页或键鼠逻辑。
 PAGE_HANDOFF = {('src.gacha.page', GACHA_RUNTIME + '.run'), ('src.gacha.page', GACHA_RUNTIME + '.Result')}
 # 每个既有导入只放行一次。新调用方、其他符号及间接路径均不继承；旧引用消失要去掉记录。
-LEGACY = {
-    (MODULES + '.hotel', 'src.log_overlay'),  # 交还人工时显示提示，改由上层注入后删除
-}
+LEGACY = set()
 
 
 def check_edge(source, target):
@@ -211,10 +209,12 @@ class ArchitectureTests(unittest.TestCase):
             origin + ':2 [src.bridge] -> src/bridge.py:1 [src.task_settings.ADVANCED]'])
         self.assertIn('历史依赖已消失', dependency_errors({}, {old})[0])
 
-    def test_shared_keys_cannot_reintroduce_page_or_runtime_dependencies(self):
+    def test_removed_references_cannot_reintroduce_page_or_runtime_dependencies(self):
         for source, target in (
             (FLOW + '.daily_presets', 'src.task_settings.ADVANCED'),
             (FLOW + '.stop_outcome', GACHA_RUNTIME + '.PROGRESS'),
+            (MODULES + '.hotel', 'src.log_overlay'),
+            (MODULES + '.hotel', 'src.log_overlay.alert'),
         ):
             with self.subTest(source=source):
                 self.assertTrue(check_edge(source, target))
