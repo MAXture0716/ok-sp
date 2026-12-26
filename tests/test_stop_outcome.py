@@ -1338,6 +1338,7 @@ class KnownTextTests(unittest.TestCase):
         'daily_flow/modules/activity_nav.py': ('navigate',), 'daily_flow/modules/coffee_nav.py': ('check',),
         'daily_flow/modules/combat.py': ('run_combat',), 'daily_flow/modules/hotel_fight.py': ('handoff',),
         'daily_flow/modules/hotel.py': ('stop_reason',),
+        'daily_flow/modules/hotel_wait.py': (),
         'daily_flow/modules/hotel_special.py': ('stop_reason',), 'daily_flow/modules/hotel_entry.py': (),
         'daily_flow/modules/hotel_difficulty.py': (), 'daily_flow/modules/hotel_door.py': (), 'daily_flow/modules/hotel_walk.py': (),
         'daily_flow/modules/training_run.py': ('execute', 'run_rounds', 'run_training'),
