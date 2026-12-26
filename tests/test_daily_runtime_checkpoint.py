@@ -322,26 +322,89 @@ class DailyCheckpointRuntimeLogicTests(unittest.TestCase):
         self.assertTrue(self.journal.has_pending())
 
     def test_config_and_spending_digest_and_cross_cycle_or_unknown_evidence_block_resume(self):
-        """配置变化、消费授权变更、跨周期、账号/预算不明均不可静默续跑或消费。"""
+        """保存端与预览端默认共用消费设置摘要；任一消费授权变动两端同步识别，未选追加不误伤，缺依据不可续跑。"""
+        from src import daily_resume_dialog as rdialog
+
         base_cfg = {
-            '城市地产': True, '邮件': True, '自动历练': False, '允许消耗精力领奖': False,
-            '每日送礼': True, '礼物不够就去买': False, '最多花多少古董币': 0,
-            '跨任务共享预算': False, '共享精力上限': 0,
-            '咖啡工坊': True, '保存执行报告': False, '总超时（秒）': 600,
+            '城市地产': True, '邮件': True, '自动历练': True, '允许消耗精力领奖': False,
+            '每日送礼': True, '每天送几个人': 1, '每人送几件': 3,
+            '礼物不够就去买': False, '先买哪种': '好感加得多的',
+            '古董币至少留多少': 0, '最多花多少古董币': 0,
+            '只送给这些人': [], '不送这些人': [], '不喜欢的也送': False,
+            '跨任务共享预算': False, '共享精力上限': 0, '共享精力预留': 0,
+            '共享空闲行程上限': 0, '共享空闲行程预留': 0,
+            '咖啡工坊': True, '希尔伯特旅馆': True, '速清空闲行程': True,
+            '红藤秘弈': False, '自动刷狼人': True,
+            '保存执行报告': False, '总超时（秒）': 600,
+            # 非白名单敏感字段不得污染摘要也不得落盘
+            'account': 'alice@example.com', 'uid': '99887766',
         }
-        order1, d1 = plan_order_and_digest(base_cfg, extra_configs={'extra_coffee': {'领取次数': 0}}, include_spending_keys=True)
+        base_extras = {
+            'extra_coffee': {'领取次数': 0},
+            'extra_hotel': {
+                '刷取次数': 1, '自动领取宝箱奖励': False, '领奖倍率': '单倍领取',
+                '四层速刷': False, '自动点会员特权': True,
+            },
+            'extra_idle': {'消耗模式': '部分', '部分领取次数': 1},
+            'extra_vine': {'领取次数': 0},
+            'extra_street': {'领取次数': 0, '抓几个就停': 3},
+        }
+
+        order1, d1 = plan_order_and_digest(base_cfg, extra_configs=base_extras)
+        dlg_order1, dlg_d1 = rdialog.current_order_and_digest(base_cfg, extra_configs=base_extras)
+        self.assertEqual((order1, d1), (dlg_order1, dlg_d1))
+
+        # 改变未勾选追加玩法（红藤秘弈=False；或关闭旅馆后改自动点会员特权）与非白名单字段，不得误伤本轮摘要
+        _, d_unselected = plan_order_and_digest(
+            {**base_cfg, 'account': 'bob@example.com', 'uid': '11223344'},
+            extra_configs={**base_extras, 'extra_vine': {'领取次数': 5}},
+        )
+        self.assertEqual(d1, d_unselected)
+
+        no_hotel_cfg = {**base_cfg, '希尔伯特旅馆': False}
+        _, d_no_hotel_on = plan_order_and_digest(no_hotel_cfg, extra_configs=base_extras)
+        _, d_no_hotel_off = plan_order_and_digest(
+            no_hotel_cfg,
+            extra_configs={**base_extras, 'extra_hotel': {**base_extras['extra_hotel'], '自动点会员特权': False}},
+        )
+        self.assertEqual(d_no_hotel_on, d_no_hotel_off)
+        self.assertEqual(
+            rdialog.current_order_and_digest(no_hotel_cfg, extra_configs=base_extras),
+            rdialog.current_order_and_digest(
+                no_hotel_cfg,
+                extra_configs={**base_extras, 'extra_hotel': {**base_extras['extra_hotel'], '自动点会员特权': False}},
+            ),
+        )
+
+        # 每一项消费授权、共享预算、旅馆宝箱/倍率与已选追加玩法变化，保存端与预览端必须同步改变且保持一致
         for label, changed_cfg, changed_extra in (
-            ('礼物自动购买切换', {**base_cfg, '礼物不够就去买': True}, {'extra_coffee': {'领取次数': 0}}),
-            ('送礼金额上限变更', {**base_cfg, '最多花多少古董币': 5000}, {'extra_coffee': {'领取次数': 0}}),
-            ('精力领奖授权切换', {**base_cfg, '允许消耗精力领奖': True}, {'extra_coffee': {'领取次数': 0}}),
-            ('共享预算开关/上限变更', {**base_cfg, '跨任务共享预算': True, '共享精力上限': 120}, {'extra_coffee': {'领取次数': 0}}),
-            ('追加玩法领取次数变更', base_cfg, {'extra_coffee': {'领取次数': 2}}),
+            ('礼物自动购买切换', {**base_cfg, '礼物不够就去买': True}, base_extras),
+            ('送礼金额上限变更', {**base_cfg, '最多花多少古董币': 5000}, base_extras),
+            ('送礼古董币预留变更', {**base_cfg, '古董币至少留多少': 2000}, base_extras),
+            ('送礼对象名单变更', {**base_cfg, '只送给这些人': ['汀思黎']}, base_extras),
+            ('历练精力领奖授权切换', {**base_cfg, '允许消耗精力领奖': True}, base_extras),
+            ('共享预算开关切换', {**base_cfg, '跨任务共享预算': True}, base_extras),
+            ('共享精力上限变更', {**base_cfg, '共享精力上限': 120}, base_extras),
+            ('共享精力预留变更', {**base_cfg, '共享精力预留': 60}, base_extras),
+            ('共享空闲行程上限变更', {**base_cfg, '共享空闲行程上限': 40}, base_extras),
+            ('共享空闲行程预留变更', {**base_cfg, '共享空闲行程预留': 20}, base_extras),
+            ('咖啡领取次数变更', base_cfg, {**base_extras, 'extra_coffee': {'领取次数': 2}}),
+            ('旅馆自动领取宝箱切换', base_cfg, {**base_extras, 'extra_hotel': {**base_extras['extra_hotel'], '自动领取宝箱奖励': True}}),
+            ('旅馆领奖倍率变更', base_cfg, {**base_extras, 'extra_hotel': {**base_extras['extra_hotel'], '领奖倍率': '双倍领取'}}),
+            ('旅馆刷取次数变更', base_cfg, {**base_extras, 'extra_hotel': {**base_extras['extra_hotel'], '刷取次数': 3}}),
+            ('旅馆四层速刷切换', base_cfg, {**base_extras, 'extra_hotel': {**base_extras['extra_hotel'], '四层速刷': True}}),
+            ('旅馆自动点会员特权切换', base_cfg, {**base_extras, 'extra_hotel': {**base_extras['extra_hotel'], '自动点会员特权': False}}),
+            ('速清消耗模式切换', base_cfg, {**base_extras, 'extra_idle': {'消耗模式': '全部', '部分领取次数': 1}}),
+            ('速清部分领取次数变更', base_cfg, {**base_extras, 'extra_idle': {'消耗模式': '部分', '部分领取次数': 3}}),
+            ('狼人领取次数变更', base_cfg, {**base_extras, 'extra_street': {'领取次数': 2, '抓几个就停': 3}}),
         ):
             with self.subTest(label=label):
-                _, d2 = plan_order_and_digest(changed_cfg, extra_configs=changed_extra, include_spending_keys=True)
-                self.assertNotEqual(d1, d2)
+                o_rt, d_rt = plan_order_and_digest(changed_cfg, extra_configs=changed_extra)
+                o_dlg, d_dlg = rdialog.current_order_and_digest(changed_cfg, extra_configs=changed_extra)
+                self.assertEqual((o_rt, d_rt), (o_dlg, d_dlg))
+                self.assertNotEqual(d1, d_rt)
 
-        # 默认保存（缺账号、缺周期、缺预算）-> preview_resume 明确标为不可续跑
+        # 默认保存（关闭保存执行报告、缺账号、缺周期、缺预算）-> 断点可落盘且无敏感信息，preview_resume 不可续跑
         rec = RuntimeCheckpointRecorder(self.store, order1, d1)
         self.assertTrue(rec.try_begin())
         try:
@@ -351,6 +414,9 @@ class DailyCheckpointRuntimeLogicTests(unittest.TestCase):
             self.assertTrue(rec.on_progress(rep, activated=True))
         finally:
             rec.close()
+        raw_text = self.store.path.read_text(encoding='utf-8')
+        for forbidden in ('alice@example.com', '99887766', '礼物不够就去买', '共享精力上限'):
+            self.assertNotIn(forbidden, raw_text)
         loaded = self.store.load()
         pv = preview_resume(
             loaded,
@@ -606,6 +672,206 @@ class DailyRuntimeEndToEndPreviewTests(unittest.TestCase):
                 'roam': 'partial',
                 'detective': 'done',
             })
+
+    def test_real_ok_config_save_restart_preview_spending_guard_and_legacy_checkpoint(self):
+        """真实 OK Config 对象（含旅馆/咖啡/速清/狼人）：保存→重启→预览两端一致、消费变动阻断旧授权、旧断点可读、待核与脱敏成立。"""
+        from ok.util.config import Config
+        from src import daily_resume_dialog as rdialog
+        from src.tasks import ActivityTask as act_mod
+        from src.tasks import DailyUnifiedTask as daily_mod
+        from src.tasks import HotelTask as hotel_mod
+        from src.tasks import StreetHuntTask as street_mod
+
+        with patch.object(Config, 'config_folder', str(self.tmp)):
+            def build_tasks():
+                executor = MagicMock(exit_event=MagicMock(is_set=lambda: False), exit_after_task=False)
+                daily = daily_mod.DailyUnifiedTask(executor=executor, app=None)
+                hotel = hotel_mod.HotelTask(executor=executor, app=None)
+                coffee = act_mod.CoffeeTask(executor=executor, app=None)
+                idle = act_mod.CoffeeIdleTask(executor=executor, app=None)
+                street = street_mod.StreetHuntTask(executor=executor, app=None)
+                for t in (daily, hotel, coffee, idle, street):
+                    t.load_config()
+                executor.onetime_tasks = [daily, hotel, coffee, idle, street]
+                return daily, hotel, coffee, idle, street
+
+            daily, hotel, coffee, idle, street = build_tasks()
+            self.assertIsInstance(daily.config, Config)
+            self.assertIsInstance(hotel.config, Config)
+            self.assertIsInstance(coffee.config, Config)
+
+            # 关闭「保存执行报告」，勾选日常 + 每日送礼 + 旅馆 + 咖啡（使用真实 OK Config 持久化保存）
+            daily.config['保存执行报告'] = False
+            daily.config['城市地产'] = True
+            daily.config['邮件'] = True
+            daily.config['自动历练'] = True
+            daily.config['允许消耗精力领奖'] = False
+            daily.config['每日送礼'] = True
+            daily.config['礼物不够就去买'] = False
+            daily.config['最多花多少古董币'] = 0
+            daily.config['希尔伯特旅馆'] = True
+            daily.config['咖啡工坊'] = True
+            daily.config['速清空闲行程'] = False
+            daily.config['自动刷狼人'] = False
+            hotel.config['自动领取宝箱奖励'] = False
+            hotel.config['领奖倍率'] = '单倍领取'
+            hotel.config['自动点会员特权'] = True
+            coffee.config['领取次数'] = 0
+
+            # 1. 保存端与预览端使用同一套逻辑，配置不变时完全一致
+            rt_order, rt_digest = plan_order_and_digest(daily.config, daily=daily)
+            dlg_order, dlg_digest = rdialog.current_order_and_digest(daily.config, task=daily)
+            self.assertEqual((rt_order, rt_digest), (dlg_order, dlg_digest))
+
+            rec = create_recorder_for_task(
+                daily, daily.config, cycle_key='2026-12-26', account_digest='acct_ok_demo',
+            )
+            self.assertEqual((rec.order, rec.config_digest), (dlg_order, dlg_digest))
+            self.assertTrue(rec.try_begin())
+            try:
+                rep = DailyReport.create()
+                rep.modules.append(
+                    _ok_result('estate', '城市地产', note=r'OCR原文=测试账号 UID 776655 C:\Users\demo\secret.png')
+                )
+                rep.finish('partial')
+                self.assertTrue(rec.on_progress(rep, activated=True))
+            finally:
+                rec.close()
+
+            # 关闭保存执行报告时仍落盘断点，且脱敏不含路径/UID/OCR原文
+            cp_file = rdialog.checkpoint_path_for(daily)
+            self.assertTrue(cp_file.is_file())
+            raw_saved = cp_file.read_text(encoding='utf-8')
+            for leaked in ('测试账号', '776655', 'secret.png', self.tmp.name, '礼物不够就去买'):
+                self.assertNotIn(leaked, raw_saved)
+
+            # 2. 模拟重启：重新构建真实任务并重新 load_config()，配置未变 -> 两端摘要一致、预览可识别可继续项
+            daily2, hotel2, coffee2, _, _ = build_tasks()
+            restarted_store = CheckpointStore(cp_file)
+            journal = rdialog.journal_for(cp_file)
+            o2, d2 = rdialog.current_order_and_digest(daily2.config, task=daily2)
+            self.assertEqual((o2, d2), (rt_order, rt_digest))
+
+            verified_budget = BudgetSnapshot(
+                enabled=True, confirmed=True, energy_remaining=120, idle_trip_remaining=60, source='shared_budget_374',
+            )
+            ok_model = rdialog.inspect_resume(
+                restarted_store,
+                current_order=o2,
+                current_config_digest=d2,
+                current_cycle_key='2026-12-26',
+                current_account_digest='acct_ok_demo',
+                current_budget=verified_budget,
+                journal=journal,
+            )
+            self.assertTrue(ok_model.has_checkpoint)
+            self.assertTrue(ok_model.can_resume)
+            self.assertTrue(ok_model.can_execute_spending)
+            self.assertEqual(ok_model.done_titles, ('城市地产',))
+
+            # 缺少预算授权依据 -> 禁止执行消费操作，且旅馆/送礼/咖啡/历练全部拦截
+            no_budget_model = rdialog.inspect_resume(
+                restarted_store,
+                current_order=o2,
+                current_config_digest=d2,
+                current_cycle_key='2026-12-26',
+                current_account_digest='acct_ok_demo',
+                current_budget=None,
+                journal=journal,
+            )
+            self.assertFalse(no_budget_model.can_execute_spending)
+            for title in ('自动历练', '每日送礼', '希尔伯特旅馆', '咖啡工坊'):
+                self.assertIn(title, no_budget_model.budget_blocked_titles)
+                self.assertNotIn(title, no_budget_model.runnable_titles)
+
+            # 3. 逐项改动消费设置：两端摘要同步变化，重启预览必须报 config_changed 且禁止沿用旧授权
+            mutations = (
+                ('礼物自动购买', lambda: daily2.config.__setitem__('礼物不够就去买', True), lambda: daily2.config.__setitem__('礼物不够就去买', False)),
+                ('送礼金额上限', lambda: daily2.config.__setitem__('最多花多少古董币', 8000), lambda: daily2.config.__setitem__('最多花多少古董币', 0)),
+                ('历练精力授权', lambda: daily2.config.__setitem__('允许消耗精力领奖', True), lambda: daily2.config.__setitem__('允许消耗精力领奖', False)),
+                ('共享预算开关', lambda: daily2.config.__setitem__('跨任务共享预算', True), lambda: daily2.config.pop('跨任务共享预算', None)),
+                ('共享预算上限', lambda: daily2.config.__setitem__('共享精力上限', 120), lambda: daily2.config.pop('共享精力上限', None)),
+                ('共享预算预留', lambda: daily2.config.__setitem__('共享空闲行程预留', 20), lambda: daily2.config.pop('共享空闲行程预留', None)),
+                ('咖啡领取次数', lambda: coffee2.config.__setitem__('领取次数', 2), lambda: coffee2.config.__setitem__('领取次数', 0)),
+                ('旅馆自动领宝箱', lambda: hotel2.config.__setitem__('自动领取宝箱奖励', True), lambda: hotel2.config.__setitem__('自动领取宝箱奖励', False)),
+                ('旅馆领奖倍率', lambda: hotel2.config.__setitem__('领奖倍率', '双倍领取'), lambda: hotel2.config.__setitem__('领奖倍率', '单倍领取')),
+                ('旅馆自动点会员特权', lambda: hotel2.config.__setitem__('自动点会员特权', False), lambda: hotel2.config.__setitem__('自动点会员特权', True)),
+            )
+            for label, apply_change, revert_change in mutations:
+                with self.subTest(mutation=label):
+                    apply_change()
+                    try:
+                        mut_rt_o, mut_rt_d = plan_order_and_digest(daily2.config, daily=daily2)
+                        mut_dlg_o, mut_dlg_d = rdialog.current_order_and_digest(daily2.config, task=daily2)
+                        self.assertEqual((mut_rt_o, mut_rt_d), (mut_dlg_o, mut_dlg_d))
+                        self.assertNotEqual(mut_dlg_d, rt_digest)
+                        mut_model = rdialog.inspect_resume(
+                            restarted_store,
+                            current_order=mut_dlg_o,
+                            current_config_digest=mut_dlg_d,
+                            current_cycle_key='2026-12-26',
+                            current_account_digest='acct_ok_demo',
+                            current_budget=verified_budget,
+                            journal=journal,
+                        )
+                        self.assertTrue(mut_model.has_checkpoint)
+                        self.assertFalse(mut_model.can_resume)
+                        self.assertFalse(mut_model.can_execute_spending)
+                        self.assertEqual(mut_model.reason_code, 'config_changed')
+                    finally:
+                        revert_change()
+
+            # 4. 写入真实待核验记录：预览阻断且清除旧断点不删除待核记录
+            journal.for_module('mail').begin(
+                ActionPlan('mail', 'mail-1', 'reward_mail', 'mail_all', '领取全部邮件', mutating=True)
+            )
+            locked_model = rdialog.inspect_resume(
+                restarted_store,
+                current_order=o2,
+                current_config_digest=d2,
+                current_cycle_key='2026-12-26',
+                current_account_digest='acct_ok_demo',
+                current_budget=verified_budget,
+                journal=journal,
+            )
+            self.assertFalse(locked_model.can_execute_spending)
+            self.assertIn('邮件', locked_model.pending_titles)
+            self.assertIn('daily-pending-mail.json', locked_model.live_pending_files)
+            rdialog.clear_checkpoint_only(restarted_store)
+            self.assertFalse(restarted_store.exists())
+            self.assertTrue((self.tmp / 'daily-pending-mail.json').is_file())
+
+            # 5. 旧断点可读且禁止静默沿用旧授权（使用旧版 include_spending_keys=False 摘要模拟旧断点）
+            (self.tmp / 'daily-pending-mail.json').unlink()
+            legacy_order, legacy_digest = plan_order_and_digest(daily2.config, daily=daily2, include_spending_keys=False)
+            self.assertNotEqual(legacy_digest, d2)
+            legacy_cp = from_daily_report(
+                rep,
+                legacy_order,
+                cycle_key='2026-12-26',
+                account_digest='acct_ok_demo',
+                config_digest=legacy_digest,
+                budget=verified_budget,
+                stop_reason='manual_f10',
+            )
+            restarted_store.save(legacy_cp)
+            legacy_loaded = restarted_store.load()
+            self.assertIsNotNone(legacy_loaded)
+            self.assertEqual(legacy_loaded.config_digest, legacy_digest)
+            legacy_model = rdialog.inspect_resume(
+                restarted_store,
+                current_order=o2,
+                current_config_digest=d2,
+                current_cycle_key='2026-12-26',
+                current_account_digest='acct_ok_demo',
+                current_budget=verified_budget,
+                journal=journal,
+            )
+            self.assertTrue(legacy_model.has_checkpoint)
+            self.assertEqual(legacy_model.done_titles, ('城市地产',))
+            self.assertFalse(legacy_model.can_resume)
+            self.assertFalse(legacy_model.can_execute_spending)
+            self.assertEqual(legacy_model.reason_code, 'config_changed')
 
 
 if __name__ == '__main__':

@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 from src import daily_resume_dialog as rdialog
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
+from src.daily_flow.daily_checkpoint_runtime import plan_order_and_digest
 from src.daily_flow.daily_resume import (
     BudgetSnapshot,
     CheckpointStore,
@@ -239,6 +240,105 @@ class ResumePreviewLogicTests(unittest.TestCase):
             self.assertTrue(model_b.can_resume)
         finally:
             os.chdir(prev_cwd)
+
+    def test_unified_spending_digest_consistency_legacy_checkpoint_and_spending_blocks(self):
+        """保存端与预览端共用消费摘要；旧断点可读但不沿用旧授权，缺预算时旅馆与送礼亦拦截。"""
+        cfg = {
+            '城市地产': True,
+            '邮件': True,
+            '自动历练': True,
+            '允许消耗精力领奖': False,
+            '每日送礼': True,
+            '礼物不够就去买': False,
+            '最多花多少古董币': 0,
+            '跨任务共享预算': False,
+            '共享精力上限': 0,
+            '共享精力预留': 0,
+            '共享空闲行程上限': 0,
+            '共享空闲行程预留': 0,
+            '希尔伯特旅馆': True,
+            '咖啡工坊': True,
+            '保存执行报告': False,
+        }
+        extras_cfg = {
+            'extra_hotel': {
+                '刷取次数': 1, '自动领取宝箱奖励': False, '领奖倍率': '单倍领取',
+                '四层速刷': False, '自动点会员特权': True,
+            },
+            'extra_coffee': {'领取次数': 0},
+        }
+        rt_order, rt_digest = plan_order_and_digest(cfg, extra_configs=extras_cfg)
+        dlg_order, dlg_digest = rdialog.current_order_and_digest(cfg, extra_configs=extras_cfg)
+        self.assertEqual((rt_order, rt_digest), (dlg_order, dlg_digest))
+
+        # 已选旅馆仅切换「自动点会员特权」时两端摘要同步变化；未选旅馆时切换该项不影响摘要
+        perks_off_extras = {**extras_cfg, 'extra_hotel': {**extras_cfg['extra_hotel'], '自动点会员特权': False}}
+        self.assertEqual(
+            plan_order_and_digest(cfg, extra_configs=perks_off_extras),
+            rdialog.current_order_and_digest(cfg, extra_configs=perks_off_extras),
+        )
+        self.assertNotEqual(dlg_digest, rdialog.current_order_and_digest(cfg, extra_configs=perks_off_extras)[1])
+        cfg_no_hotel = {**cfg, '希尔伯特旅馆': False}
+        self.assertEqual(
+            rdialog.current_order_and_digest(cfg_no_hotel, extra_configs=extras_cfg),
+            rdialog.current_order_and_digest(cfg_no_hotel, extra_configs=perks_off_extras),
+        )
+
+        # 1. 旧版未含消费键的断点仍可读出，但在新版含消费键的预览下禁止沿用旧授权
+        old_order, old_digest = plan_order_and_digest(cfg, extra_configs=extras_cfg, include_spending_keys=False)
+        self.assertNotEqual(old_digest, dlg_digest)
+        rep = DailyReport.create()
+        rep.modules = [
+            ModuleResult('estate', ModuleStatus.COMPLETED, '城市地产', verified_actions=1, note='已完成'),
+            ModuleResult('gift', ModuleStatus.PENDING, '每日送礼', note='未开始'),
+            ModuleResult('extra_hotel', ModuleStatus.PENDING, '希尔伯特旅馆', note='未开始'),
+            ModuleResult('extra_coffee', ModuleStatus.PENDING, '咖啡工坊', note='未开始'),
+        ]
+        rep.finish('partial')
+        legacy_cp = from_daily_report(
+            rep, old_order, cycle_key='2026-12-26', account_digest='acct_1',
+            config_digest=old_digest, stop_reason='manual_f10',
+        )
+        self.store.save(legacy_cp)
+
+        verified_budget = BudgetSnapshot(enabled=True, confirmed=True, energy_remaining=90, idle_trip_remaining=40, source='shared_budget_374')
+        legacy_model = rdialog.inspect_resume(
+            self.store,
+            current_order=dlg_order,
+            current_config_digest=dlg_digest,
+            current_cycle_key='2026-12-26',
+            current_account_digest='acct_1',
+            current_budget=verified_budget,
+            journal=self.journal,
+        )
+        self.assertTrue(legacy_model.has_checkpoint)
+        self.assertEqual(legacy_model.done_titles, ('城市地产',))
+        self.assertFalse(legacy_model.can_resume)
+        self.assertFalse(legacy_model.can_execute_spending)
+        self.assertEqual(legacy_model.reason_code, 'config_changed')
+        for spend_title in ('每日送礼', '希尔伯特旅馆', '咖啡工坊'):
+            self.assertIn(spend_title, legacy_model.budget_blocked_titles)
+
+        # 2. 新版断点在配置未变但缺少预算依据时，旅馆与送礼均进入消费拦截列表
+        new_cp = from_daily_report(
+            rep, rt_order, cycle_key='2026-12-26', account_digest='acct_1',
+            config_digest=rt_digest, stop_reason='manual_f10',
+        )
+        self.store.save(new_cp)
+        no_budget_model = rdialog.inspect_resume(
+            self.store,
+            current_order=dlg_order,
+            current_config_digest=dlg_digest,
+            current_cycle_key='2026-12-26',
+            current_account_digest='acct_1',
+            current_budget=None,
+            journal=self.journal,
+        )
+        self.assertTrue(no_budget_model.can_resume)
+        self.assertFalse(no_budget_model.can_execute_spending)
+        for spend_title in ('每日送礼', '希尔伯特旅馆', '咖啡工坊'):
+            self.assertIn(spend_title, no_budget_model.budget_blocked_titles)
+            self.assertNotIn(spend_title, no_budget_model.runnable_titles)
 
 
 @unittest.skipUnless(all(importlib.util.find_spec(m) for m in ('ok', 'PySide6')), '需要 OK 和 Qt')
@@ -475,6 +575,77 @@ class ResumePreviewOffscreenUITests(unittest.TestCase):
         self.assertLess(pend_html.index(f'{PENDING_LINK}#daily-pending.json'), pend_html.index('足迹缺口建议（只读）'))
         self.assertLess(pend_html.index('足迹缺口建议（只读）'), pend_html.index(PENDING_ENTRY))
         self.assertIsNone(attach_pending_entry(layout, journal=self.journal))
+
+    def test_show_resume_preview_reads_selected_extra_spending_changes(self):
+        """真实桌面弹窗恢复预览：自动读取已选旅馆/咖啡真实 Config，改动旅馆倍率或咖啡领取次数即拦截旧授权。"""
+        from ok import og
+        from ok.ui.qt.kit import Dialog
+        from ok.util.config import Config
+        from src.tasks.ActivityTask import CoffeeTask
+        from src.tasks.DailyUnifiedTask import DailyUnifiedTask
+        from src.tasks.HotelTask import HotelTask
+
+        self.enterContext(patch.object(Config, 'config_folder', str(self.tmp)))
+        executor = MagicMock(paused=True, current_task=None, exclusive_owner=None, basic_options={})
+        daily = DailyUnifiedTask(executor=executor, app=None)
+        hotel = HotelTask(executor=executor, app=None)
+        coffee = CoffeeTask(executor=executor, app=None)
+        for t in (daily, hotel, coffee):
+            t.load_config()
+        daily.config['保存执行报告'] = False
+        daily.config['希尔伯特旅馆'] = True
+        daily.config['咖啡工坊'] = True
+        hotel.config['自动领取宝箱奖励'] = False
+        hotel.config['领奖倍率'] = '单倍领取'
+        coffee.config['领取次数'] = 0
+        executor.onetime_tasks = [daily, hotel, coffee]
+
+        order, digest = plan_order_and_digest(daily.config, daily=daily)
+        rep = DailyReport.create()
+        rep.modules = [ModuleResult('estate', ModuleStatus.COMPLETED, '城市地产', verified_actions=1)]
+        rep.finish('partial')
+        cp = from_daily_report(
+            rep, order, cycle_key='2026-12-26', account_digest='acct_ui',
+            config_digest=digest, stop_reason='manual_f10',
+        )
+        cp_store = CheckpointStore(rdialog.checkpoint_path_for(daily))
+        cp_store.save(cp)
+
+        # 修改已选旅馆倍率与咖啡领取次数 -> 打开弹窗预览须识别为 config_changed，且不自动开跑
+        hotel.config['领奖倍率'] = '双倍领取'
+        coffee.config['领取次数'] = 2
+
+        from PySide6.QtWidgets import QWidget
+        parent_win = QWidget()
+        parent_win.resize(1000, 900)
+        self.addCleanup(parent_win.deleteLater)
+        desk = MagicMock(task=daily)
+        desk.window.return_value = parent_win
+        seen = []
+
+        def fake_exec(dlg):
+            seen.append(dlg.model)
+            return False
+
+        verified_budget = BudgetSnapshot(enabled=True, confirmed=True, energy_remaining=120, idle_trip_remaining=60, source='shared_budget_374')
+        with patch.object(og, 'app', SimpleNamespace(tr=lambda s: s), create=True), \
+                patch('src.daily_preset_dialog.busy', return_value=False), \
+                patch.object(Dialog, 'exec', fake_exec):
+            model = rdialog.show_resume_preview(
+                desk,
+                store=cp_store,
+                journal=rdialog.journal_for(cp_store.path),
+                current_cycle_key='2026-12-26',
+                current_account_digest='acct_ui',
+                current_budget=verified_budget,
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertIs(model, seen[0])
+        self.assertTrue(model.has_checkpoint)
+        self.assertFalse(model.can_resume)
+        self.assertFalse(model.can_execute_spending)
+        self.assertEqual(model.reason_code, 'config_changed')
+        executor.start.assert_not_called()
 
 
 if __name__ == '__main__':

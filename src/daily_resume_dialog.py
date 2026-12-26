@@ -6,12 +6,13 @@
 - 打开助手、重启或查看结果页绝不自动开跑、不发送任何游戏输入。
 - 缺少实时预算、账号、刷新周期或待核验记录来源依据时，明确显示原因并禁止执行消费操作。
 """
+from collections.abc import Mapping
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from typing import Iterable
 
-from src.daily_flow import daily_order, daily_resume as resume, extras
+from src.daily_flow import daily_checkpoint_runtime as checkpoint_runtime, daily_resume as resume
 from src.daily_flow.journal import (
     ActionJournal,
     DEFAULT_PENDING_PATH,
@@ -19,23 +20,20 @@ from src.daily_flow.journal import (
     list_pending_records,
 )
 
-# 仅读取本机用于配置变化核对的常规白名单键（不含账号、UID、凭据）
+# 与保存端共用同一套配置摘要白名单键（含消费授权、共享预算与已选追加玩法）
 _DIGEST_OPTION_KEYS = (
-    '自动历练', '历练目标', '日常筹备', '潜质探索', '行装整顿', '手法积累', '重案回顾',
-    '领取倍率', '本轮精力预算（0仅单场）', '预留精力（0不预留）', '体力药上限（每次运行，0不用）',
-    '保存执行报告', '总超时（秒）',
+    *checkpoint_runtime.DIGEST_OPTION_KEYS,
+    *checkpoint_runtime.SPENDING_DIGEST_OPTION_KEYS,
 )
+# 预览端保守消费模块集合：除 daily_resume.SPENDING_MODULES 外，亦对旅馆宝箱领奖与送礼购礼保持缺预算拦截
+_PREVIEW_SPENDING_MODULES = frozenset(resume.SPENDING_MODULES) | frozenset(('extra_hotel', 'gift'))
 
 
 def checkpoint_path_for(task=None, *, config_folder: Path | str | None = None) -> Path:
     """确定当前任务或配置目录对应的断点文件路径（默认 configs/daily-resume.json）。"""
-    if config_folder is not None:
-        return Path(config_folder) / resume.DEFAULT_CHECKPOINT_PATH.name
-    config = getattr(task, 'config', None)
+    config = getattr(task, 'config', None) if task is not None else None
     cfg_file = getattr(config, 'config_file', None)
-    if cfg_file:
-        return Path(cfg_file).with_name(resume.DEFAULT_CHECKPOINT_PATH.name)
-    return resume.DEFAULT_CHECKPOINT_PATH
+    return checkpoint_runtime.checkpoint_path_for(cfg_file, config_folder=config_folder)
 
 
 def journal_for(checkpoint_path: Path) -> ActionJournal:
@@ -47,25 +45,22 @@ def journal_for(checkpoint_path: Path) -> ActionJournal:
     )
 
 
-def current_order_and_digest(config: dict | None) -> tuple[tuple[str, ...], str]:
-    """从当前一键日常配置提取有序模块 ID 与配置摘要，用于校验方案/顺序是否变动。"""
-    if not isinstance(config, dict):
-        return (), resume.compute_config_digest(())
-    arranged_labels = daily_order.arranged(config)
-    label_to_id = {label: mod_id for mod_id, label in daily_order.KEYS.items()}
-    ordered_ids = []
-    for label in arranged_labels:
-        mod_id = label_to_id.get(label)
-        if not mod_id:
-            continue
-        if config.get(label) is True:
-            ordered_ids.append(mod_id)
-    for label in extras.TASKS:
-        mod_id = label_to_id.get(label)
-        if mod_id and config.get(label) is True and mod_id not in ordered_ids:
-            ordered_ids.append(mod_id)
-    options = {k: config.get(k) for k in _DIGEST_OPTION_KEYS if k in config}
-    return tuple(ordered_ids), resume.compute_config_digest(ordered_ids, options)
+def current_order_and_digest(
+    config: Mapping | None,
+    *,
+    task=None,
+    extra_configs: Mapping[str, Mapping] | None = None,
+    fallback_order: Iterable[str] = (),
+    include_spending_keys: bool = True,
+) -> tuple[tuple[str, ...], str]:
+    """与断点保存端共用同一套顺序与消费设置摘要计算逻辑。"""
+    return checkpoint_runtime.plan_order_and_digest(
+        config,
+        daily=task,
+        extra_configs=extra_configs,
+        fallback_order=fallback_order,
+        include_spending_keys=include_spending_keys,
+    )
 
 
 @dataclass(frozen=True)
@@ -205,7 +200,14 @@ def inspect_resume(
             in_progress=in_progress,
         )
         for step in plan.steps:
-            if step.action == 'run':
+            is_extra_spend = (
+                budget_missing_for_spend
+                and step.module_id in _PREVIEW_SPENDING_MODULES
+                and step.module_id not in free_set
+            )
+            if step.action in ('run', 'run_remaining') and is_extra_spend:
+                budget_blocked_titles.append(step.title)
+            elif step.action == 'run':
                 runnable_titles.append(step.title)
             elif step.action == 'run_remaining':
                 runnable_titles.append(f'{step.title}（仅续剩余 {step.remaining_units} 次/步）')
@@ -229,7 +231,7 @@ def inspect_resume(
     else:
         # 即使因缺少周期/账号/待核验依据或方案变化而不能直接沿用旧进度，仍只读展示可继续候选与拦截项（绝不自动开跑）
         for item in (*preview.not_started, *preview.partial, *preview.failed):
-            is_spend = item.module_id in resume.SPENDING_MODULES and item.module_id not in free_set
+            is_spend = item.module_id in _PREVIEW_SPENDING_MODULES and item.module_id not in free_set
             if item.state == 'partial' and item.remaining_units is None:
                 recheck_titles.append(item.title)
             elif is_spend:
@@ -326,7 +328,7 @@ def show_resume_preview(
     cp_path = checkpoint_path_for(task) if store is None else store.path
     active_store = store or resume.CheckpointStore(cp_path)
     active_journal = journal or journal_for(cp_path)
-    order, digest = current_order_and_digest(getattr(task, 'config', None))
+    order, digest = current_order_and_digest(getattr(task, 'config', None), task=task)
 
     model = inspect_resume(
         active_store,
