@@ -42,8 +42,10 @@
 运行 `python -m unittest tests.test_architecture -v`。[依赖检查](../tests/test_architecture.py) 只解析 Python 源文件，包含函数内和相对导入。现有 Windows 测试分组会自动发现它。
 
 - `daily_flow` 不引入任务入口、指定桌面页面或 Qt。测试中列出的公共核心只能引用 `modules` 中登记的公共组件。旅馆模块不得引入探索包。
-- 受检页面不得直接引入列出的游戏输入驱动。工坊数据与传输模块、独立任务登记表不得引用页面、Qt 或任务类。公共战斗入口不得恢复 `hotel` 模式开关。
+- 受检页面不得引入列出的游戏输入驱动。总览、断点恢复和日常方案对话框属于界面层；日志叠层与设置表单也按展示侧处理。工坊数据与传输模块、独立任务登记表不得引用页面、Qt、输入驱动或任务类。公共战斗入口不得恢复 `hotel` 模式开关。
 - 城市地产、地产协助和只读任务共用 [地产识别](../src/estate_reader.py) 的 `read_estate`。流程只在需要读画面时加载 OK 模板。流程和识别模块都不得反向导入任务入口。历练观察器由历练入口传入，公共战斗不再直接导入它。
-- 静态检查只覆盖列出的直接依赖。动态加载、间接调用、按任务名分支、回调副作用与实际按键行为由审查者结合差异和行为测试核对。检查报错时沿调用方修正依赖，勿用延迟加载隐藏问题。
+- 抽卡的 `page/board/paint/poster` 负责显示；`names/sheets/records/stats` 是数据层；`record_ui` 只读画面；`importer` 对接任务队列和输入，页面只经 `run`/返回类型 `Result` 交接。不要把整个 `src.gacha` 归入界面，也不要把读取画面当成可以发输入。
+- 检查显示文件、行号和静态导入链。遇到未分层的辅助模块会沿依赖继续找；已分层模块按各自规则单独检查，任务登记/平台组装入口不会被当成页面的直接输入。三个历史引用逐条记录在 `LEGACY`，标明移除条件；新模块、其他符号或借辅助模块间接引入均不继承例外。间接导入不等于实际运行时调用；回调、字符串分派仍需要行为测试。
+- [冷启动入口检查](../tests/test_architecture_entries.py) 在独立解释器里分别先登记再分派、先分派再登记。具体活动的按需导入由 [activity_dispatch](../tests/test_activity_dispatch.py) 验证；替身的模块缓存/父包清理由 [#421](https://github.com/Xicheng-Z/ok-sp/pull/421) 和 [#439](https://github.com/Xicheng-Z/ok-sp/issues/439) 各自的回归负责，本检查不改测试顺序或放宽断言。两份架构测试均匹配现有 Windows PR 和便携发布测试的 `unittest discover` 分组，不需要改工作流。
 
 改共享接口时，在 [PR 模板](../.github/pull_request_template.md) 说明入口、交接、失败时如何停手、对照测试和未测项。协作方式见[贡献说明](../CONTRIBUTING.md#架构自检)。
