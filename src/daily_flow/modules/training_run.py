@@ -81,6 +81,19 @@ def _aim_stop_reached(after, sign, speed, tolerance):
     return abs(predicted) <= tolerance or predicted * sign < 0
 
 
+def _can_aim_sweep(native):
+    """是否可用平滑连续对中；有同名方法不代表当前模式可用（如后台 LiveInput）。
+
+    驱动可用显式 `training_aim_sweep_available()` 声明当前能力；旧驱动/测试替身
+    没有这个查询时仍按是否提供 `training_aim_sweep` 判断。不可用时走既有
+    `training_turn` 逐步退化，不能把后台模式误当可用后在中途抛错。
+    """
+    if not callable(getattr(native, 'training_aim_sweep', None)):
+        return False
+    available = getattr(native, 'training_aim_sweep_available', None)
+    return bool(available()) if callable(available) else True
+
+
 def regenerated(before, now):
     """两次精力读数相同，或只多出自然恢复的几点。"""
     return before is not None and now is not None and 0 <= now-before <= ENERGY_REGEN_MAX
@@ -1476,7 +1489,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                     else:
                         guide_direction = 'left_far'
                 guide = guide_direction
-                if hasattr(native, 'training_aim_sweep'):
+                if _can_aim_sweep(native):
                     # 平滑引路：鼠标线程持续同向转动，识别并行进行。初始方向只取
                     # 一次，之后即使途中丢帧也不再按左右页逐帧反向摆头。
                     if guide_deadline is None:
@@ -1542,7 +1555,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 raise RuntimeError(f'领奖点对中尝试 {attempts} 次后仍无法前进（已转 {turns} 次），停止输入')
             if turns >= turn_cap:
                 raise RuntimeError(f'领奖点对中 {turns} 次后仍在 x={point[0]:.0f}（dx={dx:+.0f}），停止转向')
-            if hasattr(native, 'training_aim_sweep'):
+            if _can_aim_sweep(native):
                 # 一次平滑连续无右键转向：独立鼠标线程按真实时间均匀移动，
                 # 识别并行观察星芒，到中线或越过中线立即停。途中丢帧（背景
                 # 变亮/遮挡使白光暂不可见）不能当成已经对中，保持同向继续观察。
@@ -1611,7 +1624,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                     guide_deadline = clock() + 60.0
                     guide_direction = 'right_far' if sign > 0 else 'left_far'
                 continue
-            outcome = native.training_turn('right_small' if dx > 0 else 'left_small', check_budget)
+            small_turn = 'right_small' if dx > 0 else 'left_small'
+            outcome = native.training_turn(small_turn, check_budget)
             attempts += 1
             if outcome == 'turned':
                 turns += 1
@@ -1619,7 +1633,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 raise RuntimeError(f'领奖点对中转向未执行（{outcome}），停止输入')
             # recentered 只把光标挪到可行起点，并没有转视角；下一帧重新认星再转。
             # edge_retry 同理未发送位移。二者都不能算转向，更不能据此说完成或继续前进。
-            task.info_set('历练星芒', f'{source} x={point[0]:.0f}, dx={dx:+.0f}；无右键 {direction} 尝试{attempts} → {outcome}；已转{turns}/{turn_cap}')
+            task.info_set('历练星芒', f'{source} x={point[0]:.0f}, dx={dx:+.0f}；无右键 {small_turn} 尝试{attempts} → {outcome}；已转{turns}/{turn_cap}')
             task.sleep(.12)
             current = sample(True)
         task.info_set('历练星芒', f'已对中：{source} x={point[0]:.0f}（容差±{center_tol}px），转向{turns}次；一次长按 W+Shift 并全程连点 F')

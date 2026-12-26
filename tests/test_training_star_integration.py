@@ -1,6 +1,7 @@
 """一键日常历练：星芒只在自动倍率战后采样，并接入既有领奖流程。"""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -152,8 +153,9 @@ class StarRewardFlowTests(unittest.TestCase):
         native = SimpleNamespace(click_client=click, activity_keys=keys,
                                  activity_tap_during_hold=tap, training_aim_sweep=sweep)
 
-        def combat(*args, **kwargs):
-            self.assertTrue(kwargs["training"])
+        def combat(*args, wait_reason, resume_wait, watch):
+            self.assertIs(wait_reason, tr.wait_for_clock)
+            self.assertEqual(resume_wait, 12)
             state[0] = tr.Scene("reward_world", reward_star=(1000, 400), reward_star_checked=True)
             return "模拟战斗结束"
 
@@ -169,6 +171,241 @@ class StarRewardFlowTests(unittest.TestCase):
         self.assertFalse(self.journal.has_pending())
         self.assertTrue(any(call.args and "历练星芒" in str(call.args[0])
                             for call in self.task.info_set.call_args_list))
+
+
+class StarGuidanceAndCapabilityTests(unittest.TestCase):
+    """引路/粗中细/停稳复核/超时停手/无平滑能力退化，均走真实 execute+star_reward 分支。"""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.journal = ActionJournal(root / "pending.json", root / "legacy.txt")
+        self.task = SimpleNamespace(config={tr.ALLOW: True, tr.RATE: tr.DOUBLE},
+                                    info_set=Mock(), sleep=Mock())
+        self.first = tr.Scene("enter", (1675, 987), 240, 4)
+
+    def _star(self, x, y=400):
+        return tr.Scene("reward_world", reward_star=(x, y),
+                        reward_star_checked=True, energy=240)
+
+    def _flow(self, *, reward_world, sweep=None, turn=None, available=None,
+              state=None, sweeps=None, record=None):
+        state = state if state is not None else {"current": None, "settle": []}
+        if state["current"] is None:
+            state["current"] = self.first
+        sweeps = sweeps if sweeps is not None else []
+        record = record if record is not None else {}
+        clicks = record.setdefault("clicks", [])
+        walks = record.setdefault("walks", [])
+        taps = record.setdefault("taps", [])
+
+        def single():
+            return tr.Scene("single", (1132, 762), 240, alternate=(1314, 611))
+
+        def double():
+            return tr.Scene("double", (1132, 762), 240, alternate=(1314, 477))
+
+        def sample(_reward=False):
+            if state["settle"]:
+                state["current"] = state["settle"].pop(0)
+            return state["current"]
+
+        def click(name, point, guard):
+            guard()
+            clicks.append(name)
+            if name == "training_enter":
+                state["current"] = tr.Scene("battle")
+            elif name == "training_single":
+                self.assertIs(self.journal.has_pending(), False)
+                state["current"] = double()
+            elif name == "training_confirm":
+                self.assertTrue(self.journal.has_pending())
+                state["current"] = tr.Scene("result", (708, 988), energy=240, double_badge=True)
+            elif name == "training_result":
+                state["current"] = tr.Scene("open_prompt", energy=240)
+            else:
+                self.fail(f"星芒流程不应点击 {name}")
+
+        def keys(buttons, seconds, guard, release_when=None):
+            guard()
+            if buttons == ("w", "shift"):
+                self.assertEqual(seconds, 6.0)
+                self.assertTrue(callable(release_when))
+                walks.append((buttons, seconds, release_when))
+                self.assertIs(release_when(), False)
+                state["current"] = tr.Scene("reward_prompt", energy=240)
+            elif buttons == ("f",):
+                self.assertEqual(seconds, .06)
+                state["current"] = single()
+            else:
+                self.fail(f"星芒流程不应走官方找奖励按键 {buttons}")
+
+        def tap(key, guard):
+            guard()
+            self.assertEqual(key, "f")
+            taps.append(key)
+
+        native = SimpleNamespace(click_client=click, activity_keys=keys,
+                                 activity_tap_during_hold=tap)
+        if sweep is not None:
+            native.training_aim_sweep = sweep
+        if turn is not None:
+            native.training_turn = turn
+        if available is not None:
+            native.training_aim_sweep_available = available
+
+        def combat(*args, wait_reason, resume_wait, watch):
+            self.assertIs(wait_reason, tr.wait_for_clock)
+            self.assertEqual(resume_wait, 12)
+            state["current"] = reward_world
+            return "模拟战斗结束"
+
+        with patch.object(tr.combat, "run_combat", side_effect=combat):
+            message = tr.execute(self.task, native, Mock(), self.journal, sample,
+                                 lambda: None, auto_rate=True)
+        self.assertFalse(self.journal.has_pending())
+        return SimpleNamespace(message=message, clicks=clicks, walks=walks,
+                               taps=taps, sweeps=sweeps)
+
+    def test_guide_then_coarse_mid_fine_and_settle_recheck_before_reward(self):
+        state = {"current": None, "settle": []}
+        sweeps = []
+        missing = tr.Scene("reward_world", reward_star_checked=True, energy=240)
+        plan = [
+            # 引路：屏边宝箱只定一次方向；引路结束后必须等停稳再取坐标。
+            dict(direction="right", max_seconds=15.0, speed=None,
+                 move_to=1480, settle=[self._star(1480)]),
+            # 粗调 500/s 后停稳时画面继续滑到 1100，须由下一次中调 180/s 接上。
+            dict(direction="right", max_seconds=tr.AIM_FINE_SECONDS, speed=tr.AIM_COARSE_SPEED,
+                 move_to=1020, settle=[self._star(1100)]),
+            dict(direction="right", max_seconds=tr.AIM_FINE_SECONDS, speed=tr.AIM_MID_SPEED,
+                 move_to=985, settle=[self._star(1040)]),
+            # 微调后先读到一帧没有星芒，须等待并重读；停稳在 966 才允许前进。
+            dict(direction="right", max_seconds=tr.AIM_FINE_SECONDS, speed=tr.AIM_FINE_SPEED,
+                 move_to=975, settle=[missing, self._star(966)]),
+        ]
+
+        def sweep(direction, guard, observe, *, max_seconds=10.0, speed=None):
+            guard()
+            self.assertTrue(plan, "训练流程不应多调一次 aim sweep")
+            step = plan.pop(0)
+            sweeps.append((direction, max_seconds, speed))
+            self.assertEqual((direction, max_seconds, speed),
+                             (step["direction"], step["max_seconds"], step["speed"]))
+            x = step["move_to"]
+            state["current"] = tr.replace(state["current"], page="reward_world",
+                                          reward_star=(x, 400), reward_star_checked=True,
+                                          reward_edge=None)
+            seen = observe()
+            self.assertIsNotNone(seen, "假驱动在训练流程判定应停的位置仍未停")
+            state["settle"].extend(step["settle"])
+            return seen
+
+        result = self._flow(reward_world=tr.Scene(
+            "reward_right", reward_edge=(1800, 500), reward_star_checked=True, energy=240),
+            sweep=sweep, state=state, sweeps=sweeps)
+
+        self.assertEqual(plan, [])
+        self.assertEqual(sweeps, [
+            ("right", 15.0, None),
+            ("right", tr.AIM_FINE_SECONDS, tr.AIM_COARSE_SPEED),
+            ("right", tr.AIM_FINE_SECONDS, tr.AIM_MID_SPEED),
+            ("right", tr.AIM_FINE_SECONDS, tr.AIM_FINE_SPEED),
+        ])
+        self.assertIn("已显示双倍奖励", result.message)
+        self.assertEqual(result.clicks, ["training_enter", "training_single",
+                                         "training_confirm", "training_result"])
+        self.assertEqual([(buttons, seconds) for buttons, seconds, _ in result.walks],
+                         [(("w", "shift"), 6.0)])
+        self.assertEqual(result.taps, ["f"])
+        logs = " ".join(str(call.args) for call in self.task.info_set.call_args_list)
+        self.assertIn("引路停稳复核", logs)
+        self.assertIn("停止时 x=1480，停稳后 x=1480", logs)
+        self.assertIn("停止时 x=1020，停稳后 x=1100", logs)
+        self.assertIn("停止时 x=975，停稳后 x=966", logs)
+        self.assertIn("用 500/秒", logs)
+        self.assertIn("用 180/秒", logs)
+
+    def test_guide_without_star_times_out_without_walking_or_pressing_f(self):
+        state = {"current": None, "settle": []}
+        sweeps = []
+        records = {}
+        edge = tr.Scene("reward_right", reward_edge=(1800, 500),
+                        reward_star_checked=True, energy=240)
+
+        def sweep(direction, guard, observe, *, max_seconds=10.0, speed=None):
+            guard()
+            sweeps.append((direction, max_seconds, speed))
+            state["current"] = edge
+            self.assertIsNone(observe())
+            return None
+
+        ticks = iter(range(1, 10000))
+        with patch.object(time, "monotonic", side_effect=lambda: next(ticks)):
+            with self.assertRaisesRegex(RuntimeError, "已连续寻找 60 秒仍未观察到蓝白星芒；未前进、未按 F"):
+                self._flow(reward_world=edge, sweep=sweep, state=state,
+                           sweeps=sweeps, record=records)
+        self.assertTrue(sweeps)
+        self.assertTrue(all(direction == "right" and seconds == 15.0 and speed is None
+                            for direction, seconds, speed in sweeps))
+        # 未前进、未按 F、未发生任何领奖点击；只保留入场点击。
+        self.assertEqual(records["clicks"], ["training_enter"])
+        self.assertEqual(records["walks"], [])
+        self.assertEqual(records["taps"], [])
+        self.assertEqual(state["settle"], [])
+
+    def test_unavailable_sweep_capability_falls_back_to_right_small_turn(self):
+        state = {"current": None, "settle": []}
+        turns = []
+
+        def sweep(*args, **kwargs):
+            self.fail("后台等不可用能力不得调用 training_aim_sweep")
+
+        def turn(direction, guard):
+            guard()
+            turns.append(direction)
+            self.assertEqual(direction, "right_small")
+            state["current"] = tr.replace(state["current"], reward_star=(968, 400))
+            return "turned"
+
+        result = self._flow(reward_world=self._star(1000), sweep=sweep, turn=turn,
+                            available=lambda: False, state=state)
+        self.assertEqual(turns, ["right_small"])
+        self.assertEqual(result.sweeps, [])
+        self.assertIn("已显示双倍奖励", result.message)
+        self.assertEqual(result.clicks, ["training_enter", "training_single",
+                                         "training_confirm", "training_result"])
+        logs = " ".join(str(call.args) for call in self.task.info_set.call_args_list)
+        self.assertIn("无右键 right_small 尝试1", logs)
+        self.assertIn("已对中：领奖点 x=968", logs)
+
+    def test_native_without_sweep_uses_left_small_turn_and_defined_direction_log(self):
+        state = {"current": None, "settle": []}
+        turns = []
+
+        def turn(direction, guard):
+            guard()
+            turns.append(direction)
+            self.assertEqual(direction, "left_small")
+            state["current"] = tr.replace(state["current"], reward_star=(952, 400))
+            return "turned"
+
+        result = self._flow(reward_world=self._star(920), turn=turn, state=state)
+        self.assertEqual(turns, ["left_small"])
+        self.assertIn("已显示双倍奖励", result.message)
+        logs = " ".join(str(call.args) for call in self.task.info_set.call_args_list)
+        self.assertIn("无右键 left_small 尝试1", logs)
+        self.assertIn("已对中：领奖点 x=952", logs)
+
+    def test_capability_query_controls_sweep_even_if_method_exists(self):
+        sweep = lambda: None
+        self.assertTrue(tr._can_aim_sweep(SimpleNamespace(training_aim_sweep=sweep)))
+        self.assertFalse(tr._can_aim_sweep(SimpleNamespace(
+            training_aim_sweep=sweep, training_aim_sweep_available=lambda: False)))
+        self.assertTrue(tr._can_aim_sweep(SimpleNamespace(
+            training_aim_sweep=sweep, training_aim_sweep_available=lambda: True)))
+        self.assertFalse(tr._can_aim_sweep(SimpleNamespace(training_turn=lambda *_: "turned")))
 
 
 if __name__ == "__main__":
