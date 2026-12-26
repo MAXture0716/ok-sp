@@ -20,16 +20,13 @@ from src.daily_flow.modules.training_reward_search import (
     REREAD_SECONDS, SECONDS_CAP, STILL_CAP, TURN_CAP, SearchBudget, conflicting, steady)
 from src.daily_flow.ocr import read_region_words
 from src.daily_flow.template_match import Feature, unique_hit
+from src.daily_flow.modules.training_entry import ALLOW, RATE, SINGLE, DOUBLE, TrainingSkip, authorized, cost
 
 
-ALLOW = '允许消耗精力领奖'
-RATE = '领取倍率'
 RUNS = '连续挑战上限（场）'
 BUDGET = '本轮精力预算（0仅单场）'  # 已保存配置的键名，不改
 RESERVE = '预留精力（0不预留）'
 RESERVE_MAX = 240  # 历练余额读数的分母
-SINGLE = '单倍（30精力）'
-DOUBLE = '双倍（60精力）'
 NEEDS = tuple('training_'+key for key in (
     'heading', 'prep', 'book', 'go', 'target', 'exercise', 'route', 'map', 'travel',
     'clear1', 'reward_f', 'portal1', 'portal2',
@@ -76,10 +73,6 @@ class NearBudget:
     aim_divisor: int = NEAR_AIM_DIVISOR
     entries: int = 0
     handoffs: int = 0
-
-
-class TrainingSkip(RuntimeError):
-    """尚未进入战斗。仅在已确认的页面允许有界返回。"""
 
 
 class TargetUnavailable(TrainingSkip):
@@ -312,11 +305,6 @@ class RunPolicy:
         return count
 
 
-def cost(task):
-    rate = task.config.get(RATE)
-    return 30 if rate == SINGLE else 60 if rate == DOUBLE else None
-
-
 @dataclass(frozen=True)
 class CostEstimate:
     """运行前展示的消耗上限，不代表实际扣除。reason 非空时不作任何消费承诺。"""
@@ -371,10 +359,6 @@ def estimate(config, *, daily=False):
                             reason='本轮精力预算低于单场费用，不入场' + ('' if daily else '；'+TAKEOVER_HINT))
     return CostEstimate(config.get(RATE), policy.cost, policy.runs, policy.budget, rounds, rounds*policy.cost,
                         reserve=policy.reserve, daily=daily)
-
-
-def authorized(task):
-    return task.config.get(ALLOW) is True and cost(task) is not None
 
 
 def locked_detail(frame, hit):

@@ -2,8 +2,9 @@
 from time import monotonic
 
 from src.daily_flow.modules.pc_ui import read_pc
-from src.daily_flow.modules.reward_ui import HOME, MENU
-from src.daily_flow.modules.training_run import Scene, TrainingSkip, authorized
+from src.daily_flow.modules.reward_types import HOME, MENU
+from src.daily_flow.modules.training_entry import TrainingSkip, authorized
+from src.daily_flow.modules.training_vision import Scene
 
 
 def navigation_scene(frame, task, features, hit, bright_key=None):
