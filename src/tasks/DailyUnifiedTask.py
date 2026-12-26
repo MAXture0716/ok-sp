@@ -12,6 +12,7 @@ from src.daily_flow.modules.estate import EstateModule
 from src.daily_flow.modules.detective import DetectiveModule
 from src.daily_flow.modules import estate_assist, gift, gift_plan
 from src.daily_flow.modules.mail import MailModule
+from src.daily_flow.modules.menu_rewards import AchievementModule, ReputationModule
 from src.daily_flow.modules.roam import RoamModule
 from src import task_settings
 from src.daily_flow.modules import combat, energy_refill, training_run
@@ -75,7 +76,7 @@ class DailyUnifiedTask(BaseSPTask):
         self.icon = icon('scan')
         self.name = '一键日常'
         self.description = '从大世界或主菜单开始。历练默认关闭，开启并授权后才消耗精力。按住 F10 停止。'
-        self.instructions = ('从大世界或主菜单开始，依次处理城市地产、地产协助、邮件、历练、每日送礼、城中漫游/足迹和侦探行令。'
+        self.instructions = ('从大世界或主菜单开始，依次处理城市地产、地产协助、邮件、声望奖励、成就奖励、历练、每日送礼、城中漫游/足迹和侦探行令。'
                              '地产协助默认关闭；开启后领取完成的协助，让原来的人接着去，再给空着的地产派角色，不花东西。'
                              '每日送礼默认关闭；开启后给同伴送他喜欢的礼物，不够时用古董币买，可以关掉购买或限制花费。'
                              '历练默认关闭；开启后按分类选择直达副本，另行授权才消耗精力。默认最高已解锁难度、单倍 30 精力，'
@@ -88,6 +89,8 @@ class DailyUnifiedTask(BaseSPTask):
             '城市地产': True,
             estate_assist.ENABLED: False,
             '邮件': True,
+            '声望奖励': True,
+            '成就奖励': True,
         })
         training_run.configure(self, daily=True)
         self.default_config.update({
@@ -110,7 +113,7 @@ class DailyUnifiedTask(BaseSPTask):
         task_settings.arrange(
             self, [training_run.training_options.AUTO],
             ['城市地产', estate_assist.ENABLED,
-             '邮件', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED, combat.ATTACK, combat.OPTIONAL['parry'],
+             '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令', gift_plan.ENABLED, combat.ATTACK, combat.OPTIONAL['parry'],
              combat.OPTIONAL['dodge'], combat.FINISH, *extras.TASKS, '保存执行报告', training_run.RATE, training_run.BUDGET,
              training_run.RESERVE, energy_refill.LIMIT, reward_budget.ENABLED, TIMEOUT],
             descriptions={reward_budget.ENABLED: reward_budget.DESCRIPTION,
@@ -126,7 +129,7 @@ class DailyUnifiedTask(BaseSPTask):
         try:
             profiles = load_local_profiles()
         except ValueError as error:
-            self.log_warning(f'本地配置无效，邮件、漫游和行令不运行：{error}', screenshot=False)
+            self.log_warning(f'本地配置无效，邮件、声望奖励、成就奖励、漫游和行令不运行：{error}', screenshot=False)
             profiles = {}
         config = getattr(self, 'config', None) or self.default_config
         estimate = training_run.estimate(config, daily=True)
@@ -150,6 +153,8 @@ class DailyUnifiedTask(BaseSPTask):
             EstateModule(),
             estate_assist.EstateAssistModule(),
             MailModule(profiles.get('mail')),
+            ReputationModule(profiles.get('reputation')),
+            AchievementModule(profiles.get('achievement')),
             *([DailyTraining(target)] if target != training_run.OFF else []),
             gift.GiftModule(),  # 足迹里有「向任意角色送出1份礼物」，先送再领
             RoamModule(profiles.get('roam')),
@@ -201,7 +206,8 @@ class DailyUnifiedTask(BaseSPTask):
         native = self.executor.interaction.foreground_input()
         try:
             driver = NativeRewardDriver(native, self, lease, gateway, allowed_actions=())
-            read = NativeReader(self, driver, Profile(execution_scope=PC), mode)
+            read = NativeReader(self, driver, Profile(execution_scope=PC), mode,
+                                page_reader=getattr(next_module, 'page_reader', None))
             previous = None
             # 首轮加三轮只读复核，保留同一窗口和独立新帧检查。
             from src.daily_flow.window_retry import INTERRUPTIONS

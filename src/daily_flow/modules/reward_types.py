@@ -13,7 +13,8 @@ FULL = 'full'
 PC = 'cn_pc_16'
 ROAM = 'reward_roam'
 
-ENTRY = {'signin': 'events_entry', 'mail': 'mail_entry', 'roam': 'roam_entry', 'detective': 'pass_entry'}
+ENTRY = {'signin': 'events_entry', 'mail': 'mail_entry', 'roam': 'roam_entry', 'detective': 'pass_entry',
+         'reputation': 'rep_entry', 'achievement': 'menu_arrow'}
 TODO_TRAINING = 'todo_training'
 TRACK, TASKS = 'pass_track', 'pass_tasks'
 READY, DONE, WAIT = '待领取', '已领取', '待签到'

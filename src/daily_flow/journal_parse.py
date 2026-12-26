@@ -26,6 +26,10 @@ MAX_OFFSET = 14 * 3600
 # 只有模块、动作、页面和目标都对得上，才能把记录移出全局保护。
 _CLAIMS = {
     'mail': {('reward_mail', 'mail_all'), ('reward_mail', 'mail_claim')},
+    'reputation': {('reward_menu', 'rep_entry'), ('menu_second', 'menu_back'),
+                   ('reward_reputation', 'rep_level'), ('reward_reputation', 'rep_claim')},
+    'achievement': {('reward_menu', 'menu_arrow'), ('menu_second', 'achievement_entry'),
+                    ('menu_second', 'menu_back'), ('reward_achievement', 'achievement_claim')},
     'signin': {('reward_sign', 'signin_claim'), ('reward_events', 'calendar_claim')},
     'roam': {('reward_roam', 'roam_claim'), ('reward_roam', 'footprint_claim')},
     'detective': {('pass_track', 'pass_track_claim'), ('pass_tasks', 'pass_tasks_claim')},

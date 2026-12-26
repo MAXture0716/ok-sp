@@ -558,7 +558,8 @@ class DailyTests(Fakes):
         task.executor.method = NS(hwnd_window=native.hwnd_window)
         task.info_set, task.check_exit_policy = self.info.__setitem__, lambda: None
         task.wait_window_ready, task.sleep = lambda *_: True, lambda seconds: setattr(game, 'now', game.now + seconds)
-        task.config.update({'自动执行授权': True, '侦探行令': False, '城中漫游/足迹': False, **config})
+        task.config.update({'自动执行授权': True, '声望奖励': False, '成就奖励': False,
+                            '侦探行令': False, '城中漫游/足迹': False, **config})
         order = []
 
         def fake(module):

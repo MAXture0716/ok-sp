@@ -170,10 +170,10 @@ class ExtraTests(unittest.TestCase):
             config = {}
             daily_order.save(config, [VINE, '侦探行令', HOTEL, '邮件'])
             line = daily_order.arranged(config)
-            self.assertEqual(sorted(line[:7]), sorted(daily_order.DAILY))
+            self.assertEqual(sorted(line[:len(daily_order.DAILY)]), sorted(daily_order.DAILY))
             self.assertLess(line.index('侦探行令'), line.index('邮件'))
             self.assertEqual([key for key in line if key in (VINE, HOTEL)], [VINE, HOTEL])
-            self.assertEqual(sorted(line[7:]), sorted(extras.TASKS))
+            self.assertEqual(sorted(line[len(daily_order.DAILY):]), sorted(extras.TASKS))
             config.update({HOTEL: True, VINE: True, COFFEE: False, IDLE: '是'})
             self.assertEqual(extras.chosen(config), [VINE, HOTEL])
         self.assertEqual(extras.chosen(config), [HOTEL, VINE])      # 原版界面按默认先后

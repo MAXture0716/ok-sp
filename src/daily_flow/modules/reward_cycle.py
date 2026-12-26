@@ -64,6 +64,7 @@ class Progress:
 class RewardModule:
     supports_menu = False
     resume_pages = frozenset()
+    page_reader = collect = None
     # 分阶段报告与提交前有限复核，只由声明 staged 的模块启用（#80，侦探行令）。
     staged = False
     jitter_retries = 0
@@ -436,7 +437,7 @@ class RewardModule:
             allowed = (set() if scope == OBSERVE_SIGNIN else
                        {'signin_claim'} if scope == SINGLE_CLAIM_MANUAL_DISMISS else None)
             driver = NativeRewardDriver(native, task, lease, gateway, allowed_actions=allowed)
-            reader = NativeReader(task, driver, self.profile, self.mode)
+            reader = NativeReader(task, driver, self.profile, self.mode, page_reader=self.page_reader)
             if scope == OBSERVE_SIGNIN:
                 return self.observe(task, reader)
             return self.execute(task, lease, gateway, driver, reader,

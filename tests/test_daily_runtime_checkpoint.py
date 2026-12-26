@@ -544,6 +544,7 @@ class DailyRuntimeEndToEndPreviewTests(unittest.TestCase):
             task.config['保存执行报告'] = False
             task.config['城市地产'] = True
             task.config['邮件'] = True
+            task.config['声望奖励'] = task.config['成就奖励'] = False
             task.config['城中漫游/足迹'] = True
             task.config['侦探行令'] = False
             task.config['自动历练'] = False
@@ -629,6 +630,7 @@ class DailyRuntimeEndToEndPreviewTests(unittest.TestCase):
             task.config['保存执行报告'] = False
             task.config['城市地产'] = False
             task.config['邮件'] = True
+            task.config['声望奖励'] = task.config['成就奖励'] = False
             task.config['城中漫游/足迹'] = True
             task.config['侦探行令'] = True
 

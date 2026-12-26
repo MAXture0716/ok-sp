@@ -187,6 +187,7 @@ class LookTests(unittest.TestCase):
         self.addCleanup(page.dispose)
         self.assertEqual(look._desks, [page])
         board = page.desk.board
+        self.assertTrue({'声望奖励', '成就奖励'} <= {tile.key for tile in board.tiles})
         tile = next(tile for tile in board.tiles if tile.key == '邮件')
         mates, back = board.mates(tile), board.keep()
         others = [other.key for other in mates if other is not tile]

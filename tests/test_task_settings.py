@@ -101,7 +101,7 @@ class LayoutTests(unittest.TestCase):
     def test_table_items_land_in_advanced(self):
         vine_plan = __import__('src.daily_flow.modules.vine_plan', fromlist=['POLICY_OPTION'])
         must = {
-            'DailyUnifiedTask': ['城市地产', '邮件', '城中漫游/足迹', '侦探行令', combat.ATTACK,
+            'DailyUnifiedTask': ['城市地产', '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令', combat.ATTACK,
                                  combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.FINISH, '保存执行报告',
                                  tr.RATE, tr.BUDGET, tr.RESERVE, tr.energy_refill.LIMIT, '总超时（秒）'],
             'CombatTask': [combat.FINISH, combat.LOCK_ONCE, combat.SINGLE, '大招 Q', '技能 E', '总超时（秒）'],
@@ -162,7 +162,7 @@ class LayoutTests(unittest.TestCase):
         daily = make('DailyUnifiedTask').default_config
         for key in (AUTO, tr.ALLOW):
             self.assertIs(daily.get(key), False, key)
-        for key in ('城市地产', '邮件', '城中漫游/足迹', '侦探行令', '保存执行报告'):
+        for key in ('城市地产', '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令', '保存执行报告'):
             self.assertIs(daily[key], True)
         self.assertEqual((daily[tr.RATE], daily[tr.RESERVE], daily[tr.BUDGET], daily['总超时（秒）']),
                          (tr.SINGLE, 0, 180, 600))

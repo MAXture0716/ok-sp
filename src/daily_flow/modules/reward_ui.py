@@ -133,11 +133,12 @@ class NativeRewardDriver:
 
 
 class NativeReader:
-    def __init__(self, task, driver, profile, mode):
+    def __init__(self, task, driver, profile, mode, *, page_reader=None):
         from src.daily_flow.frame_gate import FrameGate
         self.task, self.driver, self.profile, self.mode = task, driver, profile, mode
         self.gate = FrameGate()
         self.stamp = None
+        self.read_page = page_reader(mode) if page_reader else None
 
     def __call__(self):
         self.driver.guard()
@@ -160,7 +161,7 @@ class NativeReader:
         features = self.task.executor.feature_set
         if self.profile.execution_scope == PC:
             from src.daily_flow.modules.pc_ui import read_pc
-            result = read_pc(frame, self.task, features, self.mode)
+            result = read_pc(frame, self.task, features, self.mode, read_page=self.read_page)
             self.driver.guard()
             native.check()
             return result

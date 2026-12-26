@@ -322,6 +322,7 @@ class ActionJournal:
             ActionJournal(self._root, self.legacy_path).assert_clear()
         record = self._read()
         allowed = {'signin': {'signin_claim', 'calendar_claim'},
+                   'reputation': {'rep_claim'}, 'achievement': {'achievement_claim'},
                    'detective': {'pass_track_claim', 'pass_tasks_claim'},
                    'mail': {'mail_claim', 'mail_all'}, 'roam': {'footprint_claim'}}
         if (not isinstance(record, dict) or record.get('token') != token
@@ -396,6 +397,7 @@ _TRIPS = {COFFEE, 'riding', 'vine', 'street'}
 _SCOPES = {
     COFFEE: '咖啡工坊领奖', VINE_SHOP: '红藤秘弈局内商店',
     'estate': '城市地产', 'estate_assist': '地产协助', 'mail': '邮件', 'signin': '活动签到', 'roam': '城中漫游/足迹',
+    'reputation': '声望奖励', 'achievement': '成就奖励',
     'detective': '侦探行令', 'gift': '每日送礼', 'exploration': '探索开箱', 'street': '自动刷狼人领奖',
     'training': '自动历练', 'hotel': '旅馆宝箱', 'riding': '骑术领奖', 'vine': '红藤秘弈结算领奖',
     'hotel_perks': '旅馆会员特权',
@@ -447,6 +449,8 @@ _ACTION_CHECK = {
 _MODULE_CHECK = {
     'signin': '活动签到：打开对应签到页，查看该日格子是否已领取。',
     'mail': '邮件：打开邮箱，查看邮件附件是否已领取。',
+    'reputation': '声望奖励：打开履迹，查看对应等级是否显示已领取。',
+    'achievement': '成就奖励：打开成就总览，查看一键领取是否消失或变灰。',
     'roam': '城中漫游/足迹：打开待办事项，查看该项礼盒和勾选是否已领取。',
     'detective': '侦探行令：核对纪事经验和行录奖励。纪事显示本周经验上限 12000/12000 时，按钮亮着也领不了。'
                  '确认当时只提示「已达本周经验上限」、经验没变，就归档这笔纪事记录，下周刷新后再领。行录奖励可照常领。',
@@ -466,7 +470,7 @@ def _check_text(kind: str, operation: str) -> str:
     if operation in _ACTION_CHECK:
         return _ACTION_CHECK[operation]
     module, _, action = operation.partition(':')
-    # 签到、邮件、漫游和行令的动作名是「模块-序号」（reward_cycle）。
+    # 菜单领奖的动作名是「模块-序号」（reward_cycle）。
     if module in _MODULE_CHECK and re.fullmatch(re.escape(module) + r'-\d{1,5}', action):
         return _MODULE_CHECK[module]
     return _GENERIC_CHECK

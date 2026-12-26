@@ -675,7 +675,8 @@ class DailyRoundTests(unittest.TestCase):
         task, _ = load_task()
         native = SimpleNamespace(hwnd_window=SimpleNamespace(visible_monitors=[]))
         task.executor.interaction = SimpleNamespace(foreground_input=Mock(return_value=native))
-        task.config.update({'自动执行授权': True, '城市地产': False, '邮件': False, '侦探行令': False, **config})
+        task.config.update({'自动执行授权': True, '城市地产': False, '邮件': False, '声望奖励': False,
+                            '成就奖励': False, '侦探行令': False, **config})
         order = []
 
         def roam(*_, **__):
@@ -724,7 +725,8 @@ class DailyRoundTests(unittest.TestCase):
         native = Mock(hwnd_window=SimpleNamespace(visible_monitors=[]))
         task.executor.interaction = SimpleNamespace(foreground_input=lambda: native)
         task.wait_window_ready = lambda *_: True
-        task.config.update({'自动执行授权': True, '城市地产': False, '邮件': False, '侦探行令': False, rules.ENABLED: True})
+        task.config.update({'自动执行授权': True, '城市地产': False, '邮件': False, '声望奖励': False,
+                            '成就奖励': False, '侦探行令': False, rules.ENABLED: True})
         order, signals = [], [signal]
 
         def give(_run):

@@ -14,6 +14,12 @@ if sys.platform == 'win32':
 
 # 固定改动前的边界。两端若一起误改，不会因为恰好仍一致而漏检。
 AREAS = {
+    'rep_entry': (880, 168, 1040, 257),
+    'rep_level': (1765, 670, 1836, 906),
+    'rep_claim': (1380, 960, 1700, 1020),
+    'menu_arrow': (1652, 490, 1706, 544),
+    'menu_back': (214, 490, 268, 544),
+    'achievement_entry': (1420, 398, 1514, 510),
     'training_tab': (547, 200, 775, 276),
     'settings_menu': (1519, 281, 1600, 359),
     'settings_settings': (1194, 31, 1256, 96),
@@ -65,6 +71,21 @@ class ClickContractTests(unittest.TestCase):
             driver.click_client.reset_mock()
             with self.assertRaisesRegex(RuntimeError, '不支持的日常输入'):
                 driver.send_reward_point('mail_unknown', (100, 100), guard)
+            driver.click_client.assert_not_called()
+            guard.assert_not_called()
+
+    def test_achievement_claim_excludes_upper_left_and_outside(self):
+        for cls in self.drivers():
+            driver = cls.__new__(cls)
+            driver.click_client = Mock()
+            guard = Mock()
+            for pos in ((960, 0), (0, 540), (1919, 1079)):
+                driver.send_reward_point('achievement_claim', pos, guard)
+                driver.click_client.assert_called_once_with('achievement_claim', pos, guard)
+                driver.click_client.reset_mock()
+            for pos in ((959, 539), (-1, 540), (960, -1), (1920, 0), (0, 1080)):
+                with self.assertRaisesRegex(RuntimeError, '日常目标超出允许区域'):
+                    driver.send_reward_point('achievement_claim', pos, guard)
             driver.click_client.assert_not_called()
             guard.assert_not_called()
 

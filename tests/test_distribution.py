@@ -155,7 +155,7 @@ class DistributionTests(TestCase):
             config = Path(tmp)/'missing.json'
             with patch('src.daily_flow.local_profile.DEFAULT_PROFILE_PATH', config):
                 profiles = load_local_profiles()
-                self.assertEqual(set(profiles), {'roam','mail','signin','detective'})
+                self.assertEqual(set(profiles), {'roam','mail','reputation','achievement','signin','detective'})
                 self.assertTrue(all(p.execution_scope == PC for p in profiles.values()))
                 self.assertEqual(load_local_profiles(config),{})
                 config.write_text('{}',encoding='utf8')

@@ -221,14 +221,22 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
         send(view, key)
         return stable(lambda v: v.page in pages, budget=52)
 
-    def claim(view, key, confirmed, *, overlay=True, watch=None):
+    def move(view, key, arrived):
+        # 声望和成就的翻页、选级也留记录，切页确认不计作领取。
+        receipt = send(view, key, claim=True)
+        after = stable(arrived, budget=52)
+        check()
+        gateway.journal.confirm(receipt.token, '连续新画面确认已切页')
+        return after
+
+    def claim(view, key, confirmed, *, overlay=True, watch=None, require_overlay=False):
         receipt = send(view, key, claim=True)
         if not receipt.dispatched or not receipt.token:
             raise FlowError('领取记录缺失')
         def is_result(v):
             return ((overlay and v.page == OVERLAY and v.target(CLOSE) is not None)
                     or (key == 'pass_tasks_claim' and weekly_refused(view, v))
-                    or confirmed(v))
+                    or (not require_overlay and confirmed(v)))
         wait_result, wait_confirmed = is_result, confirmed
         equal, last_pair = None, []
         if watch is not None:
@@ -256,6 +264,8 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
                           else stable(wait_confirmed, budget=44, equal=equal))
         except UnstableEvidence as error:
             # 待核验记录原样保留；只把笼统的未确认换成具体原因，不重试、不换目标。
+            if require_overlay:
+                raise FlowError('未确认奖励弹窗或领取后的页面') from error
             if watch is None:
                 raise
             reason = watch.reason()
@@ -283,7 +293,10 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
         return result
 
     opened_here = False  # 只有从主菜单直接打开的漫游页才当作从列表顶部看起（#169）
-    if current.page in module.resume_pages:
+    if module.collect:
+        current, note, partial = module.collect(current, counts, goto, move, claim)
+        notes.append(note)
+    elif current.page in module.resume_pages:
         notes.append('从已确认的当前页面接手')
     else:
         menu = current if current.page == MENU else goto(current, ESC, {MENU})

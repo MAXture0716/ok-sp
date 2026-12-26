@@ -16,6 +16,8 @@ NEEDS = {
     'mail': ('mail_anchor', 'mail_footer', 'all_text', 'all_off', 'all_dim', 'single_on'),
     'roam': ('roam', 'foot', 'roam_claim', 'gift', 'gift_bright', 'gift_locked', 'gift_done', 'lit1', 'lit2'),
     'detective': detective.NEEDS,
+    'reputation': ('rep_title', 'rep_current', 'rep_tick', 'menu_arrow', 'achievement_entry'),
+    'achievement': ('achievement_title', 'achievement_total', 'achievement_entry'),
 }
 
 
@@ -93,17 +95,19 @@ def activity_hud(frame, task, hit, threshold):
     return hud_key(frame, getattr(getattr(task, 'executor', None), 'feature_set', None))
 
 
-def read_pc(frame, task, features, mode):
+def read_pc(frame, task, features, mode, *, read_page=None):
     if frame.shape[:2] != (1080, 1920):
         raise ValueError('请使用 1920×1080 客户区')
-    def hit(name, x, y, r, b, threshold=.84):
+    def hit(name, x, y, r, b, threshold=.84, *, mirror=False):
         spec = Feature('sp_auto_' + name, (x/1920, y/1080, r/1920, b/1080))
-        return unique_hit(frame, features, spec, threshold)
+        return unique_hit(frame[:, ::-1] if mirror else frame, features, spec, threshold)
 
     title = hit('obtained', 874, 182, 1046, 284, threshold=.83)
     if not title:
         title = hit('mail_got', 874, 182, 1046, 284, threshold=.83)
     hint = hit('close_text', 814, 932, 1106, 1030, threshold=.81)
+    if hint and not title and read_page:
+        title = read_page.overlay_title(frame, task)
     if title or hint:
         return Snapshot(OVERLAY, (Target(CLOSE, (960, 910)),)) if title and hint else Snapshot()
 
@@ -119,6 +123,10 @@ def read_pc(frame, task, features, mode):
     if h and not (tab or j) and (esc or alt):
         tab = hud_key(frame, features, 'hud_tab')
     home = h and (tab or j) and (esc or alt)
+    if read_page:
+        result = read_page(frame, task, hit, home, menu, label)
+        if result is not None:
+            return result
     if menu or label:
         if home or not (menu and label):
             return Snapshot()

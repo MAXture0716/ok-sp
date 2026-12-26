@@ -171,7 +171,7 @@ class DeskTests(unittest.TestCase):
         self.assertIs(d.board, board)
         mail = next(t for t in board.tiles if t.key == '邮件')
         self.assertEqual(mail.on.x, 0)
-        self.assertIn('已选 3', d.tabs.options)
+        self.assertIn('已选 5', d.tabs.options)
 
     def test_cached_settings_add_or_remove_only_the_dependent_row(self):
         d = self.desk

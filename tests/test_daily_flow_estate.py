@@ -141,7 +141,7 @@ def income_boxes():
 
 def configure_estate_only(task):
     task.config.update({
-        '自动执行授权': True, '城市地产': True, '活动签到': False,
+        '自动执行授权': True, '城市地产': True, '活动签到': False, '声望奖励': False, '成就奖励': False,
         '城中漫游/足迹': False, '邮件': False, '历练': False, '保存执行报告': False, '侦探行令': False,
     })
 

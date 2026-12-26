@@ -6,6 +6,12 @@ from src.resolution import BASE, scale_point
 
 # 仅 send_reward_point 使用日常白名单，区域基于 1920×1080，右、下边界不包含。
 _REWARD_AREAS = {
+    'rep_entry': (880, 168, 1040, 257),
+    'rep_level': (1765, 670, 1836, 906),
+    'rep_claim': (1380, 960, 1700, 1020),
+    'menu_arrow': (1652, 490, 1706, 544),
+    'menu_back': (214, 490, 268, 544),
+    'achievement_entry': (1420, 398, 1514, 510),
     'training_tab': (547, 200, 775, 276),
     'settings_menu': (1519, 281, 1600, 359),
     'settings_settings': (1194, 31, 1256, 96),
@@ -23,6 +29,8 @@ _REWARD_AREAS = {
     'pass_track_claim': (1314, 950, 1498, 1025),
     'pass_tasks_claim': (1314, 950, 1498, 1025),
 }
+# 成就总览只在右半屏和左下区域查找领取按钮。
+_MULTI_AREAS = {'achievement_claim': ((960, 0, 1920, 1080), (0, 540, 960, 1080))}
 # 这些动作的位置由调用方用当帧目标确认，只在这里限制到整幅识别画面。
 _FULL_FRAME = frozenset({'events_entry', 'sign_entry', 'calendar_entry', 'mail_entry',
                          'signin_claim', 'mail_claim', 'reward_close_overlay', 'calendar_claim', 'mail_all'})
@@ -38,15 +46,17 @@ def check_point(point):
 def check_reward(action, point, *, full_frame_as_area=False):
     """拒绝未知动作。全画面动作越界时保留两个入口各自的停止提示。"""
     if action in _REWARD_AREAS:
-        left, top, right, bottom = _REWARD_AREAS[action]
+        areas = (_REWARD_AREAS[action],)
+    elif action in _MULTI_AREAS:
+        areas = _MULTI_AREAS[action]
     elif action in _FULL_FRAME:
         if not full_frame_as_area:
             return check_point(point)
-        left, top, right, bottom = 0, 0, *BASE
+        areas = ((0, 0, *BASE),)
     else:
         raise RuntimeError('不支持的日常输入')
     x, y = point
-    if not (left <= x < right and top <= y < bottom):
+    if not any(left <= x < right and top <= y < bottom for left, top, right, bottom in areas):
         raise RuntimeError('日常目标超出允许区域')
     return x, y
 
