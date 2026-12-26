@@ -44,7 +44,7 @@ class WeeklyPlanModuleTests(unittest.TestCase):
         FakeSingle.calls = []
         FakeSingle.script = []
         self.ledger = WeeklyLedger.__new__(WeeklyLedger)
-        self.task = SimpleNamespace(config=config(2, 1))
+        self.task = SimpleNamespace(config=config(2, 1), weekly_only=True)
 
     def tearDown(self):
         wpr.weekly_review_runner.WeeklyReviewModule = self.original
@@ -114,6 +114,23 @@ class WeeklyPlanModuleTests(unittest.TestCase):
         self.assertEqual((done.actions, done.verified_actions, done.returned_home), (2, 1, False))
         self.assertIn(f'第 1 场 · {D0}：完成', done.note)
         self.assertIn('领奖前复核当前入口授权/本轮周本计划未通过：次数已变化', done.note)
+        self.assertNotIn('第 2 场', done.note)
+
+    def test_daily_toggle_off_after_first_claim_stops_before_second_battle(self):
+        self.task = SimpleNamespace(
+            config={**config(2, 0), wpr.DAILY_WEEKLY_TOGGLE_KEY: True}, weekly_only=False)
+
+        def completed_then_turn_off(task):
+            task.config[wpr.DAILY_WEEKLY_TOGGLE_KEY] = False
+            return result(ModuleStatus.COMPLETED)
+
+        FakeSingle.script = [completed_then_turn_off, lambda _: self.fail('总开关关闭后不应启动第二场')]
+        done = self.run_module(entries=((D0, 2),))
+        self.assertIs(done.status, ModuleStatus.PARTIAL)
+        self.assertEqual(len(FakeSingle.calls), 1)
+        self.assertEqual((done.actions, done.verified_actions), (1, 1))
+        self.assertIn(f'第 1 场 · {D0}：完成', done.note)
+        self.assertIn(f'一键日常的「{wpr.DAILY_WEEKLY_TOGGLE_KEY}」已关闭', done.note)
         self.assertNotIn('第 2 场', done.note)
 
     def test_zero_balance_after_prior_task_skips_before_first_weekly_battle(self):

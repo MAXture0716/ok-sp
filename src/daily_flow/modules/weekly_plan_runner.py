@@ -63,9 +63,10 @@ class WeeklyPlanModule:
         budget_note = None
         for entry_index, (dungeon, count) in enumerate(self.entries):
             for _index in range(count):
-                # 每场开战前重新核对授权与清单：设置被关闭或改动就立即停手。
-                plan, problem = self._current_plan(task)
-                if plan is None:
+                # 每场开战前重新核对入口授权与清单：关闭日常总开关、改动次数/模式
+                # 都在新一场开战前立即停手；独立入口不受日常总开关限制。
+                allowed, problem = self._claim_authorized(task)
+                if not allowed:
                     status = ModuleStatus.PARTIAL if completed else ModuleStatus.NOT_AUTHORIZED
                     return self._result(status, '\n'.join([*notes, problem]),
                                         actions=actions, verified=verified)
