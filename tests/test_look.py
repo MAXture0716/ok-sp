@@ -142,6 +142,7 @@ class LookTests(unittest.TestCase):
         self.assertTrue(look.install())
         page = TasksPage()
         self.addCleanup(page.deleteLater)
+        self.addCleanup(page.dispose)
         self.assertEqual(look._desks, [page])
         board = page.desk.board
         tile = next(tile for tile in board.tiles if tile.key == '邮件')

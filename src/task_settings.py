@@ -190,6 +190,45 @@ def name_categories():
     tasks_page._t = lambda context, text: (CATEGORIES.get(text) if context == 'TasksPage' else None) or original(context, text)
 
 
+def install_advanced():
+    """原版任务页重建列表时，在两个常规分组后补一个默认收起的分组。"""
+    from ok.ui.qt.tasks import tasks_page as base
+    from src.task_registry import advanced_task
+
+    original = base.TasksPage._build_filters
+    if getattr(original, _MARK, False):
+        return
+
+    def build(page):
+        original(page)
+        tasks = [task for host in page.trigger_tasks if (task := advanced_task(host))]
+        section = getattr(page, 'advanced_section', None)
+        if not tasks and not section:
+            return
+        if not section:
+            section = page.advanced_section = base.TaskSection('高级', 'bolt')
+            page.list_column.addWidget(section)
+
+            def resize(opened):
+                section.setFixedHeight(section.header.height() + 2 + (section.content_height() if opened else 0))
+
+            section.toggled.connect(resize)
+            section.set_expanded(False)
+        rows = []
+        for task in tasks:
+            row = page._make_row(task, False)
+            row._name = task.entry_title
+            row.name_label.setText(row._name)
+            rows.append(row)
+        section.set_rows(rows)
+        for row in rows:
+            row.show()
+        section.setVisible(bool(rows))
+
+    setattr(build, _MARK, True)
+    base.TasksPage._build_filters = build
+
+
 def decorate(widget, task, key):
     tip = (getattr(task, 'config_tooltip', None) or {}).get(key)
     if tip:

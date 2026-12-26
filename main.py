@@ -20,8 +20,9 @@ def create_app(config, close=None):
     from src.task_settings import install as install_task_settings
     install_task_settings()
     from src import look
-    if look.wanted(config['config_folder']):  # 选了原版界面就完全不装
-        look.install()
+    if not (look.wanted(config['config_folder']) and look.install()):
+        from src.task_settings import install_advanced
+        install_advanced()
     from src.template_scale import install as install_template_scale
     install_template_scale()
     from src.ocr_button import install as install_ocr_button

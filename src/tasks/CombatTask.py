@@ -1,9 +1,9 @@
-"""独立手动入口。仅在玩家进入限时战斗后运行。"""
+"""单场战斗的高级入口和命令行入口。"""
 from src.tasks.BaseSPTask import BaseSPTask
 from ok.task.exceptions import TaskDisabledException
 from ok.ui.qt.kit import icon
 
-from src import task_settings
+from src import task_registry, task_settings
 from src.daily_flow import stop_outcome
 from src.daily_flow.actions import acquire_window_lease
 from src.daily_flow import battle_mode
@@ -21,8 +21,9 @@ class CombatTask(stop_outcome.StopReport, BaseSPTask):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')
         self.name = '自动战斗'
-        self.description = '进入限时战斗后运行，自动检查简化模式。按住 F10 停止。'
-        self.instructions = ('进入限时战斗后运行。会先检查简化模式。默认长按左键普攻，'
+        self.entry_text = '打完这一场就停，开打前会自己切成简化模式'
+        self.description = self.entry_text + '。按住 F10 停止。'
+        self.instructions = ('从主菜单或大世界启动时会先检查并切换到简化模式。已在战斗中请先切好简化模式。默认长按左键普攻，'
                              '看到时缓中央的化解或闪避提示时按一次右键或 Shift；Q/E 默认交给游戏处理。'
                              '窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
         # 普攻、格挡、闪避默认开启；开场锁敌、无计时战斗和 Q/E 默认关闭。已保存的选择保持不变。
@@ -31,7 +32,14 @@ class CombatTask(stop_outcome.StopReport, BaseSPTask):
                                     TIMEOUT: 300})
         self.config_type[TIMEOUT] = {'min': 10, 'max': 900}
         if type(self) is CombatTask:  # 子类改完自身设置后再排
+            self.entry_title = '只打一场'
             self.arrange_settings()
+
+    def post_init(self):
+        super().post_init()
+        if type(self) is CombatTask:
+            host = task_registry.definition(self).advanced_for
+            self.visible = not any(type(t).__name__ == host and t.visible for t in self.executor.trigger_tasks)
 
     def arrange_settings(self):
         task_settings.arrange(

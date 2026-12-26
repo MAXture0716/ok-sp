@@ -257,8 +257,10 @@ class Hotkeys:
     def next_task(self):
         """长按 F10 会开启的任务；None 表示开启实时辅助。"""
         from ok import og
-        if self.last is not None or assists():
+        if self.last is not None and getattr(self.last, 'visible', True):
             return self.last
+        if assists():
+            return None
         tasks = getattr(getattr(og, 'executor', None), 'onetime_tasks', None) or ()
         return next((t for t in tasks if type(t).__name__ == DEFAULT_TASK), None)
 

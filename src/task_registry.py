@@ -19,6 +19,7 @@ class Task(NamedTuple):
     old_name: str = ''
     activity_number: int = 0
     rank: int = 0  # 新界面组内顺序，同序沿用登记顺序
+    advanced_for: str = ''  # 在哪个任务的高级设置里启动
 
     @property
     def entry(self):
@@ -53,8 +54,7 @@ def index(tasks):
 
 TASKS = index((
     Task('DailyUnifiedTask', MANUAL, DAILY, 'check', f'勾上的按顺序做完 · {STOP_TIP}'),
-    # 单场战斗用运行键，和常驻开关排在一起。说明沿用任务原文。
-    Task('CombatTask', MANUAL, LIVE, 'bolt', mode='combat', number=6, old_name='自动战斗（单场测试）'),
+    Task('CombatTask', MANUAL, icon='bolt', mode='combat', number=6, old_name='自动战斗（单场测试）', advanced_for='CombatAssist'),
     Task('TrainingTask', MANUAL, GROW, 'sword', f'按目标刷材料 · {STOP_TIP}', number=7, old_name='自动历练（最高已解锁）'),
     Task('CoffeeTask', MANUAL, COINS, 'cup', f'自动制作咖啡 · {STOP_TIP}', 'ActivityTask', 'activities', number=3, activity_number=1),
     Task('CoffeeIdleTask', MANUAL, COINS, 'fast', f'每次消耗 20 点，领取 20000 古董币 · {STOP_TIP}', 'ActivityTask', 'activities'),
@@ -95,6 +95,13 @@ def manual(name):
 
 def definition(task):
     return TASKS.get(type(task).__name__)
+
+
+def advanced_task(host):
+    """从执行器取已加载设置的手动任务。"""
+    for item in TASKS.values():
+        if item.advanced_for == type(host).__name__:
+            return next((task for task in host.executor.onetime_tasks if definition(task) == item), None)
 
 
 def grouped(onetime, triggers):

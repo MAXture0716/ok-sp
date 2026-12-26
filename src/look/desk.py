@@ -144,8 +144,11 @@ def groups(task):
     for name, symbol, names, text in MORE.get(registry.definition(task), ()):
         take(name, symbol, setting_keys(task, names, rest), text)
     take('战斗', 'shield', [k for k in fighting() if k in rest], fight_text)
-    take('其他' if len(rest) > 1 else '时间限制', 'clock', list(rest), minutes)
-    order = ['领奖', '出牌', '连续挑战', '选人和选卡', '换关和换人', '战斗', '其他', '时间限制']
+    if registry.advanced_task(task):
+        take(ADVANCED, 'gear', list(rest), minutes)
+    else:
+        take('其他' if len(rest) > 1 else '时间限制', 'clock', list(rest), minutes)
+    order = ['领奖', '出牌', '连续挑战', '选人和选卡', '换关和换人', '战斗', '其他', '时间限制', ADVANCED]
     return sorted(out, key=lambda g: order.index(g[0]) if g[0] in order else 0)
 
 
@@ -902,6 +905,35 @@ def place_fields(fields, x, y, wide, gap):
     return y
 
 
+class AdvancedRow(Field):
+    """高级设置末尾的手动任务。运行和编辑都用执行器里的同一个实例。"""
+
+    def __init__(self, sheet, task):
+        super().__init__(task, task.entry_title, 'line', text=task.entry_text, parent=sheet.rows)
+        self.setFixedHeight(self.control.height())
+        self.go.clicked.connect(lambda: sheet.desk.play(task))
+        self.settings.clicked.connect(sheet.toggle_settings)
+        self.refresh()
+
+    def _make(self):
+        buttons = QWidget()
+        self.go = Pill('glass', '运行', 'play', buttons)
+        self.settings = Pill('soft', symbol='gear', parent=buttons)
+        self.settings.setToolTip(self.name + '的设置')
+        self.settings.setAccessibleName(self.settings.toolTip())
+        self.settings.move(self.go.width() + 4, 4)
+        buttons.setFixedSize(self.settings.x() + self.settings.width(), 64)
+        return buttons
+
+    def parts(self):
+        return dict(name=QRectF(12, 0, 140, 36), text=QRectF(12, 38, self.width() - 24, 22))
+
+    def refresh(self):
+        active = base.task_active(self.task)
+        self.go.set('停止' if active else '继续' if self.task.enabled and self.task.paused else '运行',
+                    'stop' if active else 'play')
+
+
 class Sheet(QWidget):
     """点箭头：这一块自己展开成设置，改完收回去。最上面一行就是它本身，小结跟着设置变；半路再点会原路折返。"""
     PAD, WIDE, HEAD = 60, 316, 64
@@ -915,6 +947,9 @@ class Sheet(QWidget):
         self.grow = Spring(0, WINDOW, .002, [self.follow])
         self.rows = QWidget(self)
         self.rows.hide()
+        self.keys = tile.keys
+        task = registry.advanced_task(self.task) if tile.key == ADVANCED else None
+        self.action = AdvancedRow(self, task) if task else None
         self.all = None
         if tile.task is not owner.task or len(shown(self.task, tile.every)) > len(shown(self.task, tile.keys)):
             self.all = More(self.rows)
@@ -930,10 +965,30 @@ class Sheet(QWidget):
         self.raise_()
 
     def build(self):
-        deal(self, self.rows, shown(self.task, self.tile.keys), 'line')
+        deal(self, self.rows, shown(self.task, self.keys), 'line')
+
+    def toggle_settings(self):
+        # 同名设置也不能复用常驻的控件，它们写入不同的配置文件。
+        for field in self.fields:
+            field.hide()
+            field.deleteLater()
+        self.fields = []
+        editing = self.task is self.tile.task
+        self.task = self.action.task if editing else self.tile.task
+        self.keys = [*common(self.task), *self.task.advanced_keys] if editing else self.tile.keys
+        self.action.settings.set(symbol='back' if editing else 'gear')
+        self.action.settings.setToolTip('返回常驻设置' if editing else self.action.name + '的设置')
+        self.action.settings.setAccessibleName(self.action.settings.toolTip())
+        self.build()
 
     def arrange(self):
-        y = place_fields(self.fields, 0, 0, self.WIDE - 16, 0)
+        editing = self.task is not self.tile.task
+        y = place_fields(self.fields, 0, self.action.height() if editing else 0, self.WIDE - 16, 0)
+        if self.action:
+            self.action.setGeometry(0, 0 if editing else y, self.WIDE - 16, self.action.height())
+            self.action.show()
+            if not editing:
+                y += self.action.height()
         if self.all:
             self.all.setGeometry(0, y, self.WIDE - 16, 38)
             self.all.show()
@@ -943,7 +998,7 @@ class Sheet(QWidget):
         self.follow()
 
     def edited(self, key):
-        if [f.key for f in self.fields if f.reveal.to] != shown(self.task, self.tile.keys):
+        if [f.key for f in self.fields if f.reveal.to] != shown(self.task, self.keys):
             self.build()
         self.tile.say.say(self.tile.words())
         self.desk.edited(self)
@@ -954,7 +1009,8 @@ class Sheet(QWidget):
             return
         self.on = on
         if self.rows.isVisible() or not self.images:
-            self.images = [picture(f) for f in self.fields] + ([picture(self.all)] if self.all else [])
+            rows = [*self.fields, self.all, self.action]
+            self.images = [picture(f) for f in sorted(filter(None, rows), key=lambda f: f.y())]
         self.rows.hide()
         self.shoot()
         self.grow.aim(float(on), WINDOW if on else CLOSE)
@@ -1766,6 +1822,9 @@ class Desk(QWidget):
 
     def refresh(self):
         self.list.refresh()
+        action = self.sheet.action if self.sheet else None
+        if action:
+            action.refresh()
         task = self.task
         if task is None:
             return
@@ -1801,7 +1860,10 @@ class Desk(QWidget):
             self.info.refresh()
         self.arrange()
         self.right.update()
-        busy = any(base.task_active(t) for t in [*self.page.onetime_tasks, *self.page.trigger_tasks] if not getattr(t, 'paused', False))
+        tasks = [*self.page.onetime_tasks, *self.page.trigger_tasks]
+        if action:
+            tasks.append(action.task)
+        busy = any(base.task_active(t) for t in tasks if not getattr(t, 'paused', False))
         if busy and self.isVisible() and not self.window().isMinimized():
             if not self.timer.isActive():
                 self.timer.start()
