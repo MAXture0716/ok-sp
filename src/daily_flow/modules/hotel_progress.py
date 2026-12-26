@@ -1,6 +1,8 @@
 """State retained for one hotel task, independent of its eventual room count."""
 from dataclasses import dataclass, field
 
+from src.daily_flow.modules.hotel_catalog import exact_item
+
 
 @dataclass
 class HotelRound:
@@ -33,11 +35,24 @@ class HotelProgress:
         self.pending_names = None
         self.pending_choice = None
 
-    def new_buff_group(self, kind, names):
-        # 类别之间不共享已领记录。原页重现、换序或单个字误识别都不足以认定新组。
+    def new_buff_group(self, kind, names, left=False):
+        """换了两张以上就是新一组。只换一张时，要 left（选牌页中间消失过），六张牌也都要认得。"""
         old_groups = self.buff_groups.get(kind, ())
-        return bool(names and old_groups and all(
-            old and len(set(names) - set(old)) >= 2 for old in old_groups))
+        return bool(names and old_groups and all(self._other_group(kind, set(names), set(old or ()), left)
+                                                 for old in old_groups))
+
+    @staticmethod
+    def _other_group(kind, current, previous, left):
+        added = current - previous
+        if len(added) != 1:
+            return bool(previous) and len(added) >= 2
+        if not left or len(current) != 3 or len(previous) != 3:
+            return False
+        before, = previous - current
+        after, = added
+        # 绿铜矿和斑铜矿只差一个字，不能排除误读。
+        return (all(exact_item(kind, name) for name in current | previous)
+                and not (len(before) == len(after) and sum(a != b for a, b in zip(before, after)) == 1))
 
     def _reset_actions(self):
         self.sent.clear()

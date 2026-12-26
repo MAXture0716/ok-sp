@@ -184,6 +184,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
     previous = last_entry = last_problem = None
     misses = 0
     confirming = None  # 刚按过 F 的那次「确认…」，页面还没变
+    confirmed_buff = skipped_buff = None
     card_teleporting = card_left_todo = False
     wagon_entering = wagon_left_prompt = False
     entry_sent = set()
@@ -1013,6 +1014,8 @@ def run_hotel(task, native, lease, journal, receipt=None):
         loading = ((registered and not run.room) or (run.door_walked and raw is None)
                    or card_teleporting or wagon_entering)
         if not by_hand and monotonic()-changed > (75 if loading else 30):
+            if cards or (skipped_buff and not raw and not battle):
+                return stop('选牌页没有进展，已停止输入。')
             if shop_wait:
                 return stop('退出补给商店后未核实房号和选门提示，未重复按 Esc。')
             if missing_mode:
@@ -1099,6 +1102,12 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 native.activity_keys(('esc',), .06, guard)
                 task.sleep(.40)
                 continue
+        # 按钮暂时读不出时，选牌标题还在就仍是同一页。
+        page = cards or (action and action[0][2:])
+        if page != confirmed_buff:
+            confirmed_buff = None
+        if page != skipped_buff:
+            skipped_buff = None
         if confirming and (not action or action[0] != confirming):
             confirming = None  # 页面变过，那次 F 收到了
         if by_hand and (not hands_off or not action or action == NEXT_DOOR):  # 玩家没松手，或还在原来的房间里
@@ -1133,7 +1142,10 @@ def run_hotel(task, native, lease, journal, receipt=None):
         track_once = (run.room is not None or buff_kind is not None or target == 'combat') and not move
         next_group = (buff_kind and label.startswith('选择')
                       and '确认' + label[2:] in run.sent)
-        if next_group and not run.new_buff_group(label[2:], signature[3]):
+        if next_group and not run.new_buff_group(buff_kind, signature[3], confirmed_buff != buff_kind):
+            if skipped_buff != buff_kind:
+                task.log_info(f'旅馆选牌：未确认是新一组{buff_kind}，暂不重复选择。')
+                skipped_buff = buff_kind
             previous = None
             task.sleep(.12)
             continue
@@ -1472,6 +1484,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 elif not repeated:
                     confirming = label
                     if buff_kind:
+                        confirmed_buff = buff_kind
                         recorded = group_names or run.pending_names or _raw_card_names(current, buff_kind) or pending_raw_names
                         run.buff_groups.setdefault(buff_kind, []).append(recorded)
                     pending_raw_names = None

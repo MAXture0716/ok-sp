@@ -38,7 +38,7 @@ class HotelFlowTests(unittest.TestCase):
 
     def simulate(self, scenes, *, count=5, lose_on_move=False, config=None, battle_result="返回观察", courtesy_slot=2, screenshot=None,
                  evidence=lambda f, *a: f[1:], on_battle=lambda *a, **kw: None, on_check=lambda now: None,
-                 receipt=None, prompt_fn=None, simple=True):
+                 receipt=None, prompt_fn=None, simple=True, card_names=None):
         """动作里的 'w' 表示走了一趟门。走门和认门都是替身，真的那两份各有自己的测试。"""
         frames = iter(frame for stage in scenes for frame in [stage] * count)
         now = [0]
@@ -51,11 +51,12 @@ class HotelFlowTests(unittest.TestCase):
             self.taken.append(now[0])
             self.assertLess(len(self.taken), 9000, '一直没有结束')
             return next(frames, scene('unknown'))
+        self.logs = []
         task = SimpleNamespace(
             config=config or {}, executor=SimpleNamespace(feature_set=object(), method=SimpleNamespace(hwnd_window=window)),
             next_frame=next_frame,
             sleep=lambda n: now.__setitem__(0, now[0]+n),
-            check_exit_policy=lambda: None, info_set=Mock(),
+            check_exit_policy=lambda: None, info_set=Mock(), log_info=self.logs.append,
         )
         self.info = task.info_set
         if screenshot is not None:
@@ -175,10 +176,10 @@ class HotelFlowTests(unittest.TestCase):
             patch.object(hotel.hotel_entry, 'room_start', side_effect=lambda f,*a: f[0]=='start'),
             patch.object(hotel.hotel_entry, 'outside_run', side_effect=lambda f,*a: f[0] in ('home','lobby','tier','register')),
             patch.object(hotel.hotel_cards, 'cards_action', side_effect=lambda f,*a,**kw: cards.get(f[0])),
-            patch.object(hotel.hotel_cards, 'group_names', side_effect=lambda f,t,k:
+            patch.object(hotel.hotel_cards, 'card_names', new=card_names or (lambda f,t,k:
                          (('火欧珀','猛火油','日出红') if f[0].endswith('2') else ('千层山','猫眼晶','斜长晶'))
                          if k == '催化剂' else (('弹奏竖琴','开幕鸣铳','鸢盾与骑枪') if f[0].endswith('2')
-                                             else ('火海流淌','火中锻剑','盾上家徽'))),
+                                             else ('火海流淌','火中锻剑','盾上家徽')))),
             patch.object(hotel.hotel_door, 'room_evidence', side_effect=evidence),
             patch.object(hotel.hotel_door, 'room_prompt', side_effect=prompt_fn or (lambda f,*a,**kw:
                          f[0] in PROMPTED and bool(f[1]) and f[1][0] < f[1][1])),
@@ -395,7 +396,7 @@ class HotelFlowTests(unittest.TestCase):
     def test_a_lost_key_on_a_card_page_is_pressed_again(self):
         for pages, expected in ((['c']*4+['cc'], ['2','2','f']), (['c']+['cc']*4, ['2','f','f']),
                                 (['souvenir']*4+['souvenir_ok'], ['1','1','f']), (['c']*30, ['2']*4),
-                                (['c']*4+['cc','c2','cc2'], ['2','2','f','2','f'])):
+                                (['c']*4+['cc','unknown','c2','cc2'], ['2','2','f','2','f'])):
             with self.subTest(pages=pages):
                 _, act = self.simulate([scene('start',(2,8),'I')] + [scene(k) for k in (*pages, 'paid')])
                 self.assertEqual(act, ['f'] + expected)
@@ -539,10 +540,68 @@ class HotelFlowTests(unittest.TestCase):
                                        [scene(k) for k in (*sequence, 'paid')])
                 self.assertEqual(act, ['f','2','2','f'])
 
+    def first_room_cards(self, pages, second):
+        def names(frame, task, kind):
+            return second if frame[0].endswith('2') else ('绿铜矿', '猫眼晶', '发烟硫')
+
+        def picking(frame, task):
+            return '催化剂' if frame[0] in ('c', 'cc', 'c2', 'cc2', 'title') else None
+
+        with patch.object(hotel.hotel_cards, 'picking', new=picking):
+            return self.simulate([scene('unknown', (1,12), 'I')] + [
+                scene(k) for k in ('c', 'cc', *pages)], card_names=names)
+
+    def test_first_room_one_new_catalyst_after_choice_disappears(self):
+        _, actions = self.first_room_cards(
+            ['unknown', 'c2', 'cc2', 'unknown', 'c', 'unknown', 'c2', 'paid'], ('蛇石灰', '猫眼晶', '发烟硫'))
+        self.assertEqual(actions, ['2','f','2','f'])
+
+    def test_one_changed_card_needs_the_choice_page_gone_in_between(self):
+        for names, again in ((('蛇石灰','猫眼晶','发烟硫'), []), (('蛇石灰','云母铀','发烟硫'), ['2','f'])):
+            with self.subTest(names=names):
+                _, actions = self.first_room_cards(['title', 'c2', 'cc2', 'paid'], names)
+                self.assertEqual(actions, ['2','f'] + again)
+
+    def test_same_reordered_or_misread_group_is_logged_once_per_page(self):
+        for names in (('绿铜矿','猫眼晶','发烟硫'), ('发烟硫','绿铜矿','猫眼晶'),
+                      ('绿铜石','猫眼晶','发烟硫'), ('斑铜矿','猫眼晶','发烟硫')):
+            with self.subTest(names=names):
+                _, actions = self.first_room_cards(['unknown', 'c2', 'title', 'c2', 'unknown', 'c2', 'paid'], names)
+                self.assertEqual(actions, ['2','f'])
+                self.assertEqual(len(self.logs), 2)
+                self.assertIn('催化剂', self.logs[0])
+
+    def test_choice_timeout_does_not_ask_for_a_walk(self):
+        message, actions = self.first_room_cards(['unknown'] + ['c2']*55, ('绿铜矿','猫眼晶','发烟硫'))
+        self.assertEqual(actions, ['2','f'])
+        self.assertEqual(len(self.logs), 1)
+        self.assertIn('选牌页没有进展', message)
+        self.assertFalse(self.shown)
+
+    def test_choice_timeout_when_only_the_card_action_is_readable(self):
+        message, actions = self.simulate([scene('unknown', (1,12), 'I'), scene('l'), scene('lc')] + [scene('l')]*55)
+        self.assertEqual(actions, ['2','f'])
+        self.assertEqual(len(self.logs), 1)
+        self.assertIn('选牌页没有进展', message)
+        self.assertFalse(self.shown)
+
     def test_catalyst_second_group_not_swallowed_or_replayed(self):
         _, act = self.simulate([scene('start',(5,9),'I')] + [scene(k) for k in (
             'c','cc','cc','unknown','c','cc','c2','cc2','c','cc','c2','cc2','paid')])
         self.assertEqual(act, ['f'] + ['2','f']*2)
+
+    def test_one_changed_card_requires_known_names_on_both_pages(self):
+        r = HotelProgress()
+        first = ('绿铜矿','猫眼晶','发烟硫')
+        second = ('蛇石灰','猫眼晶','发烟硫')
+        unknown = ('蛇石粉','猫眼晶','发烟硫')
+        r.buff_groups['催化剂'] = [first]
+        self.assertTrue(r.new_buff_group('催化剂', second, True))
+        self.assertFalse(r.new_buff_group('催化剂', second))
+        self.assertFalse(r.new_buff_group('催化剂', unknown, True))
+        self.assertFalse(r.new_buff_group('催化剂', ('蛇石灰','发烟硫','发烟硫'), True))
+        r.buff_groups['催化剂'] = [unknown]
+        self.assertFalse(r.new_buff_group('催化剂', first, True))
 
     def test_buff_groups_reject_reorder_single_title_change_or_unreadable(self):
         r = HotelProgress()
