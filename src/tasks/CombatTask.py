@@ -4,7 +4,7 @@ from ok.task.exceptions import TaskDisabledException
 from ok.ui.qt.kit import icon
 
 from src import task_registry, task_settings
-from src.daily_flow import stop_outcome
+from src.daily_flow import extras, stop_outcome
 from src.daily_flow.actions import acquire_window_lease
 from src.daily_flow import battle_mode
 from src.daily_flow.journal import ActionJournal
@@ -76,6 +76,7 @@ class CombatTask(stop_outcome.StopReport, BaseSPTask):
             journal.assert_clear()
             native = self.executor.interaction.foreground_input()
             try:
+                extras.notify_started(self)
                 result = self.run_flow(native, lease, journal)
                 self.check_exit_policy()
                 self.show_outcome(result)

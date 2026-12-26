@@ -19,8 +19,10 @@ from src.daily_flow.modules import combat, energy_refill, training_run
 from src.daily_flow.modules.daily_training import DailyTraining
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
+from src.daily_flow.daily_checkpoint_runtime import create_recorder_for_task, plan_order_and_digest
 from src.daily_flow.report import (HEADLINE, PENDING_ROW, RESULT_COUNTS, RESULT_PREFIX, display_reason, insert_skipped,
                                    report_failure, result_rows)
+from src.daily_flow.window_retry import INTERRUPTIONS
 
 
 # 弹窗或失焦后等待窗口恢复的上限（秒）。超时则停止后续自动输入。
@@ -259,32 +261,72 @@ class DailyUnifiedTask(BaseSPTask):
         config.setdefault('侦探行令', False)
         config.setdefault(gift_plan.ENABLED, False)
         config.setdefault(estate_assist.ENABLED, False)
-        self.shared_budget = reward_budget.SharedBudget.start(config)
-        self.check_runtime()
-        self._daily_simple_confirmed = False
-        journal = ActionJournal()
-        if self.shared_budget is not None:
-            self.shared_budget.check_records(journal)
-        gateway = ActionGateway(self, journal)
-        self.clear_results()
-        modules = self.build_modules()
-        orchestrator = DailyOrchestrator(
-            self, modules, gateway, config=config,
-            propagate_exceptions=(FinishedException, TaskDisabledException))
-        report = orchestrator.run()
-        orders = {module.module_id: getattr(module, 'order', 0) for module in modules}
-        for skipped in getattr(self, '_build_skips', ()):
-            order = daily_order.place(training_run.training_options.AUTO, config, DailyTraining.order)
-            insert_skipped(report, skipped, order, orders)
-        more = extras.chosen(config)
-        if more and extras.run(self, report, more):
-            self.claim_again(config, report)
-        if self.shared_budget is not None:
-            self.shared_budget.check_records(journal)
-            for name, note in zip(('共享精力结算', '共享行程结算'), self.shared_budget.summary()):
-                report.notes.append(note)
-                self.info_set(name, note)
-        self.show_results(report)
+        # 同一任务实例可能仍在执行。取得轮次权之前不能替换它的预算或重置进度。
+        recorder = create_recorder_for_task(self, config)
+        if not recorder.try_begin():
+            self.log_warning('已有正在执行的一键日常，跳过重复启动以保护旧断点', screenshot=False)
+            return
+        last_report = None
+        journal = None
+
+        def _on_progress(rep, stage, exc=None):
+            nonlocal last_report
+            last_report = rep
+            if stage == 'acquired':
+                recorder.activate()
+                return
+            if self.shared_budget is not None:
+                self.shared_budget.check_records(journal)
+            recorder.on_progress(rep, exc=exc)
+
+        try:
+            self.shared_budget = reward_budget.SharedBudget.start(config)
+            self.check_runtime()
+            self._daily_simple_confirmed = False
+            journal = ActionJournal()
+            if self.shared_budget is not None:
+                self.shared_budget.check_records(journal)
+            gateway = ActionGateway(self, journal)
+            self.clear_results()
+            modules = self.build_modules()
+            if not recorder.order:
+                recorder.order, recorder.config_digest = plan_order_and_digest(
+                    config, daily=self, fallback_order=[m.module_id for m in modules])
+            self.checkpoint_journal = journal
+            self._checkpoint_progress = _on_progress
+            self._extra_started = recorder.activate
+            orchestrator = DailyOrchestrator(
+                self, modules, gateway, config=config,
+                propagate_exceptions=(FinishedException, TaskDisabledException),
+                on_progress=_on_progress)
+            report = orchestrator.run()
+            last_report = report
+            orders = {module.module_id: getattr(module, 'order', 0) for module in modules}
+            for skipped in getattr(self, '_build_skips', ()):
+                order = daily_order.place(training_run.training_options.AUTO, config, DailyTraining.order)
+                insert_skipped(report, skipped, order, orders)
+            recorder.on_progress(report)
+            more = extras.chosen(config)
+            if more and extras.run(self, report, more):
+                self.claim_again(config, report)
+            if self.shared_budget is not None:
+                self.shared_budget.check_records(journal)
+                for name, note in zip(('共享精力结算', '共享行程结算'), self.shared_budget.summary()):
+                    report.notes.append(note)
+                    self.info_set(name, note)
+                recorder.on_progress(report)
+            self.show_results(report)
+        except BaseException as exc:
+            if last_report is not None:
+                if self.shared_budget is not None and journal is not None:
+                    self.shared_budget.check_records(journal)
+                recorder.on_progress(last_report, exc=exc)
+            raise
+        finally:
+            self._extra_started = None
+            self._checkpoint_progress = None
+            self.checkpoint_journal = None
+            recorder.close()
         try:
             if config.get('保存执行报告', True):
                 try:
@@ -299,6 +341,8 @@ class DailyUnifiedTask(BaseSPTask):
 
     def claim_again(self, config, report):
         """接着跑的任务也会推进足迹和行令，最后再领一次。没有新的可领时，保留前面那次的结果；没领成时两次都写明。"""
+        if INTERRUPTIONS.hard_stop or extras.stopped(report):
+            return
         modules = [module for module in self.build_modules() if module.module_id in ('roam', 'detective')
                    and config.get(daily_order.MODULES[module.module_id]) is True]
         if not modules:
@@ -323,6 +367,9 @@ class DailyUnifiedTask(BaseSPTask):
         elif status == 'completed' and again.overall_status != 'completed':
             status = 'not_returned' if again.overall_status == 'not_returned' else 'partial'
         report.finish(status)
+        cb = getattr(self, '_checkpoint_progress', None)
+        if callable(cb):
+            cb(report, 'claim_again_done')
 
     def clear_results(self):
         """去掉上一轮的逐项结果，避免本轮未出现的项目残留。"""

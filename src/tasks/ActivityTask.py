@@ -3,7 +3,7 @@ from src.tasks.BaseSPTask import BaseSPTask
 from ok.ui.qt.kit import icon
 
 from src import task_settings
-from src.daily_flow import stop_outcome
+from src.daily_flow import extras, stop_outcome
 from src.daily_flow.actions import acquire_window_lease
 from src.daily_flow.activities import run_activity
 from src.daily_flow.failure import COFFEE_RECORD, coffee_result
@@ -47,6 +47,7 @@ class _ActivityTask(stop_outcome.StopReport, BaseSPTask):
             journal.assert_clear()
             native = self.executor.interaction.foreground_input()
             try:
+                extras.notify_started(self)
                 status = run_activity(self, native, lease, journal, self.mode,
                                       self.player, self.templates)
                 self.show_outcome(status)

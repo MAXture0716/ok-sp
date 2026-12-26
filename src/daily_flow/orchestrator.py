@@ -49,7 +49,8 @@ def _receipts(result: ModuleResult) -> tuple[frozenset, frozenset] | None:
 class DailyOrchestrator:
     def __init__(self, task: Any, modules: Iterable[DailyModule], actions: ActionGateway, *,
                  config: dict | None = None, lease_manager: WindowLeaseManager | None = None,
-                 clock=monotonic, propagate_exceptions: tuple[type[BaseException], ...] = ()):
+                 clock=monotonic, propagate_exceptions: tuple[type[BaseException], ...] = (),
+                 on_progress=None):
         self.task = task
         self.modules = sorted(modules, key=lambda module: module.order)
         self.actions = actions
@@ -57,6 +58,7 @@ class DailyOrchestrator:
         self.lease_manager = lease_manager or default_lease_manager()
         self.clock = clock
         self.propagate_exceptions = propagate_exceptions
+        self.on_progress = on_progress
 
     def _kind(self, key) -> str | None:
         """与 ok-script core/config_schema.resolve_config_type 一致：只写 options 的配置同样是下拉。
@@ -308,7 +310,12 @@ class DailyOrchestrator:
             report.notes.append(str(error))
             return report.finish('busy')
 
+        def _notify(stage, exc=None):
+            if callable(self.on_progress):
+                self.on_progress(report, stage, exc)
+
         try:
+            _notify('acquired')
             # 整轮只在这里算一次截止时间；窗口恢复后重进同一步骤沿用它，不重新计时。
             deadline = self.clock() + timeout if timeout > 0 else None
             self.actions.deadline = deadline
@@ -418,6 +425,7 @@ class DailyOrchestrator:
                 if result.status is ModuleStatus.UNCERTAIN:
                     report.pending = True
                     if own and not stop_round and (result.returned_home or result.returned_menu):
+                        _notify('module_done')
                         continue
                     stopped = True
                     if not own or can_follow:
@@ -429,6 +437,7 @@ class DailyOrchestrator:
                 elif stop_round:
                     # 手动停止、继续次数用尽或窗口未恢复：即使本项已回到主界面，也不继续后续模块。
                     stopped = True
+                _notify('module_done')
 
             if self.actions.journal.has_pending():
                 report.pending = True
@@ -465,7 +474,12 @@ class DailyOrchestrator:
             report.returned_menu = bool(ends and ends[-1][1])
             # 末项停止时没有后续 PENDING 行。把停手决定交给追加任务，交接时再核对整轮时限。
             report.round_stopped = stopped or self.actions.expired()
-            return report.finish(status)
+            report.finish(status)
+            _notify('orchestrator_done')
+            return report
+        except BaseException as exc:
+            _notify('interrupted', exc)
+            raise
         finally:
             self.actions.journal = root
             lease.release()

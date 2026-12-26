@@ -48,6 +48,13 @@ def result(key, status, note):
     return ModuleResult(IDS[key], status, key, EvidenceLevel.LIVE_PARTIAL, note=note)
 
 
+def notify_started(task):
+    """追加任务自己取得窗口租约并通过待核检查后才通知日常。返回大世界的租约不算。"""
+    started = getattr(getattr(task, 'within', None), '_extra_started', None)
+    if callable(started):
+        started()
+
+
 def run_one(daily, key):
     """跑一个，返回（结果，还能不能往下做）。"""
     task = task_of(daily, key)
@@ -78,8 +85,12 @@ def stopped(report):
                        for module in report.modules))
 
 
-def run(daily, report, keys):
+def run(daily, report, keys, *, on_progress=None):
     """依次跑 keys，结果接在 report 后面。都做完而且回到了大世界才返回 True。"""
+    cb = on_progress if callable(on_progress) else getattr(daily, '_checkpoint_progress', None)
+    def _notify(stage, exc=None):
+        if callable(cb):
+            cb(report, stage, exc)
     first, halt, quiet = report.overall_status, STOPPED if stopped(report) else '', True
     for key in keys:
         daily.check_runtime()
@@ -98,8 +109,11 @@ def run(daily, report, keys):
         report.returned_home, report.returned_menu = None, False     # 之后停在哪，退回大世界时才知道
         found, onward = run_one(daily, key)
         report.modules.append(found)
+        if found.status is ModuleStatus.UNCERTAIN:
+            report.pending = True
         quiet = found.status is ModuleStatus.COMPLETED
         daily_order.finish(daily)
+        _notify('extra_done')
         if not onward or INTERRUPTIONS.hard_stop:
             halt = STOPPED
     if not halt:
@@ -121,4 +135,5 @@ def run(daily, report, keys):
     elif first == 'completed' and mine - {ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK}:
         first = 'not_returned' if report.returned_home is False else 'partial'
     report.finish(first)
+    _notify('extras_done')
     return not halt
