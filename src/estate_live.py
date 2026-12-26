@@ -20,6 +20,9 @@ from src.config import GAME_CLASS, GAME_EXE, host_input_ready
 from src.daily_flow import click_policy
 from src.daily_flow.camera_turn import check_run, check_view_turn, training_units, turn
 from src.daily_flow.key_runtime import one_action
+from src.daily_flow.training_aim import (
+    TRAINING_AIM_FINE_SPEED, TRAINING_AIM_SPEED, TRAINING_AIM_STEP_MAX,
+    aim_sweep_geometry, check_aim_sweep, training_aim_cycle)
 from src.daily_flow.window_retry import INTERRUPTIONS, blocked, hard_stop
 from src.daily_flow.journal import LEGACY_ESTATE_PENDING_PATH as LOCK
 from src.resolution import client_point, supported_size, unsupported_reason
@@ -78,6 +81,31 @@ def _weekly_scan_rotate(*, guard, max_units, start_pos, recenter_x, stop_event,
 # 能按住的鼠标键、功能键、字母和数字，程序会按的都在里面。不含日文键盘上松开后仍显示按着的切换键。
 HOLDABLE = (1, 2, 4, 5, 6, 8, 9, 13, 16, 17, 18, 27, *range(32, 93))
 RECLAIM_FOCUS_SWITCH = '失焦自动抢回焦点'
+
+
+def _training_aim_rotate(*, guard, sign, speed, max_units, start_pos, recenter_x,
+                         stop_event, state, emit, cursor_pos, move_cursor,
+                         clock=time.perf_counter, yield_thread=time.sleep):
+    """平滑星芒对中：按真实时间只发相对移动事件，到边界先瞬移回中再继续。"""
+    if (sign not in (-1, 1) or isinstance(speed, bool) or not isinstance(speed, (int, float)) or speed <= 0
+            or isinstance(max_units, bool) or not isinstance(max_units, int) or max_units <= 0
+            or not callable(guard) or not callable(emit) or not callable(cursor_pos)
+            or not callable(move_cursor) or not callable(clock) or not callable(yield_thread)
+            or not isinstance(state, dict) or 'moved' not in state):
+        raise RuntimeError('历练连续对中循环参数无效')
+
+    def send_step(delta):
+        emit(win32con.MOUSEEVENTF_MOVE, delta, 0, 0, 0)
+        x = cursor_pos()[0]
+        if (sign > 0 and x >= recenter_x) or (sign < 0 and x <= recenter_x):
+            move_cursor(start_pos)
+            if tuple(cursor_pos()) != tuple(start_pos):
+                raise RuntimeError('历练连续对中鼠标回中失败，已停止转动')
+            guard()
+
+    training_aim_cycle(guard=guard, sign=sign, speed=speed, max_units=max_units,
+                       stop_event=stop_event, state=state, send_step=send_step,
+                       clock=clock, yield_thread=yield_thread)
 
 
 def _reclaim_enabled():
@@ -644,6 +672,84 @@ class LiveInput(PynputInteraction):
             raise RuntimeError('历练视角方向、步长或尺寸不明')
         turn(self, round(step/divisor), guard)
         return 'turned'
+
+    def training_aim_sweep_available(self):
+        """平滑对中需要真实前台鼠标；后台 PostMessage 模式明确声明不可用，供训练走逐步退化。"""
+        return not (self.is_background or self._post is not None)
+
+    @one_action
+    def training_aim_sweep(self, direction, guard, observe, *, max_seconds=10.0, speed=None):
+        """平滑连续对中：鼠标线程按真实时间小步横移，观察并行；到点/观察返回即停，绝不按键。"""
+        sign, speed = check_aim_sweep(direction, guard, observe, max_seconds, speed,
+                                      self.size, bool(supported_size(self.size)))
+        start, recenter_x, _row = aim_sweep_geometry(self.size, sign)
+        if self.is_background or self._post is not None:
+            raise RuntimeError('后台输入模式不支持历练连续对中，未调整视角')
+        self.point = None
+        start_screen = win32gui.ClientToScreen(self.target, start)
+        get_abs = getattr(self.capture, 'get_abs_cords', None)
+        if get_abs is not None and tuple(get_abs(*start)) != tuple(start_screen):
+            raise RuntimeError('坐标不一致')
+        guard()
+        self._wait_keys_clear(guard)
+        self.move(*start)
+        time.sleep(.05)
+        if (self.capture.hwnd_window is not self.hwnd_window
+                or self.hwnd_window.hwnd != self.target
+                or win32gui.WindowFromPoint(start_screen) != self.target):
+            raise RuntimeError('历练连续对中起点被遮挡，未调整视角')
+        if tuple(win32gui.GetCursorPos()) != tuple(start_screen):
+            raise RuntimeError('历练连续对中鼠标未到起点，未调整视角')
+        guard()
+        max_units = max(1, int(round(speed * max_seconds)))
+        stop_event = threading.Event()
+        state = {'moved': 0}
+        worker_error = [None]
+
+        def checked_guard():
+            guard()
+            if self._any_input_held():
+                raise hard_stop('检测到按键或鼠标按下，停止输入。')
+
+        def rotate():
+            # 相对事件会真正移动光标，后台 PostMessage 驱动绝不走这里。
+            try:
+                _training_aim_rotate(
+                    guard=checked_guard, sign=sign, speed=speed, max_units=max_units,
+                    start_pos=start, recenter_x=recenter_x, stop_event=stop_event,
+                    state=state, emit=win32api.mouse_event,
+                    cursor_pos=win32gui.GetCursorPos,
+                    move_cursor=lambda pos: win32api.SetCursorPos(tuple(pos)))
+            except BaseException as exc:
+                worker_error[0] = exc
+                stop_event.set()
+
+        rotator = threading.Thread(target=rotate, daemon=True, name='ok-sp-training-smooth-aim')
+        rotator.start()
+        answer = None
+        observer_error = None
+        try:
+            while rotator.is_alive() and not stop_event.is_set():
+                answer = observe()
+                if answer is not None:
+                    stop_event.set()
+                    break
+        except BaseException as exc:
+            observer_error = exc
+        finally:
+            stop_event.set()
+            rotator.join(1.0)
+        if rotator.is_alive():
+            rotator.join(.5)
+        if rotator.is_alive():
+            raise RuntimeError('历练连续转向线程未按时停止，已停止输入')
+        if worker_error[0] is not None:
+            raise worker_error[0]
+        if observer_error is not None:
+            raise observer_error
+        if answer is not None:
+            return answer
+        return observe()
 
     @one_action
     def center_cursor(self, units, guard):

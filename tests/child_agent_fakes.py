@@ -139,6 +139,11 @@ class FakeAgentClient(WireClient):
             self.state['cursor_client'] = [kwargs['x'], kwargs['y']]
         if cmd == 'move':
             return {'ok': True}
+        if cmd == 'move_relative':
+            if not self.ignore_move:
+                self.state['cursor_client'][0] += int(kwargs.get('dx', 0))
+                self.state['cursor_client'][1] += int(kwargs.get('dy', 0))
+            return {'ok': True}
         if cmd in ('key_down', 'mouse_down'):
             vks = _vks(kwargs['key'])
             down.extend(sorted(vks - set(down)))

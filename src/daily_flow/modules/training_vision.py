@@ -16,6 +16,8 @@ class Scene:
     reward_marker: tuple | None = field(default=None, compare=False)
     reward_recovered: bool = field(default=False, compare=False)
     reward_distance: int | None = field(default=None, compare=False)
+    reward_star: tuple | None = field(default=None, compare=False)
+    reward_star_checked: bool = field(default=False, compare=False)
     retry_point: tuple | None = None
     retry_label_cost: int | None = None
     # 屏边提示只用于转向，不作为画内标记、距离或交互依据。

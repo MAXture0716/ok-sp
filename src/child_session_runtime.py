@@ -26,6 +26,8 @@ from src.daily_flow.actions import default_lease_manager, refused
 from src.daily_flow.camera_turn import check_run, check_view_turn, training_units, turn
 from src.daily_flow.journal import LEGACY_ESTATE_PENDING_PATH as LOCK
 from src.daily_flow.key_runtime import one_action
+from src.daily_flow.training_aim import (
+    aim_sweep_geometry, check_aim_sweep, training_aim_cycle)
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT, hard_stop
 from src.estate_run import BONUS, ESC, INCOME, TARGETS, button
 from src.resolution import client_point, supported_size, unsupported_reason
@@ -597,6 +599,91 @@ class ChildInputBase:
             raise RuntimeError("历练视角方向、步长或尺寸不明")
         turn(self, round(step / divisor), guard)
         return "turned"
+
+    def training_aim_sweep_available(self):
+        """子会话输入后端支持平滑对中；每次实际发送前仍由 guard/尺寸检查决定是否继续。"""
+        return True
+
+    @one_action
+    def training_aim_sweep(self, direction, guard, observe, *, max_seconds=10.0, speed=None):
+        """平滑连续对中，约定见 LiveInput.training_aim_sweep；这里逐步发相对移动并由 agent 复核。"""
+        sign, speed = check_aim_sweep(direction, guard, observe, max_seconds, speed,
+                                      self.size, bool(supported_size(self.size)))
+        start, recenter_x, _row = aim_sweep_geometry(self.size, sign)
+        self.point = None
+        guard()
+        with self._guarded():
+            guard()
+            self.clickable()
+            self._call("move", x=start[0], y=start[1])
+            time.sleep(.05)
+            probe = self._probe(start[0], start[1])
+            self._require_front(probe)
+            self._require_pointer(probe)
+            if not (probe.get("cursor_at_point") and probe.get("point_clear")):
+                raise RuntimeError("子会话历练连续对中起点被遮挡，未调整视角")
+            if probe.get("cursor_client") not in (None, [start[0], start[1]]):
+                raise RuntimeError("子会话历练连续对中鼠标未到起点，未调整视角")
+        max_units = max(1, int(round(speed * max_seconds)))
+        stop_event = threading.Event()
+        state = {"moved": 0}
+        position = [start[0]]
+        worker_error = [None]
+
+        def send_step(delta):
+            with self._guarded():
+                guard()
+                probe = self._probe()
+                self._require_front(probe)
+                self._require_pointer(probe)
+                self._call("move_relative", dx=int(delta), dy=0)
+                position[0] += delta
+                x = position[0]
+                if (sign > 0 and x >= recenter_x) or (sign < 0 and x <= recenter_x):
+                    self._call("move", x=start[0], y=start[1])
+                    probe = self._probe(start[0], start[1])
+                    self._require_front(probe)
+                    self._require_pointer(probe)
+                    if not (probe.get("cursor_at_point") and probe.get("point_clear")):
+                        raise RuntimeError("子会话历练连续对中鼠标回中失败，已停止转动")
+                    if probe.get("cursor_client") not in (None, [start[0], start[1]]):
+                        raise RuntimeError("子会话历练连续对中鼠标回中失败，已停止转动")
+                    position[0] = start[0]
+
+        def rotate():
+            try:
+                training_aim_cycle(guard=guard, sign=sign, speed=speed, max_units=max_units,
+                                   stop_event=stop_event, state=state, send_step=send_step)
+            except BaseException as exc:
+                worker_error[0] = exc
+                stop_event.set()
+
+        rotator = threading.Thread(target=rotate, daemon=True, name="ok-sp-child-training-smooth-aim")
+        rotator.start()
+        answer = None
+        observer_error = None
+        try:
+            while rotator.is_alive() and not stop_event.is_set():
+                answer = observe()
+                if answer is not None:
+                    stop_event.set()
+                    break
+        except BaseException as exc:
+            observer_error = exc
+        finally:
+            stop_event.set()
+            rotator.join(1.0)
+        if rotator.is_alive():
+            rotator.join(.5)
+        if rotator.is_alive():
+            raise RuntimeError("子会话历练连续转向线程未按时停止，已停止输入")
+        if worker_error[0] is not None:
+            raise worker_error[0]
+        if observer_error is not None:
+            raise observer_error
+        if answer is not None:
+            return answer
+        return observe()
 
     @one_action
     def center_cursor(self, units, guard):

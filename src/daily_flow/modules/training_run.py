@@ -55,6 +55,30 @@ NEAR_AIM_DIVISOR = 2        # 对准转向的起始除数（small 转幅的一�
 NEAR_JUMP_M = 3             # 相邻确认之间距离变化超过此值，视为读数跳变
 NEAR_REACQUIRE = (180, 140) # 同一目标须在上次确认位置附近（横、纵像素）
 NEAR_HANDOFF_CAP = 4        # 同一场近点交回转向的次数
+AIM_FINE_DISTANCE = 260.0  # 星芒离中线这么近时改走末段慢速，避免一次识别延迟冲过中线
+# 实测 60 单位/秒时每次只发 1 单位，游戏几乎不响应（12 秒仅移动约 6px）；
+# 末段最低使用已能稳定驱动视角的 120/秒，仍只有粗转的约四分之一速度。
+# 末段近距离收尾：实机 240/秒会让星芒在连续转动中丢检并冲过头，
+# 回到 180/秒；靠「速度 × 刹停滑行时间」提前停止来减少微调次数。
+AIM_FINE_SPEED = 180.0
+AIM_COAST_SECONDS = 0.15  # 实测松开后镜头仍沿同方向滑行约 0.15 秒的鼠标当量
+AIM_MID_DISTANCE = 90.0
+AIM_MID_SPEED = 180.0
+AIM_COARSE_SPEED = 500.0
+AIM_FINE_SECONDS = 12.0
+AIM_STOP_TOL = 10.0
+
+
+def _aim_stop_reached(after, sign, speed, tolerance):
+    """星芒对中时，预计松键滑行后已进入容差或越过中线就停止。
+
+    after = 星芒 x - 960；sign = 转动方向（+1 向右，星芒 x 变小）。
+    松键后镜头仍会在原方向滑行 speed * AIM_COAST_SECONDS 的鼠标当量，
+    所以要在到达中线前提前松开，避免每次都冲过头反复微调。
+    """
+    coast = max(0.0, float(speed)) * AIM_COAST_SECONDS
+    predicted = after - sign * coast
+    return abs(predicted) <= tolerance or predicted * sign < 0
 
 
 def regenerated(before, now):
@@ -1411,29 +1435,260 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         return '无入场前精力基线或未授权，战斗已停止，未领取或放弃奖励'
     reward = True
     reward_routes = {'reward_walk','reward_adjacent','reward_prompt',*TURNS}
+    def star_reward(initial):
+        """一键日常战后：认领奖点、只用既有 training_turn 对中、一次长按冲刺。
+
+        只允许用实际认出的蓝白领奖点对中。宝箱图标只用于白光未入画时的单向引路，
+        绝不能替代领奖点作为对中坐标，也不能触发冲刺或按 F。
+        不发送右键拖动，不改独立历练入口。所有实际领奖仍由外层原有精力
+        读数、ActionPlan、回执与结果核验完成。
+        """
+        from time import monotonic as clock
+        center_tol = 24        # 1920宽客户区中线±24px（约1.25%）；不在容差内绝不接近或连点F
+        turn_cap = 20          # 每次转向后都重新观察领奖点；不对同一帧重复发键
+        walk_seconds = 6.0     # 驱动单次物理长按上限；中途弹窗压暗只提前松开，不拆段
+        f_period = .10         # 长按期间固定节拍 F，不把 OCR 或截图判断放在点击间隙
+        current = initial
+        turns = 0
+        attempts = 0
+        guide_turns = 0
+        guide_attempts = 0
+        guide_sweeps = 0
+        guide_deadline = None
+        guide_direction = None
+        while True:
+            guard()
+            check_budget()
+            if current.page in ('reward_prompt', 'single', 'double', 'result'):
+                return current
+            point = current.reward_star
+            source = '领奖点'
+            if point is None:
+                # 屏边宝箱图标只用于引路：告诉镜头往哪边转。绝不把屏边图标
+                # 坐标当作画内落点、对中点或前进目标，也不把图标当可领取证据。
+                page = current.page
+                icon_x = current.reward_edge[0] if current.reward_edge is not None else None
+                # 方向只在第一次取得，此后一路同向找完这一圈。旧识别会在转动时把
+                # 同一图标报成 left/right/adjacent 交替，逐帧听它会原地来回摆头。
+                if guide_direction is None:
+                    if page.startswith('reward_right') or (icon_x is not None and icon_x >= 960):
+                        guide_direction = 'right_far'
+                    else:
+                        guide_direction = 'left_far'
+                guide = guide_direction
+                if hasattr(native, 'training_aim_sweep'):
+                    # 平滑引路：鼠标线程持续同向转动，识别并行进行。初始方向只取
+                    # 一次，之后即使途中丢帧也不再按左右页逐帧反向摆头。
+                    if guide_deadline is None:
+                        guide_deadline = clock() + 60.0
+                    if clock() >= guide_deadline:
+                        raise RuntimeError('已连续寻找 60 秒仍未观察到蓝白星芒；未前进、未按 F')
+                    sweep = 'right' if guide == 'right_far' else 'left'
+                    state = {'last': current, 'seen': None}
+
+                    def observe_guide():
+                        seen = sample(True)
+                        state['last'] = seen
+                        if (seen.page in ('reward_prompt', 'single', 'double', 'result')
+                                or seen.reward_star is not None):
+                            state['seen'] = seen
+                            return seen
+                        return None
+
+                    task.info_set('历练星芒 引路',
+                                  f'屏内未见领奖点；平滑单向 {sweep} 寻找（当前方向页 {page} 仅参考，不逐帧反向）')
+                    found = native.training_aim_sweep(sweep, check_budget, observe_guide, max_seconds=15.0)
+                    current = found if found is not None else state['last']
+                    guide_sweeps += 1
+                    star = current.reward_star
+                    task.info_set('历练星芒 引路',
+                                  f'平滑单向 {sweep} 第 {guide_sweeps} 段结束：'
+                                  + (f'领奖点 x={star[0]:.0f}' if star is not None
+                                     else f'页面 {current.page}，未观察到蓝白星芒'))
+                    # 引路也是连续转动，停下时镜头仍可能滑行/采集稍滞后；等停稳后重新取位置，
+                    # 不能拿运动中的旧坐标直接当作已对中。
+                    if current.reward_star is not None and current.page not in ('reward_prompt', 'single', 'double', 'result'):
+                        task.sleep(.50)
+                        settled = sample(True)
+                        for _retry in range(2):
+                            if settled.page in ('reward_prompt', 'single', 'double', 'result') or settled.reward_star is not None:
+                                break
+                            task.sleep(.30)
+                            settled = sample(True)
+                        steady = settled.reward_star
+                        task.info_set('历练星芒 引路停稳复核',
+                                      f'停止时 x={star[0]:.0f}，停稳后 ' + (f'x={steady[0]:.0f}' if steady is not None else f'页面 {settled.page}，未见到领奖点'))
+                        current = settled
+                    continue
+                if guide_turns >= 72:
+                    raise RuntimeError('已单向寻找一圈（72 次实际转向），仍未观察到蓝白星芒；未前进、未按 F')
+                if guide_attempts >= 84:
+                    raise RuntimeError(f'领奖点引路尝试 {guide_attempts} 次仅转 {guide_turns} 次，未观察到蓝白星芒，停止输入')
+                outcome = native.training_turn(guide, check_budget)
+                guide_attempts += 1
+                if outcome == 'turned':
+                    guide_turns += 1
+                elif outcome not in ('recentered', 'edge_retry'):
+                    raise RuntimeError(f'领奖点引路转向未执行（{outcome}），停止输入')
+                task.info_set('历练星芒 引路', f'屏内未见领奖点；锁定单向 {guide}（当前宝箱方向页 {page} 仅参考）无右键 尝试{guide_attempts} → {outcome}；已转{guide_turns}/72')
+                task.sleep(.08)
+                current = sample(True)
+                continue
+            dx = point[0] - 960
+            if abs(dx) <= center_tol:
+                break
+            guide_deadline = None
+            if attempts >= turn_cap + 3:
+                raise RuntimeError(f'领奖点对中尝试 {attempts} 次后仍无法前进（已转 {turns} 次），停止输入')
+            if turns >= turn_cap:
+                raise RuntimeError(f'领奖点对中 {turns} 次后仍在 x={point[0]:.0f}（dx={dx:+.0f}），停止转向')
+            if hasattr(native, 'training_aim_sweep'):
+                # 一次平滑连续无右键转向：独立鼠标线程按真实时间均匀移动，
+                # 识别并行观察星芒，到中线或越过中线立即停。途中丢帧（背景
+                # 变亮/遮挡使白光暂不可见）不能当成已经对中，保持同向继续观察。
+                sign = 1 if dx > 0 else -1
+                task.info_set('历练星芒', f'{source} x={point[0]:.0f}, dx={dx:+.0f}；开始一次连续无右键转向（到中线±{center_tol}px即停）')
+                state = {'last': current}
+
+                def observe_sweep():
+                    seen = sample(True)
+                    state['last'] = seen
+                    if seen.page in ('reward_prompt', 'single', 'double', 'result'):
+                        return seen
+                    star = seen.reward_star
+                    if star is None:
+                        return None
+                    after = star[0] - 960
+                    # 到达容差或预计滑行后会越过中线即停止，不再冲过头后反复微调。
+                    stop_tol = AIM_STOP_TOL if abs(dx) <= AIM_FINE_DISTANCE else center_tol
+                    sweep_speed = (AIM_COARSE_SPEED if abs(dx) > AIM_FINE_DISTANCE
+                                   else AIM_MID_SPEED if abs(dx) > AIM_MID_DISTANCE
+                                   else AIM_FINE_SPEED)
+                    if _aim_stop_reached(after, sign, sweep_speed, stop_tol):
+                        return seen
+                    return None
+
+                sweep = 'right' if dx > 0 else 'left'
+                distance = abs(dx)
+                if distance > AIM_FINE_DISTANCE:
+                    sweep_speed = AIM_COARSE_SPEED
+                elif distance > AIM_MID_DISTANCE:
+                    sweep_speed = AIM_MID_SPEED
+                else:
+                    sweep_speed = AIM_FINE_SPEED
+                task.info_set('历练星芒 对中速度',
+                              f'距中线 {distance:.0f}px，用 {sweep_speed:.0f}/秒平滑靠近；停稳复核后再决定是否前进')
+                result = native.training_aim_sweep(
+                    sweep, check_budget, observe_sweep,
+                    max_seconds=AIM_FINE_SECONDS, speed=sweep_speed)
+                current = result if result is not None else state['last']
+                turns += 1
+                attempts += 1
+                finished = current.reward_star
+                task.info_set('历练星芒 连续转向', f'{source} 结束于 ' + (f'x={finished[0]:.0f}' if finished is not None else f'页面 {current.page}') + f'；第 {turns} 次连续转向')
+                if current.page not in ('reward_prompt', 'single', 'double', 'result'):
+                    # 连续转向时画面采集可能略滞后，且停下鼠标后镜头还会滑行一小段。
+                    # 等镜头真正停稳，再用新的静止画面复核；只有这一刻仍在容差内才允许前进。
+                    task.sleep(.55)
+                    settled = sample(True)
+                    for _retry in range(2):
+                        if settled.page in ('reward_prompt', 'single', 'double', 'result') or settled.reward_star is not None:
+                            break
+                        task.sleep(.30)
+                        settled = sample(True)
+                    steady = settled.reward_star
+                    task.info_set(
+                        '历练星芒 停稳复核',
+                        ('停止时 x=%.0f，停稳后 x=%.0f（须在 960±%spx 内才前进）'
+                         % (finished[0], steady[0], center_tol))
+                        if finished is not None and steady is not None
+                        else ('停止时未见领奖点，停稳后仍未见到，继续寻找'
+                              if steady is None else f'停止时未确认领奖点，停稳后领奖点 x={steady[0]:.0f}'))
+                    current = settled
+                if current.reward_star is None and current.page not in ('reward_prompt', 'single', 'double', 'result'):
+                    # 转向途中星芒暂时不可见：不能当成已对中，也不能回到最初的
+                    # 方向重新找；保持刚才实际移动的方向平滑找回来再继续对中。
+                    guide_deadline = clock() + 60.0
+                    guide_direction = 'right_far' if sign > 0 else 'left_far'
+                continue
+            outcome = native.training_turn('right_small' if dx > 0 else 'left_small', check_budget)
+            attempts += 1
+            if outcome == 'turned':
+                turns += 1
+            elif outcome not in ('recentered', 'edge_retry'):
+                raise RuntimeError(f'领奖点对中转向未执行（{outcome}），停止输入')
+            # recentered 只把光标挪到可行起点，并没有转视角；下一帧重新认星再转。
+            # edge_retry 同理未发送位移。二者都不能算转向，更不能据此说完成或继续前进。
+            task.info_set('历练星芒', f'{source} x={point[0]:.0f}, dx={dx:+.0f}；无右键 {direction} 尝试{attempts} → {outcome}；已转{turns}/{turn_cap}')
+            task.sleep(.12)
+            current = sample(True)
+        task.info_set('历练星芒', f'已对中：{source} x={point[0]:.0f}（容差±{center_tol}px），转向{turns}次；一次长按 W+Shift 并全程连点 F')
+        taps = [0]
+        next_f = [0.0]
+
+        def tap_f_while_walking():
+            # 与周本同型：真正按住 W+Shift，只独立点 F。已对准中线后，
+            # 按住满整段、按稳定节拍连点 F，不在中途因画面明暗变化提前松手。
+            now = clock()
+            if now < next_f[0]:
+                return False
+            guard()
+            native.activity_tap_during_hold('f', check_budget)
+            taps[0] += 1
+            next_f[0] = clock() + f_period
+            return False
+
+        walk_started = clock()
+        native.activity_keys(('w', 'shift'), walk_seconds, check_budget,
+                             release_when=tap_f_while_walking)
+        walked = max(0.0, min(walk_seconds, clock() - walk_started))
+        task.info_set('历练星芒', f'冲刺一段已释放：{walked:.2f} 秒，全程连点 F {taps[0]} 次，到 6 秒上限松开')
+        until = clock() + 8.0
+        last = None
+        while clock() < until:
+            guard()
+            check_budget()
+            seen = sample(True)
+            last = seen.page
+            if seen.page in ('single', 'double', 'result'):
+                return seen
+            if seen.page == 'reward_prompt':
+                return seen
+            if seen.page in ('reward_walk', 'reward_adjacent'):
+                # 仍在可移动的战后世界且前推未产生面板：不在同一场里自动拆成第二段盲冲。
+                raise RuntimeError(f'一次 {walked:.1f} 秒长按后仍在战后移动页，F 连点 {taps[0]} 次；未确认领奖页，未重复按 F 或领取')
+            task.sleep(.10)
+        raise RuntimeError(f'领奖点对中并冲刺 {walked:.1f} 秒后未确认领奖页；连点 F {taps[0]} 次，最后页面 {last}，未提交领取')
+
     view = wait(reward_routes | search_pages, 14,
                 reason='未确认战后大世界或奖励指引，未转动或领奖')
-    if view.page in search_pages:
-        # 已确认战斗结束且回到可安全原地转动的画面。先向一个方向扫描，
-        # 每次重新看画面；方向只在稳定找到奖励提示后才交给接近流程。
-        search.open_round('战后未见奖励标记')
-        view = search_reward(view, reward_routes, 'right', initial=True)
-
-    def check_walk():
-        check_budget()
-        journal.assert_clear()
-
-    marker = view.reward_marker or view.reward_edge
-    if marker:
-        check_walk()
-        check_turn(check_walk)
-    if marker and calibrated:
-        view = walk_reward(task, native, sample, check_walk, measure_turn, search, monotonic, marker)
+    if auto_rate and view.reward_star_checked:
+        view = star_reward(view)
+        if view.page == 'reward_prompt':
+            send(view, True)
+            view = wait({'single','double'})
     else:
-        # 没量到转角时仍按原来的小步和上限逐次核对。
-        view = approach(view, 'reward_walk', 'reward_prompt')
-    send(view, True)
-    view = wait({'single','double'})
+        if view.page in search_pages:
+            # 已确认战斗结束且回到可安全原地转动的画面。先向一个方向扫描，
+            # 每次重新看画面；方向只在稳定找到奖励提示后才交给接近流程。
+            search.open_round('战后未见奖励标记')
+            view = search_reward(view, reward_routes, 'right', initial=True)
+
+        def check_walk():
+            check_budget()
+            journal.assert_clear()
+
+        marker = view.reward_marker or view.reward_edge
+        if marker:
+            check_walk()
+            check_turn(check_walk)
+        if marker and calibrated:
+            view = walk_reward(task, native, sample, check_walk, measure_turn, search, monotonic, marker)
+        else:
+            # 没量到转角时仍按原来的小步和上限逐次核对。
+            view = approach(view, 'reward_walk', 'reward_prompt')
+        send(view, True)
+        view = wait({'single','double'})
     if view.energy is None:
         return '领奖页未读清当前精力，未提交领取'
     if not auto_rate:
@@ -1624,6 +1879,11 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
                          marker_evidence=evidence, near_hint=near_hint, glow=glow if reward else None,
                          shape=shape if reward else None,
                          bright_key=bright_key, plain_key=plain_key)
+        if reward and auto_rate and view.page not in {'single', 'double', 'result'}:
+            # 一键日常：只在这里补认星芒领奖点（独立入口不认、不改变官方领奖流程）。
+            from src.daily_flow.modules.training_reward_star import daily_star_point
+            star = daily_star_point(frame)
+            view = replace(view, reward_star=star, reward_star_checked=True)
         if (reward and view.page in ('reward_walk','reward_adjacent') and view.reward_marker is not None
                 and not view.reward_recovered):
             near_hint = view.reward_marker
