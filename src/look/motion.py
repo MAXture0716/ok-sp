@@ -30,9 +30,9 @@ def animations():
 
 class Clock:
     def __init__(self):
-        self.moving, self.later, self.timer = {}, [], None
+        self.moving, self.later, self.jobs, self.timer = {}, [], [], None
         self.at, self.last, self.manual = 0., 0., False
-        self.still = False
+        self.still = self.busy = False
 
     def add(self, spring):
         self.moving[spring] = None
@@ -41,6 +41,15 @@ class Clock:
     def after(self, seconds, call):
         self.later.append((self.at + seconds, call))
         self._wake()
+
+    def work(self, job):
+        """费时的活写成生成器，隔几毫秒 yield 一次：每拍先把这一帧画出来，再接着做一小段，动画不会停住。后来的先做。"""
+        self.jobs.insert(0, job)
+        self._wake()
+
+    def drop(self, job):
+        if job in self.jobs:
+            self.jobs.remove(job)
 
     def _wake(self):
         if self.manual:
@@ -63,8 +72,26 @@ class Clock:
         now = perf_counter()
         self.step(min(now - self.last, .05))
         self.last = now
-        if not self.moving and not self.later:
+        if self.jobs:
+            from PySide6.QtCore import QCoreApplication, QEvent
+            QCoreApplication.sendPostedEvents(None, QEvent.UpdateRequest)
+            self.toil(perf_counter() + .008)
+        if not self.moving and not self.later and not self.jobs:
             self.timer.stop()
+
+    def toil(self, until):
+        while self.jobs and not self.busy and perf_counter() < until:
+            job, self.busy = self.jobs[0], True
+            try:
+                if self._safe(lambda: next(job, job)) is job:  # 做完了
+                    self.drop(job)
+            finally:
+                self.busy = False
+
+    def breathe(self):
+        """搭一整页这种分不开的活，中间不时叫它一声：到点了就先画一帧。"""
+        if self.busy and perf_counter() - self.last > .012:
+            self._beat()
 
     def step(self, dt):
         self.at += dt
@@ -84,13 +111,14 @@ class Clock:
     def settle(self, seconds=3.):
         """测试用：把时间往前推，直到全部停稳。"""
         end = self.at + seconds
-        while (self.moving or self.later) and self.at < end:
+        while (self.moving or self.later or self.jobs) and self.at < end:
+            self.toil(perf_counter() + 1)
             self.step(1 / 120)
 
     @staticmethod
     def _safe(call):
         try:
-            call()
+            return call()
         except RuntimeError as error:  # 控件已经关掉，剩下的动画不用再画
             if 'already deleted' not in str(error):
                 raise

@@ -244,6 +244,20 @@ def _whole(w, h, r, kind, dpr, name, night, lit):
     return whole, m
 
 
+@lru_cache(maxsize=12)
+def _band(pixmap, side, high):
+    """中间那格左右都一样：竖着拉到 high 个像素存下来，用时横着铺过去，不用每次整块拉伸。"""
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QPainter, QPixmap
+    wide = pixmap.width() - 2 * side
+    band = QPixmap(wide, high)
+    band.fill(Qt.transparent)
+    with QPainter(band) as p:
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.drawPixmap(QRectF(0, 0, wide, high), pixmap, QRectF(side, side, wide, pixmap.height() - 2 * side))
+    return band
+
+
 def _nine(p, pixmap, rect, side, skip=0):
     """四角原样，边和中间拉伸。side 是角连影子一共多宽，skip 外圈有多宽是空的。"""
     from PySide6.QtCore import QPointF, QRectF
@@ -254,18 +268,28 @@ def _nine(p, pixmap, rect, side, skip=0):
         p.drawPixmap(QPointF(x + skip, y + skip), pixmap,
                      QRectF(skip * d, skip * d, pixmap.width() - 2 * skip * d, pixmap.height() - 2 * skip * d))
         return
-    cx, cy = min(side, rw / 2), min(side, rh / 2)
+    p.save()
+    real = p.deviceTransform()
+    exact = abs(real.m11() - d) + abs(real.m22() - d) + abs(real.m12()) + abs(real.m21()) < 1e-6
+    if exact:  # 按屏幕的像素对齐：接缝不会两边各盖半个像素留下一条线，没拉伸的几格也不用插值
+        p.setWorldTransform(real.inverted()[0] * p.worldTransform())
+        x, y, right, bottom = (round(v) for v in real.mapRect(rect).getCoords())
+        rw, rh, side, w, h, d = right - x, bottom - y, round(side * d), pixmap.width(), pixmap.height(), 1
+    cx, cy = (min(side, long // 2 if exact else long / 2) for long in (rw, rh))
     sx, sy = (0, side, w - side, w), (0, side, h - side, h)
     tx, ty = (x, x + cx, x + rw - cx, x + rw), (y, y + cy, y + rh - cy, y + rh)
     for i in range(3):
         for j in range(3):
             a, b = tx[i + 1] - tx[i], ty[j + 1] - ty[j]
-            if a > .01 and b > .01:
+            if exact and i == j == 1 and a * b > 60000:
+                p.drawTiledPixmap(QRectF(tx[1], ty[1], a, b), _band(pixmap, side, b))
+            elif a > .01 and b > .01:
                 fx = cx if i != 1 else sx[2] - sx[1]
                 fy = cy if j != 1 else sy[2] - sy[1]
                 ox = sx[i] if i != 2 else w - fx
                 oy = sy[j] if j != 2 else h - fy
                 p.drawPixmap(QRectF(tx[i], ty[j], a, b), pixmap, QRectF(ox * d, oy * d, fx * d, fy * d))
+    p.restore()
 
 
 SIZE = dict(panel=(270, 300), tile=(242, 64), card=(300, 76), pill=(120, 44), window=(316, 240))
@@ -385,6 +409,7 @@ def frost(paint, rect, dpr, radius=13):
 
 
 def forget():
+    _band.cache_clear()
     _whole.cache_clear()
     _plate.cache_clear()
     sky.cache_clear()

@@ -13,6 +13,7 @@ def add_workshop(window):
     from ok.ui.qt.shell.lazy_page import LazyPage
     page = LazyPage(lambda: build_page(window, online=True))
     page.setObjectName('ok_sp_workshop')
+    window.workshop_tab = page
     window.add_page(page, 'grid', TITLE, 'run')
 
 
@@ -28,7 +29,6 @@ def build_page(window, *, online=False, client=None):
     from src.start_queue import busy
 
     manager = window.plugin_tab
-    client = client or Client()
 
     def manage():
         window.switch_to(manager)
@@ -270,8 +270,12 @@ def build_page(window, *, online=False, client=None):
             self.rebuild()
 
         def showEvent(self, event):
+            nonlocal client
+            if client is None:
+                client = Client()
             super().showEvent(event)
-            self.rebuild()
+            if self.state != (installed(), pending_ids()):  # 卡片很费时，装过或删过插件才重搭
+                self.rebuild()
             if self.first:
                 self.first = False
                 QTimer.singleShot(0, self.fetch)
@@ -284,7 +288,7 @@ def build_page(window, *, online=False, client=None):
                 widget.deleteLater()
             self.rows = []
             self.cards_by_id = {}
-            existing, pending = installed(), pending_ids()
+            existing, pending = self.state = installed(), pending_ids()
             for p in sorted(self.items, key=lambda x: getattr(x, self.sort.currentData(), 0), reverse=True):
                 cloud = isinstance(p, Work)
                 card = Card()

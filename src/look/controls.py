@@ -303,12 +303,17 @@ class Cast(Drawn):
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Paint and obj is self.parentWidget() and not self.isHidden():
-            far = self.FAR
-            area = self.geometry().adjusted(-far, -far, far, far).intersected(obj.rect())
-            if event.region().intersects(area):
+            area = self.reach(event.region())
+            if area:
                 with QPainter(obj) as p:
                     p.drawPixmap(area.topLeft(), self._shadow(area))
         return False
+
+    def reach(self, region):
+        """影子落在父控件的哪一块；和正要重画的地方不沾边就是 None。"""
+        far = self.FAR
+        area = self.geometry().adjusted(-far, -far, far, far).intersected(self.parentWidget().rect())
+        return area if region.intersects(area) else None
 
     def mood(self):
         """影子现在的样子由什么决定；没变就用上次画好的。"""

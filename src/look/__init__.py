@@ -70,6 +70,7 @@ def uninstall(error=None):
     _ordering(False)
     _desks.clear()
     _wins.clear()
+    _using.clear()
     theme._refresh()
 
 
@@ -130,7 +131,7 @@ def install():
         def dress(win):
             _wins.append(win)
             shell.dress(win)
-            QTimer.singleShot(0, win, lambda: _using.append(win))
+            QTimer.singleShot(0, win, lambda: win in _wins and _using.append(win))
 
         _patch(MainWindow, '__init__', build)
         _after(MainWindow, '__init__', dress)

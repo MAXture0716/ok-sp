@@ -160,5 +160,14 @@ class NativeTests(unittest.TestCase):
             scan.return_value = [{'file_name': 'oksp-energy'}]
             page.rebuild()
             from ok.ui.qt.kit import Button
-            self.assertEqual(next(c.findChild(Button).text() for p, c in page.rows if p.id == 'oksp-energy'), '已安装')
+            state = lambda: next(c.findChild(Button).text() for p, c in page.rows if p.id == 'oksp-energy')
+            self.assertEqual(state(), '已安装')
+            rows = page.rows
+            page.hide()
+            page.show()
+            self.assertIs(page.rows, rows)  # 再打开时插件没变，不重搭卡片
+            scan.return_value = []
+            page.hide()
+            page.show()
+            self.assertEqual(state(), '安装')
             page.close()

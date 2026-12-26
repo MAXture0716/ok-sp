@@ -141,22 +141,33 @@ class PageTests(SettingsCase):
 
     def test_task_switch_waits_for_the_first_frame_and_skips_motion_when_disabled(self):
         from PySide6.QtCore import QRectF, Qt
-        from PySide6.QtWidgets import QLabel
+        from PySide6.QtWidgets import QLabel, QWidget
         from src.look.desk import Desk, Stage
-        right = self.show(QLabel('第一项'))
-        desk = SimpleNamespace(right=right, sky=lambda *_: None, slide=Desk.slide, bands=lambda: [QRectF(right.rect())])
+        right = self.show(QWidget())
+        label = QLabel('第一项', right)
+        label.setGeometry(right.rect().adjusted(0, 132, 0, 0))
+        label.show()
+        desk = SimpleNamespace(right=right, sky=lambda *_: None, slide=Desk.slide, bands=lambda: [QRectF(label.rect())])
         stage = desk.stage = Stage(desk)
-        Desk.swap(desk, lambda: right.setText('第二项'))
+
+        def change(text):
+            label.setText(text)
+            return label
+
+        Desk.swap(desk, lambda: change('第二项'))
         self.assertTrue(stage.isVisible())
         self.assertTrue(stage.testAttribute(Qt.WA_TransparentForMouseEvents))
+        self.assertFalse(stage.springs)
+        self.clock.toil(float('inf'))
         self.step(.08)
         self.assertTrue(0 < stage.springs[-1].x < 1)
-        Desk.swap(desk, lambda: right.setText('第一项'), -1)
-        self.assertEqual(right.text(), '第一项')
+        Desk.swap(desk, lambda: change('第一项'), -1)
+        self.assertEqual(label.text(), '第一项')
+        self.clock.toil(float('inf'))
         self.step(1)
         self.assertTrue(stage.isHidden())
         self.moves = False
-        Desk.swap(desk, lambda: right.setText('第二项'))
+        Desk.swap(desk, lambda: change('第二项'))
         self.assertTrue(stage.isHidden())
         self.assertFalse(self.clock.later or self.clock.moving)
 

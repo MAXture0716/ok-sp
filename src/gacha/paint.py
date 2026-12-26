@@ -300,5 +300,6 @@ class Floor(QWidget):
                         painter.translate(-at.x(), -at.y()-far)
             painter.setOpacity(1)
             for button in self.halos:
-                if button.isVisibleTo(self):
-                    button.halo(painter)
+                area = button.isVisibleTo(self) and button.reach(event.region())
+                if area:
+                    painter.drawPixmap(area.topLeft(), button._shadow(area))
