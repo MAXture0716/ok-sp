@@ -707,3 +707,38 @@ class DailyPlanSkipReturnTests(TestCase):
         self.assertEqual(result.status, ModuleStatus.FAILED)
         self.assertIn('历练消耗计划或授权已变化', result.note)
         self.assertFalse(result.returned_home)
+
+
+@skipIf(tr is None, '需要 numpy')
+class LastBalanceTests(TestCase):
+    def read(self, readings, reserve=0, common=0, limit=150, cap=240, pending=False):
+        cfg = {reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: limit,
+               reward_budget.ENERGY_RESERVE: common, tr.RESERVE: reserve}
+        task = SimpleNamespace(config=cfg, shared_budget=reward_budget.SharedBudget.start(cfg),
+                               sleep=Mock(), info_set=Mock())
+        shared = task.shared_budget.energy
+        shared.journal_locked = pending
+        gateway = SimpleNamespace(expired=lambda:False, journal=NoPendingJournal())
+        last = tr.TrainingReceipt(energy_before=89 + max(reserve, common), charged=60, energy_cap=240)
+        session = SimpleNamespace(guard=Mock(), sample=Mock(side_effect=[
+            tr.Scene('list', energy=n, energy_cap=cap) for n in readings]))
+        with patch.object(tr, 'open_session', return_value=session), patch.object(daily_training.training_nav, 'prepare'):
+            return daily_training._settled_balance(task, Mock(), Mock(), gateway, tr.EXERCISE, last,
+                                                   lambda:None, shared, reserve)
+
+    def test_recovery_can_cross_threshold(self):
+        self.assertEqual(self.read([29,30,30]), 30)
+        self.assertEqual(self.read([29,29]), 29)
+
+    def test_preserves_both_reserves_and_shared_limit(self):
+        for personal, common in [(30, 0), (0, 30), (30, 60), (60, 30)]:
+            value = 29 + max(personal, common)
+            self.assertEqual(self.read([value, value], personal, common), 29)
+        self.assertEqual(self.read([30,30],limit=29),29)
+        with self.assertRaises(RuntimeError):
+            self.read([30,30],pending=True)
+
+    def test_unreliable_reading_does_not_authorize_a_round(self):
+        for values,cap in [([None]*6,240),([30]*6,350),([28]*6,240),([60]*6,240),([30,29]*3,240)]:
+            with self.subTest(values=values,cap=cap),self.assertRaises(RuntimeError):
+                self.read(values,cap=cap)

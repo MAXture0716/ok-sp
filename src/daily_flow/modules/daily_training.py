@@ -41,6 +41,47 @@ def _back_in_world(task, native, lease, gateway):
     return False
 
 
+def _settled_balance(task, native, lease, gateway, target, last, settings, shared, reserve):
+    """末组结算已核验。只导航至历练列表，不进副本、不补药。"""
+    expected = last.energy_before - last.charged
+    epoch = training_run.recoveries()
+
+    def check():
+        settings()
+        gateway.journal.assert_clear()
+        if (gateway.expired() or training_run.recoveries() != epoch
+                or training_run.RunPolicy._reserve(task) != reserve
+                or reward_budget.shared_resource(task, 'energy') is not shared
+                or shared is not None and (shared.pending or shared.journal_locked)):
+            raise RuntimeError('结算复读期间预算、预留或运行状态变化，未追加历练')
+
+    check()
+    session = training_run.open_session(task, native, lease, target=target,
+                                        settings=check, navigable=True, auto_rate=True)
+
+    def sample():
+        return session.sample(leaving=True)
+
+    training_nav.prepare(task, native, lease, gateway.journal, sample, session.guard)
+    previous = None
+    for index in range(6):
+        if index:
+            task.sleep(.12)
+        view = sample()
+        check()
+        if view.page not in ('prep', 'scroll', 'list'):
+            raise RuntimeError('结算后未确认历练列表，未追加历练')
+        if (view == previous and type(view.energy) is int and view.energy >= 0
+                and view.energy_cap == last.energy_cap
+                and training_run.regenerated(expected, view.energy)):
+            last.energy_after = view.energy
+            usable = training_run.available_energy(view.energy, reserve, shared)
+            task.info_set('历练结算复读', f'{target} 结算后实读 {view.energy}，可用 {usable}')
+            return usable
+        previous = view
+    raise RuntimeError('结算后精力未读清、上限变化或扣费不符，未追加历练')
+
+
 def _first_skip(result, error, page, goal):
     """退回已确认页面不代表已完成首场。保留精力不足等原有收尾规则。"""
     if str(error) == TODO_LOCKED or (goal and not goal.target):
@@ -302,6 +343,8 @@ class DailyTrainingAll(_Training):
         messages = []
         back_guard = _plan_back_guard(task, mode=consumption.MODE_ALL, targets=self.targets)
         try:
+            original_shared = reward_budget.shared_resource(task, 'energy')
+            original_reserve = training_run.RunPolicy._reserve(task)
             # 操作模式整套任务只确认一次；后续同副本连战和换副本都不再检查设置。
             from src.daily_flow import battle_mode
             if not getattr(task, '_daily_simple_confirmed', False) and battle_mode.available():
@@ -316,8 +359,7 @@ class DailyTrainingAll(_Training):
                 if not gateway.journal.has_pending() and not getattr(task, '_daily_simple_confirmed', False):
                     task.info_set('历练停止', '操作模式未确认，未开始历练')
                     return result(ModuleStatus.FAILED, '操作模式未确认，未开始历练')
-            # 首个副本在真正进入历练后读取精力并生成分组表；同组连续场次在
-            # run_rounds 内通过结算页「再来一次」完成，不逐场重查设置或重走菜单。
+            # 首个副本在真正进入历练后读取精力并生成分组表；同组连续场次由 run_rounds 处理。
             groups = None
             group_index = 0
             previous_remaining = None
@@ -330,7 +372,7 @@ class DailyTrainingAll(_Training):
                     while group_index < len(groups) and groups[group_index][1] <= 0:
                         group_index += 1
                     if group_index >= len(groups):
-                        # 自然恢复或首次读数偏低导致计划实际打完后仍有 ≥30 精力：
+                        # 结算后已从历练列表重读余额，并扣除预留、核对共享额度。
                         # 从轮转到的下一个副本起追加一组，继续把可支付场次打完。
                         if previous_remaining is not None and previous_remaining >= 30:
                             extra_target = (self.goal and self.goal.target) or self.targets[len(groups) % len(self.targets)]
@@ -392,18 +434,28 @@ class DailyTrainingAll(_Training):
                         return result(ModuleStatus.NOT_RETURNED, '已核对结算，未确认回到大世界')
                     break
                 last = rounds[-1]
-                previous_remaining = None
-                if last.charged is not None and last.energy_before is not None:
-                    remaining = last.energy_before - last.charged
-                    reserve = training_run.RunPolicy.read(task, daily=True).reserve
-                    previous_remaining = training_run.available_energy(
-                        remaining, reserve, reward_budget.shared_resource(task, 'energy'))
-                    task.info_set('历练余额', f'{target} 本组末场领奖前 {last.energy_before}，'
-                                             f'本场核验扣费 {last.charged}，剩余 {remaining} 精力')
-                    if remaining < 30:
-                        task.info_set('历练停止', f'本场结算后仅余 {remaining} 精力，不足单倍 30；'
-                                                 '已用完可支付场次，正常结束')
                 group_index += 1
+                previous_remaining = None
+                if any(n for _, n, _ in groups[group_index:]):
+                    continue
+                shared = reward_budget.shared_resource(task, 'energy')
+                if shared is not original_shared or training_run.RunPolicy._reserve(task) != original_reserve:
+                    raise RuntimeError('历练共享预算或预留变化，未追加历练')
+                if shared is not None and (shared.pending or shared.journal_locked):
+                    raise RuntimeError('共享精力存在待核记录，未追加历练')
+                if shared is not None and shared.remaining < 30:
+                    task.info_set('历练停止', '共享剩余额度不足 30，未追加历练')
+                    continue
+                if last.energy_before is None or last.charged not in (30, 60) or last.energy_cap is None:
+                    task.info_set('历练停止', '缺少末场精力基线，未追加历练')
+                    continue
+                previous_remaining = _settled_balance(
+                    task, native, lease, gateway, target, last, back_guard, shared, original_reserve)
+                if previous_remaining < 30:
+                    if training_return.back(task, native, lease, gateway, target,
+                                            keep_menu=False, home_only=False, settings=back_guard) != 'world':
+                        return result(ModuleStatus.NOT_RETURNED, '已复读结算余额，未确认回到大世界')
+                    break
             return result(ModuleStatus.COMPLETED, '\n'.join(messages), True)
         except RuntimeError as error:
             task.info_set('历练停止', f'{type(error).__name__}: {error}')

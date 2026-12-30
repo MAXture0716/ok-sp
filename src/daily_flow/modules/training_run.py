@@ -129,6 +129,8 @@ class TrainingReceipt:
     # 不能由调用方指定，replace 出的新回执另取序号。
     serial: int = field(default_factory=count(1).__next__, init=False, repr=False, compare=False)
 
+    energy_after: int | None = field(default=None, compare=False)  # 末组结束后从列表复读，不使用估算值
+
     @property
     def rounds(self):
         return (self, *self.later_rounds)
