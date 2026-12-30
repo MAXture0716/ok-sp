@@ -84,12 +84,15 @@ def weekly_summary(task, *_args) -> str:
         return '已开启 · 还没选消耗方式'
     plan = cp.weekly_plan(config)
     if plan.ok:
-        return plan.text.splitlines()[0]
+        count = sum(n for _, n in plan.allocations)
+        return f'计划 {count} 次 · 最多 {count * cp.WEEKLY_COST} 精力'
     return '已开启 · 次数或方式还要调整'
 
 
 def sheet_width(task, tile) -> int:
     """初始宽度；清单行建好后会按实际控件宽度再收紧或加宽。"""
+    if _daily(task) and getattr(tile, 'key', None) == AUTO_WEEKLY:
+        return 364
     if _daily(task) and getattr(tile, 'key', None) == AUTO_TRAINING:
         return 430 if task.config.get(cp.TRAIN_MODE_KEY) == cp.MODE_COUNT else 316
     return 316

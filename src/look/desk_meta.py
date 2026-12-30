@@ -83,6 +83,7 @@ def summary(task, translate=None):
 
 
 SYMBOL = {
+    '重案回顾精力消耗': 'bolt', '重案回顾阶段': 'bars', '重案回顾自动一键装配': 'sword',
     '按培养目标选副本': 'star', '历练目标': 'sword', '允许消耗精力领奖': 'bolt', '领取倍率': 'coins', '领奖倍率': 'coins',
     '体力药上限': 'plus', '旅馆层级': 'key', '旅馆难度': 'bars', '旅馆自动选人': 'star', '主 C': 'sword', '旅馆选牌策略': 'cards',
     '领取次数': 'coins', '通关后进入下一关': 'fast', '失败重挑战次数': 'cards', '消耗模式': 'fast', '部分领取次数': 'coins',

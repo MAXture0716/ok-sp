@@ -34,6 +34,7 @@ NEEDS_PLATFORM = {
     'src.look.controls': 'Qt',
     'src.look.board': 'Qt 任务卡片',
     'src.look.today': 'Qt 日常清单',
+    'src.look.weekly': 'Qt 重案回顾次数分配面板',
     'src.look.shelf': 'Qt 跑图和辅助',
     'src.look.desk': 'Qt',
     'src.look.melt': 'Qt',
