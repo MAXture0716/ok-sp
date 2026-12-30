@@ -82,6 +82,18 @@ class CatalogTest(unittest.TestCase):
         self.seen['notice'] = (960,414)
         self.assertIsNone(read())
 
+    def test_last_row_title_alone_requires_a_visible_template_and_safe_click(self):
+        def locate(x, y):
+            return list_target(_Frame(), self.hit, '腐化实验', lambda box: [('腐化实验', x, y)])
+
+        self.assertEqual(locate(848, 739), ('scroll', (1160, 672)))
+        for y in (690, 750):
+            self.seen['catalog_decay'] = (848, y)
+            self.assertEqual(locate(848, y), ('list', (848, y)))
+        for y in (689, 751):
+            self.seen['catalog_decay'] = (848, y)
+            self.assertEqual(locate(848, y), ('scroll', (1160, 672)))
+
     def test_clipped_decay_card_only_when_template_and_label_agree(self):
         self.seen['catalog_decay'] = (848,739)
         def locate(*words):
