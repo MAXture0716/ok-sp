@@ -203,7 +203,8 @@ class PlayerInput:
     working = False
 
     def __enter__(self):
-        threading.Thread(target=self._listen, name='PlayerInput', daemon=True).start()
+        self.listener = threading.Thread(target=self._listen, name='PlayerInput', daemon=True)
+        self.listener.start()
         self.ready.wait(2)
         if not self.working:  # 听不到玩家操作就不能保证让开，宁可不接手
             raise RuntimeError('无法监听玩家的键盘鼠标，未接手')

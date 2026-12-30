@@ -640,13 +640,24 @@ class ChildInputBase:
                                       self.size, bool(supported_size(self.size)))
         guard()
         client = self.adapter.client
+        from ok.child_session.protocol import AgentError
         try:
             reply = client.call("ok_aim_watch", enabled=True)
+        except AgentError as exc:
+            if str(exc) == "unknown command ok_aim_watch":
+                raise RuntimeError("子会话 agent 还是旧版本，未按键") from exc
+            raise
+        try:
             if not isinstance(reply, dict) or reply.get("aim_watched") is not True:
                 raise RuntimeError("子会话 agent 还是旧版本，未按键")
-            return self._watched_aim(sign, speed, max_seconds, guard, observe)
+            if reply.get("safety_stop"):
+                raise RuntimeError(MANUAL_INPUT)
+            result = self._watched_aim(sign, speed, max_seconds, guard, observe)
         finally:
-            client.try_call("ok_aim_watch", enabled=False)
+            stopped = client.try_call("ok_aim_watch", enabled=False)
+        if not stopped or stopped.get("aim_watched") is not False or stopped.get("safety_stop") is not False:
+            raise RuntimeError(MANUAL_INPUT)
+        return result
 
     def _watched_aim(self, sign, speed, max_seconds, guard, observe):
         start, recenter_x, _row = aim_sweep_geometry(self.size, sign)

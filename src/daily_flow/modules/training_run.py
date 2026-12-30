@@ -2130,7 +2130,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                     state['last'] = seen
                     if seen.page in ('reward_prompt', 'single', 'double', 'result'):
                         return seen
-                    if seen.page not in field_pages or not seen.reward_star_checked:
+                    if seen.page not in reward_routes | search_pages or not seen.reward_star_checked:
                         raise hard_stop('星芒搜索时画面不明，未回传或领取')
                     star = seen.reward_star
                     if star is None:

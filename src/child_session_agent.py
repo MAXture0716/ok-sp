@@ -248,15 +248,31 @@ def _vks_for(agent, key):
         return set()
 
 
+_AIM_LOCK = threading.Lock()
+
+
 def _aim_watch(agent, enabled):
-    """仅在历练连续转向期间监听子会话内真实设备，模拟移动不算接管。"""
-    player = getattr(agent, '_ok_aim_player', None)
-    if enabled and player is None:
-        from src.daily_flow.player_input import PlayerInput
-        agent._ok_aim_player = PlayerInput().__enter__()
-    elif not enabled and player is not None:
-        agent._ok_aim_player = None
-        player.__exit__(None, None, None)
+    """原始输入注册属于整个进程，旧监听退出后才能安装下一次监听。"""
+    with _AIM_LOCK:
+        player = getattr(agent, '_ok_aim_player', None)
+        if enabled and player is None:
+            from src.daily_flow.player_input import PlayerInput
+            agent._ok_aim_player = PlayerInput().__enter__()
+        elif not enabled and player is not None:
+            try:
+                player.__exit__(None, None, None)
+                player.listener.join(2)
+                if player.listener.is_alive():
+                    raise TimeoutError('aim listener still active')
+            except Exception:
+                agent._ok_stop_latch = True
+                raise
+            # 最后一次探测和监听线程退出之间仍可能收到真实输入。
+            if player.touched:
+                agent._ok_stop_latch = True
+            agent._ok_aim_player = None
+        return {'ok': True, 'aim_watched': getattr(agent, '_ok_aim_player', None) is not None,
+                'safety_stop': bool(getattr(agent, '_ok_stop_latch', False))}
 
 
 def _aim_taken(agent):
@@ -991,8 +1007,7 @@ def _install():
                 return _launcher_control(invoke=True), None
             return _launcher_control(invoke=True, expected_edition=edition, expected_hwnd=hwnd), None
         if cmd == "ok_aim_watch":
-            _aim_watch(self, req.get("enabled") is True)
-            return {"ok": True, "aim_watched": getattr(self, "_ok_aim_player", None) is not None}, None
+            return _aim_watch(self, req.get("enabled") is True), None
         if cmd == "ok_clear_stop":
             _aim_watch(self, False)
             # Only a fresh task may clear the latch. If a manual key or F10 is

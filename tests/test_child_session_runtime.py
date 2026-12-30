@@ -19,6 +19,7 @@ class TrainingTurnTests(unittest.TestCase):
     def test_agent_latches_real_motion_only_while_watching(self):
         from src import child_session_agent as agent
         player = Mock(touched=False)
+        player.listener.is_alive.return_value = False
         context = Mock()
         context.__enter__ = Mock(return_value=player)
         player.__exit__ = Mock()
@@ -35,6 +36,45 @@ class TrainingTurnTests(unittest.TestCase):
             agent._aim_watch(owner, False)
             player.__exit__.assert_called_once()
             self.assertFalse(agent._aim_taken(owner))
+
+    def test_takeover_during_shutdown_is_latched_before_reenable(self):
+        from src import child_session_agent as agent
+        player = Mock(touched=False)
+        player.__exit__ = Mock()
+        player.listener.join.side_effect = lambda _: setattr(player, 'touched', True)
+        player.listener.is_alive.return_value = False
+        owner = SimpleNamespace(_ok_aim_player=player)
+        self.assertTrue(agent._aim_watch(owner, False)['safety_stop'])
+        self.assertIsNone(owner._ok_aim_player)
+        self.assertTrue(owner._ok_stop_latch)
+
+    def test_listener_timeout_never_installs_a_second_listener(self):
+        from src import child_session_agent as agent
+        player = Mock()
+        player.__exit__ = Mock()
+        player.listener.is_alive.return_value = True
+        owner = SimpleNamespace(_ok_aim_player=player)
+        with self.assertRaises(TimeoutError):
+            agent._aim_watch(owner, False)
+        self.assertTrue(agent._aim_watch(owner, True)['safety_stop'])
+        self.assertIs(owner._ok_aim_player, player)
+
+    def test_watch_agent_error_is_specific_and_final_takeover_stops(self):
+        from ok.child_session.protocol import AgentError
+        adapter, client, _ = make_adapter()
+        driver = adapter.foreground_input()
+        def sweep():
+            driver.training_aim_sweep('right', lambda: None, lambda: None, max_seconds=1.)
+        with patch.object(client, 'call', side_effect=AgentError('unknown command ok_aim_watch')):
+            with self.assertRaisesRegex(RuntimeError, '旧版本'):
+                sweep()
+        with patch.object(client, 'call', side_effect=AgentError('connection failed')):
+            with self.assertRaises(AgentError):
+                sweep()
+        with (patch.object(driver, '_watched_aim', return_value=None),
+              patch.object(client, 'try_call', return_value=dict(aim_watched=False, safety_stop=True))):
+            with self.assertRaisesRegex(RuntimeError, rt.MANUAL_INPUT):
+                sweep()
 
     def test_stop_during_probe_suppresses_move_and_acceleration_uses_real_cursor(self):
         for stop in (True, False):
