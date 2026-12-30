@@ -139,6 +139,36 @@ def _walk_reward_ui(frame, features):
     return None
 
 
+def _walk_world_hud(frame, features):
+    """冲刺途中看见完整的大世界 HUD 时，星芒候选才可信。
+
+    提示或面板可以先于大世界 HUD 消失，因此 ``walk_probe`` 必须先确认
+    领奖 UI；这里只约束星芒候选。HUD 不明时按无星芒处理，交给
+    ``should_release`` 提前松键，再由现有的有限新帧完整识别去确认。
+    """
+    def hit(name, x, y, r, b, threshold):
+        return unique_hit(frame, features, Feature('sp_auto_'+name,
+                                                   (x/1920, y/1080, r/1920, b/1080)),
+                          threshold)
+
+    corner = hit('hud_alt', 1780, 77, 1895, 135, .81) or hit('hud_esc', 1780, 77, 1895, 135, .81)
+    on_foot = hit('hud_h', 310, 25, 365, 88, .84)
+    if not on_foot and features.feature_exists('sp_auto_hud_h'):
+        on_foot = key_inside(frame, features.feature_dict['sp_auto_hud_h'].mat)
+    return bool(corner and on_foot)
+
+
+def _walk_probe_result(frame, features):
+    """单帧冲刺观察的结果：先看明确的领奖 UI，再只接受 HUD 确认过的星芒候选。"""
+    ui = _walk_reward_ui(frame, features)
+    if ui is not None:
+        return ui, None
+    if not _walk_world_hud(frame, features):
+        return None, None
+    from src.daily_flow.modules.training_reward_star import daily_star_point
+    return None, daily_star_point(frame)
+
+
 def regenerated(before, now):
     """两次精力读数相同，或只多出自然恢复的几点。"""
     return before is not None and now is not None and 0 <= now-before <= ENERGY_REGEN_MAX
@@ -2490,11 +2520,7 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
         窗口变化或守卫失败都会抛出，由冲刺回调立刻松手。只比模板与星芒，不做 OCR。
         """
         frame = capture()
-        ui = _walk_reward_ui(frame, features)
-        if ui is not None:
-            return ui, None
-        from src.daily_flow.modules.training_reward_star import daily_star_point
-        return None, daily_star_point(frame)
+        return _walk_probe_result(frame, features)
 
     def sample(reward=False, *, leaving=False, with_frame=False, landing=False, prefer_result=False, walking=False):
         nonlocal turn_last, turn_pending, marker_last, near_hint

@@ -95,37 +95,47 @@ class StarSessionSamplingTests(unittest.TestCase):
         self.assertIs(view.reward_star_checked, True)
         self.assertIsNone(view.reward_star)
 
-    def test_daily_walk_probe_uses_same_ui_probe_without_hud_gate(self):
+    def test_daily_walk_probe_requires_world_hud_for_star_candidate(self):
         from src.daily_flow.modules import training_reward_star
 
         session = tr.open_session(self.task, self.native, self.lease, target=tr.EXERCISE,
                                   settings=lambda: None, navigable=True, auto_rate=True)
         with patch.object(tr, 'recognize', side_effect=AssertionError('unexpected full recognition')), \
                 patch.object(tr, '_walk_reward_ui', return_value=None) as ui, \
+                patch.object(tr, '_walk_world_hud', return_value=True) as hud, \
                 patch.object(training_reward_star, 'daily_star_point',
                              return_value=(986, 402)) as detect:
             self.assertEqual(session.walk_probe(), (None, (986, 402)))
         ui.assert_called_once_with(self.frame, self.task.executor.feature_set)
+        hud.assert_called_once_with(self.frame, self.task.executor.feature_set)
         detect.assert_called_once_with(self.frame)
 
         with patch.object(tr, '_walk_reward_ui', return_value='reward_panel') as ui, \
+                patch.object(tr, '_walk_world_hud') as hud, \
                 patch.object(training_reward_star, 'daily_star_point',
                              side_effect=AssertionError('已看到面板时不再找星芒')):
             self.assertEqual(session.walk_probe(), ('reward_panel', None))
         ui.assert_called_once_with(self.frame, self.task.executor.feature_set)
+        hud.assert_not_called()
 
-        # HUD 在领奖界面出现的前一帧消失是过渡画面，不是停止整轮的条件。
-        # 让它按普通冲刺的星芒判断提前松键，再由松键后的新帧确认领奖提示或面板。
+        # HUD 在领奖界面出现的前一帧消失是正常过渡。即使画面里仍有居中的星芒
+        # 候选，也不得继续按 F；按无星芒提前松键，再由松键后的有限新帧完整识别。
+        # StarRewardFlowTests 的 lost-star 回归同时断言 taps == []。
         with patch.object(tr, '_walk_reward_ui', return_value=None), \
-                patch.object(training_reward_star, 'daily_star_point', return_value=None):
+                patch.object(tr, '_walk_world_hud', return_value=False) as hud, \
+                patch.object(training_reward_star, 'daily_star_point',
+                             return_value=(986, 402)) as detect:
             self.assertEqual(session.walk_probe(), (None, None))
+        hud.assert_called_once_with(self.frame, self.task.executor.feature_set)
+        detect.assert_not_called()
 
     def test_walk_probe_uses_lightweight_frame_check_without_full_recognition(self):
         from src.daily_flow.modules import training_reward_star
 
         session = self.make_session(auto_rate=True)
         with patch.object(tr, "recognize", side_effect=AssertionError("轻量探测不得走整帧识别")):
-            with patch.object(tr, "_walk_reward_ui", return_value=None) as ui:
+            with patch.object(tr, "_walk_reward_ui", return_value=None) as ui, \
+                    patch.object(tr, "_walk_world_hud", return_value=True):
                 with patch.object(training_reward_star, "daily_star_point",
                                   return_value=(955, 400)) as detect:
                     self.assertEqual(session.walk_probe(), (None, (955, 400)))
@@ -389,10 +399,14 @@ class StarRewardFlowTests(unittest.TestCase):
     def test_daily_direct_only_checks_walk_deadline_after_probe(self):
         self._unconfirmed_walk((960, 400), direct_only=True, deadline_after_probe=True)
 
+    def test_daily_hud_missing_centered_star_candidate_taps_zero_f(self):
+        self._unconfirmed_walk(None, direct_only=True, hud_missing=True)
+
     def test_persistent_drift_and_walk_page_stop_the_whole_round(self):
         self._unconfirmed_walk((1021, 400))
 
-    def _unconfirmed_walk(self, point, *, direct_only=False, deadline_after_probe=False):
+    def _unconfirmed_walk(self, point, *, direct_only=False, deadline_after_probe=False,
+                          hud_missing=False):
         from src.daily_flow.window_retry import INTERRUPTIONS
         self.addCleanup(INTERRUPTIONS.clear)
         state = [self.first]
@@ -432,6 +446,15 @@ class StarRewardFlowTests(unittest.TestCase):
 
         def probe():
             probes.append(1)
+            if hud_missing:
+                from src.daily_flow.modules import training_reward_star
+                with patch.object(tr, '_walk_reward_ui', return_value=None), \
+                        patch.object(tr, '_walk_world_hud', return_value=False), \
+                        patch.object(training_reward_star, 'daily_star_point',
+                                     return_value=(960, 400)) as detect:
+                    result = tr._walk_probe_result(None, None)
+                detect.assert_not_called()
+                return result
             if deadline_after_probe:
                 self.assertEqual(len(probes), 1)
                 walk_offset[0] += .2
