@@ -382,6 +382,23 @@ class RegisteredLauncherTest(LauncherCase):
         launcher.unlink()
         self.assertIsNone(game_start._registered_launcher(self.game_path))
 
+    def test_no_binding_accepts_only_signed_complete_install(self):
+        launcher = self.register(NATIVE_EXE)
+        self.assertIsNone(game_start._registered_launcher(None))
+        self.world.exe(launcher.parent / 'Silver Palace/SilverPalace/Binaries/Win64' / GAME_EXE)
+        dispatch = Mock(return_value=True)
+        with patch.object(game_start, 'trusted_native_launcher', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, '签名'):
+                game_start.request_start(None, (), Mock(), open_launcher=dispatch)
+        dispatch.assert_not_called()
+        with patch.object(game_start, 'trusted_native_launcher', return_value=True):
+            game_start.request_start(None, (), Mock(), open_launcher=dispatch)
+        dispatch.assert_called_once_with(launcher)
+        other = self.register(GLOBAL_EXE)
+        self.world.exe(other.parent / 'Silver Palace/SilverPalace/Binaries/Win64' / GAME_EXE)
+        with self.assertRaisesRegex(RuntimeError, '多个官方安装'):
+            game_start._registered_launcher('')
+
     def test_missing_or_nonstandard_client_skips_registry(self):
         self.register(NATIVE_EXE)
         Path(self.game_path).unlink()
