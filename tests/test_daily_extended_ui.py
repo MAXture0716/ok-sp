@@ -82,9 +82,28 @@ class SummaryTests(unittest.TestCase):
                   cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config((FIRST, SECOND))}
         self.assertEqual(extended.training_summary(daily(config)),
                          '全部消耗 · 2 个副本 · 余额决定场数')
+        self.assertIn('预留 60', extended.training_summary(daily({**config, tr.RESERVE: 60})))
         self.assertEqual(
             extended.training_summary(daily({AUTO: True, cp.TRAIN_MODE_KEY: cp.MODE_ALL})),
             '全部消耗 · 还没选副本')
+
+    def test_empty_lists_use_saved_single_target_budget_until_list_is_filled(self):
+        config = {AUTO: True, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.ALLOW: True,
+                  cp.TRAIN_MODE_KEY: cp.MODE_ALL, cp.TRAIN_COUNT_PLAN_KEY: '[]',
+                  cp.TRAIN_ALL_PLAN_KEY: '[]', tr.RATE: tr.SINGLE, tr.BUDGET: 90, tr.RESERVE: 30}
+        task = daily(config)
+        keys = [cp.TRAIN_MODE_KEY, tr.BUDGET, tr.RESERVE]
+        self.assertIn('旧版预算', extended.training_summary(task))
+        self.assertIn('90 精力', cp.training_plan(task.config).title)
+        self.assertIn(tr.BUDGET, extended.sheet_field_keys(task, keys))
+        self.assertIn(cp.EDIT_TRAIN_PLAN_KEY, extended.sheet_field_keys(task, keys))
+        self.assertEqual(task.config, config)
+        task.config[cp.TRAIN_ALL_PLAN_KEY] = cp.training_all_to_config([FIRST])
+        self.assertNotIn(tr.BUDGET, extended.sheet_field_keys(task, keys))
+        self.assertIn('全部消耗', extended.training_summary(task))
+        task.config[cp.TRAIN_ALL_PLAN_KEY] = 'broken'
+        self.assertFalse(cp.training_plan(task.config).ok)
+        self.assertNotIn(tr.BUDGET, extended.sheet_field_keys(task, keys))
 
     def test_legacy_mode_keeps_old_budget_title(self):
         config = {AUTO: True, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.ALLOW: True,
@@ -152,11 +171,12 @@ class SheetAdaptationTests(unittest.TestCase):
     def test_full_page_hides_legacy_budget_unless_legacy_mode(self):
         raw = [cp.TRAIN_MODE_KEY, cp.EDIT_TRAIN_PLAN_KEY, cp.RATE_KEY, tr.ALLOW,
                tr.BUDGET, tr.RESERVE]
-        new = [cp.TRAIN_MODE_KEY, cp.EDIT_TRAIN_PLAN_KEY, cp.RATE_KEY, tr.ALLOW]
+        new = [cp.TRAIN_MODE_KEY, cp.EDIT_TRAIN_PLAN_KEY, cp.RATE_KEY, tr.ALLOW, tr.RESERVE]
         for mode in (cp.MODE_COUNT, cp.MODE_ALL):
             with self.subTest(mode=mode):
                 task = daily({cp.TRAIN_MODE_KEY: mode})
                 self.assertEqual(extended.sheet_field_keys(task, raw), new)
+                self.assertEqual(extended.sheet_field_keys(task, raw[:1]+raw[2:]+raw[1:2]), new)
         none = daily({cp.TRAIN_MODE_KEY: cp.MODE_NONE})
         self.assertEqual(extended.sheet_field_keys(none, raw),
                          [cp.TRAIN_MODE_KEY, cp.RATE_KEY, tr.ALLOW])

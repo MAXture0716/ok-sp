@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from src.daily_flow import consumption_plan as cp
+from src.daily_flow import reward_budget
 
 AUTO_TRAINING = '自动历练'
 AUTO_WEEKLY = '自动重案回顾'
@@ -23,27 +24,29 @@ def training_summary(task, *_args) -> str:
     config = task.config
     if config.get(run.training_options.AUTO) is not True:
         return '未开启'
-    mode = config.get(cp.TRAIN_MODE_KEY, cp.MODE_NONE)
+    mode = cp.effective_training_mode(config)
+    limited = config.get(cp.RESERVE, 0) or config.get(reward_budget.ENABLED) is True
+    suffix = f' · {cp.training_limits(config)}' if limited else ''
     if mode == cp.MODE_NONE:
         return '已开启 · 还没选消耗方式'
     if config.get(cp.ALLOW) is not True:  # 不授权就不会入场，不能只写选好的方式
         return '已开启 · 还没允许消耗精力'
     if config.get(cp.GOAL) is True:
         plan = cp.training_plan(config)
-        return plan.title if plan.ok else f'按培养目标 · {plan.error}'
+        return plan.title + suffix if plan.ok else f'按培养目标 · {plan.error}'
     if mode == cp.MODE_COUNT:
         entries = cp.training_count_entries_from_config(config)
         if entries and all(energy > 0 for _, energy in entries):
-            return f'次数消耗 · {len(entries)} 个副本 · 共 {sum(energy for _, energy in entries)} 精力'
+            return f'次数消耗 · {len(entries)} 个副本 · 共 {sum(energy for _, energy in entries)} 精力{suffix}'
         return '次数消耗 · 还没选副本'
     if mode == cp.MODE_ALL:
         targets = cp.training_all_targets_from_config(config)
         if targets:
-            return f'全部消耗 · {len(targets)} 个副本 · 余额决定场数'
+            return f'全部消耗 · {len(targets)} 个副本 · 余额决定场数{suffix}'
         return '全部消耗 · 还没选副本'
     if mode == cp.MODE_LEGACY:
         plan = cp.training_plan(config)
-        return plan.title if plan.ok else '旧版预算 · 暂不执行'
+        return plan.title + suffix if plan.ok else '旧版预算 · 暂不执行'
     return '消耗方式设置待调整'
 
 
@@ -55,22 +58,20 @@ def sheet_field_keys(task, keys):
     mode = task.config.get(cp.TRAIN_MODE_KEY)
     if cp.TRAIN_MODE_KEY in result:
         if mode in (cp.MODE_COUNT, cp.MODE_ALL):
-            if cp.EDIT_TRAIN_PLAN_KEY not in result:
-                at = result.index(cp.TRAIN_MODE_KEY) + 1
-                result.insert(at, cp.EDIT_TRAIN_PLAN_KEY)
+            result = [key for key in result if key != cp.EDIT_TRAIN_PLAN_KEY]
+            result.insert(result.index(cp.TRAIN_MODE_KEY) + 1, cp.EDIT_TRAIN_PLAN_KEY)
         else:
             # 「设置历练目标」只属于两种新方式；旧版仍沿用原 TARGET/分级子项。
             result = [key for key in result if key != cp.EDIT_TRAIN_PLAN_KEY]
-        if mode == cp.MODE_LEGACY:
+        if cp.effective_training_mode(task.config) == cp.MODE_LEGACY:
             # 旧版预算打的是手选的那个副本：分类和副本紧跟在消耗方式后面，和单独的自动历练一样。
             from src.daily_flow.modules.training_options import TARGET
             at = result.index(cp.TRAIN_MODE_KEY) + 1
             result[at:at] = [key for key in (TARGET, task.config.get(TARGET)) if key in task.config and key not in result]
         else:
-            from src.daily_flow.modules import training_run as run
-            # 这两项是旧版预算专属。新方式已有数量清单/全部消耗，不再把旧预算和预留摆在页面上。
-            legacy = {run.BUDGET, run.RESERVE}
-            result = [key for key in result if key not in legacy]
+            # 新计划仍按预留限制入场与领奖，不能隐藏仍然生效的设置。
+            hidden = {cp.BUDGET} if mode in (cp.MODE_ALL, cp.MODE_COUNT) else {cp.BUDGET, cp.RESERVE}
+            result = [key for key in result if key not in hidden]
     return result
 
 

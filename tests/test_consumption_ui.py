@@ -91,6 +91,12 @@ class InlineTrainingPlanEditorTests(_TaskCase):
         super().setUpClass()
         cls.app = _qt_app()
         from src import task_settings
+        from src.look import style
+        # 直接创建 ConfigForm 时没有经过主窗口的主题安装，补齐真实绘制所需的颜色。
+        for table, night in style.tables():
+            colors = patch.dict(table, style.TOKENS[style.glass.state['set'], night])
+            colors.start()
+            cls.addClassCleanup(colors.stop)
         task_settings.install()
 
     def make_form(self, saved=None):
@@ -176,6 +182,7 @@ class InlineTrainingPlanEditorTests(_TaskCase):
             switch.setChecked(on)
             self.app.processEvents()
             self.assertEqual('按培养目标' in editor.summary.text(), on)
+            self.assertEqual(editor.heading.text(), '备用副本' if on else '副本清单')
             self.assertEqual(task.config[cp.TRAIN_ALL_PLAN_KEY], original)
             self.assertIs(task.config[ALLOW], False)
 
@@ -190,6 +197,22 @@ class InlineTrainingPlanEditorTests(_TaskCase):
         self.assertIs(task.config[cp.ONLY], True)
         self.assertEqual(task.config['日常筹备'], '实战锻炼')
         self.assertIn('按培养目标', tr.estimate(task.config, daily=True).text())
+
+    def test_plan_header_and_columns_follow_the_list_and_keep_input_stable(self):
+        task, form, editor = self.editor(mode=cp.MODE_COUNT)
+        editor.add_row()
+        editor.add_row()
+        self.app.processEvents()
+        self.assertEqual(editor.counter.text(), '2')
+        self.assertLess(editor.add_button.y(), editor.widgets[0]['category'].parentWidget().y())
+        widths = [record['energy'].sizeHint().width() for record in editor.widgets]
+        editor.widgets[1]['energy'].setValue(cp.MAX_DAILY_BUDGET)
+        self.app.processEvents()
+        self.assertEqual(widths, [record['energy'].sizeHint().width() for record in editor.widgets])
+        editor._remove(1)
+        self.app.processEvents()
+        self.assertEqual(editor.counter.text(), '1')
+        self.assertFalse(task.config[ALLOW])
 
     def test_editor_values_persist_in_hidden_plan_keys(self):
         task, form, editor = self.editor(mode=cp.MODE_COUNT)
@@ -206,6 +229,10 @@ class InlineTrainingPlanEditorTests(_TaskCase):
                          '[{"target":"%s","energy":90}]' % TARGET1)
         self.assertEqual(editor.rows[0], {'target': TARGET1, 'energy': 90})
         self.assertIn('90 精力', editor.summary.text())
+        form.config_widget_by_key[cp.RESERVE].spin_box.setValue(60)
+        self.app.processEvents()
+        self.assertIn('预留 60', editor.summary.text())
+        self.assertEqual(editor.rows[0]['energy'], 90)
         # 固定双倍下 90 不是 60 的倍数：摘要提示，不静默改数。
         combo = form.config_widget_by_key[RATE].combo_box
         combo.setCurrentIndex(list(cp.RATE_OPTIONS).index(DOUBLE))

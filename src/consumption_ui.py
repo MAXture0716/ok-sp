@@ -3,10 +3,11 @@ from __future__ import annotations
 
 try:
     from PySide6.QtCore import QCoreApplication, QEvent, QSignalBlocker, QTimer, Signal
+    from PySide6.QtGui import QPainter
     from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QMessageBox, QPushButton,
                                    QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
     from ok.ui.qt.kit.cards import SettingRow
-    from src.look.controls import font as look_font
+    from src.look.controls import font as look_font, wide as look_width
     from src.look.controls import Pill as _LookPill, Select as _LookSelect, Stepper as _LookStepper
 except ImportError:  # 无 Qt 的离线环境：设置结构/试算仍可导入，真正显示界面才需要 PySide6。
     class _MissingQt:
@@ -24,10 +25,17 @@ except ImportError:  # 无 Qt 的离线环境：设置结构/试算仍可导入�
     look_font = _LookPill = _LookSelect = _LookStepper = _MissingQt
 
 from src.daily_flow import consumption_plan as cp
+from src.daily_flow import reward_budget
 
 
 class _PlanSelect(_LookSelect):
     """官方新界面自绘下拉的兼容层：保有旧清单代码用的 currentText/setCurrentText。"""
+
+    def _need(self):
+        # 副本名长短不同，按最长名称保留整列空间。分类列沿用控件的自然宽度。
+        if self.options and self.options[0] in cp.TRAIN_TARGETS:
+            return max(super()._need(), 49 + int(max(look_width(t, self.px) for t in cp.TRAIN_TARGETS)))
+        return super()._need()
 
     def currentText(self):
         return self._say()
@@ -44,6 +52,10 @@ class _BudgetStepper(_LookStepper):
     """官方自绘加减控件：30 起、30 步进，读出与 QSpinBox 时代相同的值语义。"""
 
     valueChanged = Signal(object)
+
+    def _need(self):
+        # 编辑时从两位数加到三位、四位，后面的移除按钮也不跳动。
+        return max(super()._need(), int(look_width(self.say_(self.top), self.px)) + 7)
 
     def __init__(self, value, low, high, parent=None):
         super().__init__(int(value), int(low), int(high), cp.DAILY_UNIT,
@@ -227,8 +239,8 @@ class _ResponsiveTrainingRow(QWidget):
             bottom.setContentsMargins(0, 0, 0, 0)
             bottom.setSpacing(6)
             bottom.addWidget(self._energy)
-            bottom.addWidget(self._remove)
             bottom.addStretch(1)
+            bottom.addWidget(self._remove)
             self._outer.addLayout(top)
             self._outer.addLayout(bottom)
         else:
@@ -237,10 +249,10 @@ class _ResponsiveTrainingRow(QWidget):
             line.setSpacing(6)
             line.addWidget(self._category)
             line.addWidget(self._target)
+            line.addStretch(1)
             if self._energy is not None:
                 line.addWidget(self._energy)
             line.addWidget(self._remove)
-            line.addStretch(1)
             self._outer.addLayout(line)
         for control in controls:
             control.show()
@@ -279,8 +291,7 @@ class InlineTrainingPlanEditor(SettingRow):
         self.task = task
         self.form = form
         self._mode_bound = False
-        self._rate_bound = False
-        self._goal_bound = False
+        self._summary_bound = set()
         self.mode = None
         self.rows = []
         self.widgets = []
@@ -301,17 +312,22 @@ class InlineTrainingPlanEditor(SettingRow):
         root = QVBoxLayout(self.body)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
+        head = QHBoxLayout()
+        self.heading = QLabel()
+        self.counter = QLabel()
+        head.addWidget(self.heading)
+        head.addWidget(self.counter)
+        head.addStretch(1)
+        self.add_button = _LookPill('soft', '添加副本', 'plus', parent=self.body)
+        self.add_button.clicked.connect(self.add_row)
+        head.addWidget(self.add_button)
+        root.addLayout(head)
         self.rows_box = QVBoxLayout()
         self.rows_box.setContentsMargins(0, 0, 0, 0)
         self.rows_box.setSpacing(5)
         root.addLayout(self.rows_box)
-        bottom = QHBoxLayout()
-        self.add_button = _LookPill('soft', '添加副本', 'plus', parent=self.body)
-        self.add_button.clicked.connect(self.add_row)
-        bottom.addWidget(self.add_button)
-        bottom.addStretch(1)
-        root.addLayout(bottom)
         self.summary = QLabel()
+        self.summary.setContentsMargins(0, 7, 0, 0)
         self.summary.setWordWrap(True)
         self.summary.setProperty('role', 'secondary')
         root.addWidget(self.summary)
@@ -320,7 +336,7 @@ class InlineTrainingPlanEditor(SettingRow):
         # changes must rebuild it from the newly selected plan, not leave the
         # previous mode's controls on screen.
         self._bind_mode()
-        QTimer.singleShot(0, self._bind_mode)
+        QTimer.singleShot(0, self, self._bind_mode)
         # 原生 SettingRow 会随主窗口重绘；清单里的系统输入控件不会自动换肤，
         # 用官方当前主题色统一绘制并跟随四个主题刷新。
         try:
@@ -339,20 +355,17 @@ class InlineTrainingPlanEditor(SettingRow):
             if widget is not None:
                 widget.value_changed.connect(self._mode_changed)
                 self._mode_bound = True
-        if not self._goal_bound and cp.GOAL in widgets:
-            widgets[cp.GOAL].value_changed.connect(self._rate_changed)
-            self._goal_bound = True
-        if not self._rate_bound:
-            # 固定单倍/双倍会影响次数消耗的每行校验，改倍率时摘要随官方控件即时刷新。
-            rate = widgets.get(cp.RATE_KEY)
-            if rate is not None:
-                rate.value_changed.connect(self._rate_changed)
-                self._rate_bound = True
+        for key in (cp.GOAL, cp.RATE_KEY, cp.RESERVE, reward_budget.ENABLED,
+                    reward_budget.ENERGY_LIMIT, reward_budget.ENERGY_RESERVE):
+            widget = widgets.get(key)
+            if widget is not None and key not in self._summary_bound:
+                widget.value_changed.connect(self.refresh_summary)
+                self._summary_bound.add(key)
 
     def _mode_changed(self, *_):
         self.refresh()
 
-    def _rate_changed(self, *_):
+    def refresh_summary(self, *_):
         self._refresh_summary()
 
     def _mode(self):
@@ -377,12 +390,21 @@ class InlineTrainingPlanEditor(SettingRow):
     def fit_height(self, width):
         """按实际宽度重排后返回完整内容高度（含摘要换行），供新界面 Sheet 撑开。"""
         width = int(width)
+        margin = self._row_layout.contentsMargins()
+        inner = width - margin.left() - margin.right()
         self.setMinimumHeight(0)
         # 只调 heightForWidth 会拿到旧宽度的缓存值，摘要折行后会低估一行。
         # 先按目标宽度同步布局一次，再取候选高度的最大值。
         self.resize(width, 1)
         QCoreApplication.sendPostedEvents(self, QEvent.Type.LayoutRequest)
         layout = self.layout()
+        for row in self.widgets:
+            holder = row['category'].parentWidget()
+            holder._arrange(inner < holder._single_width())
+            holder.layout().invalidate()
+            holder.layout().activate()
+        self.body.layout().invalidate()
+        self.body.layout().activate()
         layout.invalidate()
         layout.activate()
         candidates = [
@@ -429,7 +451,7 @@ class InlineTrainingPlanEditor(SettingRow):
                 target_box = _PlanSelect(target_names, target_names.index(target))
                 target_box.setToolTip('副本')
                 # 与官方新建“分类/副本”下拉同款：自绘胶囊、箭头和主题色，
-                # 宽度按当前副本名取，不加权重。
+                # 分类与副本各自对齐，右侧保留预算和操作。
                 record = {'category': category, 'target': target_box}
                 energy = None
                 if self.mode == cp.MODE_COUNT:
@@ -438,6 +460,7 @@ class InlineTrainingPlanEditor(SettingRow):
                     energy.setToolTip('该副本本次预计消耗精力（30 的倍数）')
                     record['energy'] = energy
                 remove = _LookPill('soft', '移除')
+                remove.setAccessibleName(f'移除第 {index + 1} 个副本')
                 remove.setToolTip('移除这一行')
                 remove.clicked.connect(lambda _=False, i=index: self._remove(i))
                 record['remove'] = remove
@@ -446,6 +469,8 @@ class InlineTrainingPlanEditor(SettingRow):
                 self.widgets.append(record)
             available = self.mode in (cp.MODE_COUNT, cp.MODE_ALL)
             self.add_button.setVisible(available)
+            self.heading.setVisible(available)
+            self.counter.setVisible(available)
             self.add_button.setEnabled(available and len(self.rows) < len(cp.TRAIN_TARGETS))
             if not available:
                 self.summary.setVisible(False)
@@ -488,6 +513,20 @@ class InlineTrainingPlanEditor(SettingRow):
         self.value_changed.emit(self.task.config.get(
             cp.TRAIN_COUNT_PLAN_KEY if self.mode == cp.MODE_COUNT else cp.TRAIN_ALL_PLAN_KEY, '[]'))
 
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.mode not in (cp.MODE_COUNT, cp.MODE_ALL):
+            return
+        from ok.ui.qt.kit import theme
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(theme.color('border'))
+            p.setBrush(theme.color('well'))
+            p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 18, 18)
+            if self.rows:
+                y = self.body.y() + self.summary.y()
+                p.drawLine(self.body.x(), y, self.body.x() + self.body.width(), y)
+
     def _apply_theme(self, *_):
         """下方清单按钮/下拉/加减都是官方自绘控件；只给原生摘要文字同步主题字色。"""
         try:
@@ -497,8 +536,14 @@ class InlineTrainingPlanEditor(SettingRow):
                 color = theme.color(name)
                 return f'rgba({color.red()},{color.green()},{color.blue()},{color.alpha()})'
 
+            self.heading.setFont(look_font(14, 600))
+            self.heading.setStyleSheet(f'color:{css("text")}; background:transparent;')
+            self.counter.setFont(look_font(12, 600))
+            self.counter.setStyleSheet(f'color:{css("link")}; background:{css("live_soft")};'
+                                       'border-radius:9px; padding:1px 7px;')
             self.summary.setFont(look_font(12.5))
             self.summary.setStyleSheet(f'color:{css("text_secondary")}; background:transparent;')
+            self.update()
         except Exception:
             pass
 
@@ -514,9 +559,18 @@ class InlineTrainingPlanEditor(SettingRow):
         return max(300, 36 + max(rows, default=264), self.summary.sizeHint().width() + 36)
 
     def _refresh_summary(self):
+        self.heading.setText('备用副本' if self.task.config.get(cp.GOAL) is True else '副本清单')
+        self.counter.setText(str(len(self.rows)))
+        self.update()
+        if self.mode == cp.MODE_ALL and cp.effective_training_mode(self.task.config) == cp.MODE_LEGACY:
+            plan = cp.training_plan(self.task.config)
+            self.summary.setText(f'{plan.title or plan.error} · {cp.training_limits(self.task.config)}'
+                                 '\n清单为空，沿用旧单目标设置。')
+            return
         if self.task.config.get(cp.GOAL) is True and self.mode in (cp.MODE_COUNT, cp.MODE_ALL):
             plan = cp.training_plan(self.task.config)
-            self.summary.setText((plan.title or plan.error) + '\n没有可打目标时才用清单里的副本。')
+            limits = cp.training_limits(self.task.config)
+            self.summary.setText(f'{plan.title or plan.error} · {limits}\n没有可打的培养目标时才按原设置执行。')
         elif self.mode == cp.MODE_COUNT:
             if not self.rows:
                 text = '尚未选择副本。点「添加副本」，逐行选分类、副本并填预计消耗（30 的倍数）。'
@@ -525,7 +579,7 @@ class InlineTrainingPlanEditor(SettingRow):
                 problem = cp.validate_training_count_entries(
                     tuple((row['target'], row['energy']) for row in self.rows),
                     self.task.config.get(cp.RATE_KEY, cp.RATE_AUTO))
-                text = f'已选 {len(self.rows)} 个副本 · 预计合计消耗 {total} 精力'
+                text = f'已选 {len(self.rows)} 个副本 · 计划上限 {total} 精力 · {cp.training_limits(self.task.config)}'
                 if problem:
                     text += f'\n{problem}'
             self.summary.setText(text)
@@ -533,7 +587,8 @@ class InlineTrainingPlanEditor(SettingRow):
             if not self.rows:
                 text = '尚未选择副本。点「添加副本」，逐行选分类和副本。'
             else:
-                text = f'已选 {len(self.rows)} 个副本；开始历练后按当时余额实际扣费（≥60双倍扣60，30–59单倍扣30），可打场次按顺序轮流平分。'
+                text = (f'已选 {len(self.rows)} 个副本 · {cp.training_limits(self.task.config)}\n'
+                        '每 30 精力为一份，按顺序均分。优先双倍，余一份领单倍。')
             self.summary.setText(text)
         else:
             self.summary.setText('')

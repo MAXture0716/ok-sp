@@ -273,7 +273,8 @@ def daily_items(task):
             (gift.ENABLED, '每日送礼', 'gift', giving, (gift.PEOPLE, gift.EACH, gift.BUY),
              (gift.PEOPLE, gift.EACH, gift.BUY, gift.ANY, gift.ONLY, gift.SKIP))]),
         ('消耗精力', [
-            (auto, '自动历练', 'sword', training, (cp.GOAL, cp.TRAIN_MODE_KEY, run.ALLOW), training_keys),
+            (auto, '自动历练', 'sword', training,
+             (cp.GOAL, cp.TRAIN_MODE_KEY, run.ALLOW, run.BUDGET, run.RESERVE), training_keys),
             ('自动重案回顾', '重案回顾', 'case', extended.weekly_summary,
              (cp.WEEK_MODE_KEY, *cp.WEEK_COUNT_KEYS.values()), weekly_keys)]),
         *([('其他玩法', after)] if (after := after_items(task)) else []),
