@@ -10,8 +10,8 @@ import time
 from unicodedata import normalize
 
 from src.launcher_readonly import (
-    GLOBAL_ROOT, LAUNCHER_EXES, LAUNCHER_TITLE, global_install as _global_install,
-    launcher_button_center, launcher_button_status,
+    EPIC_GAME_DIR, EPIC_ROOT, GLOBAL_ROOT, LAUNCHER_EXES, LAUNCHER_TITLE,
+    global_install as _global_install, launcher_button_center, launcher_button_status,
 )
 from src.config import GAME_EXE
 
@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 
 TAPTAP_URL = ('taptap://taptap.com/app?app_id=754910&auto_launch=true'
               '&ch_src=desktop---&game_type=pc&platform=pc')
+EPIC_APP_ID = '2a4ea9858dfc4c838604d7539c0f468a'
+EPIC_UNINSTALL_KEY = 'EpicGames-' + EPIC_APP_ID
+EPIC_URL = ('com.epicgames.launcher://apps/'
+            '4d49afde9c7542fbb755b3747005bcdc%3A30c1a830cd2f4f3398bb4d4649f09267%3A'
+            + EPIC_APP_ID + '?action=launch&silent=true')
 
 PLAY_LABEL, PLAY_CLASS = '开始游戏', 'GameStatusButton'
 GLOBAL_EXE = GLOBAL_ROOT + '.exe'
@@ -28,9 +33,10 @@ _NO_LAUNCHER = '未找到可核验的官方启动入口。请先从官方启动�
 _CN_ROOT = 'silverpalacelaunchercn'
 _CN_EXE = _CN_ROOT + '.exe'
 _CN_MONITOR_EXE = 'silverpalacemonitorcn.exe'
+_GLOBAL_MONITOR_EXE = 'silverpalacemonitorglobal.exe'
 _LAUNCHER_WEB_HELPER_EXE = 'epicwebhelper.exe'
 _LAUNCHER_MAIN_EXES = frozenset({_CN_EXE, GLOBAL_EXE, 'launcher.exe'})
-_LAUNCHER_HELPER_EXES = frozenset({_CN_MONITOR_EXE, _LAUNCHER_WEB_HELPER_EXE})
+_LAUNCHER_HELPER_EXES = frozenset({_CN_MONITOR_EXE, _GLOBAL_MONITOR_EXE, _LAUNCHER_WEB_HELPER_EXE})
 _CREATE_TIME_TOLERANCE = 1e-4
 # Qt 主窗口类名含 Qt 版本号，独立版实测为 Qt693QWindowOwnDCIcon。菜单、提示等小窗口不带 Icon。
 LAUNCHER_CLASS_RE = re.compile(r'Qt\d+QWindow\w*Icon')
@@ -87,10 +93,12 @@ def _game_folder(game_path):
         return None
     try:
         game = Path(game_path).resolve(strict=True)
-        suffix = ('silver palace', 'silverpalace', 'binaries', 'win64', GAME_EXE.casefold())
-        if not game.is_file() or tuple(p.casefold() for p in game.parts[-len(suffix):]) != suffix:
+        tail = ('silverpalace', 'binaries', 'win64', GAME_EXE.casefold())
+        parts = tuple(p.casefold() for p in game.parts[-(len(tail) + 1):])
+        if (not game.is_file() or len(parts) != len(tail) + 1
+                or parts[0] not in ('silver palace', EPIC_GAME_DIR) or parts[1:] != tail):
             return None
-        return game.parents[len(suffix) - 2]
+        return game.parents[len(tail) - 1]
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -105,10 +113,19 @@ def _launcher_at(root):
 
 
 def native_launcher(game_path):
-    """只接受已保存的官方独立版客户端标准目录旁的 Launcher.exe。"""
+    """只接受已保存的官方独立版或 Epic 版客户端标准目录旁的 Launcher.exe。"""
     folder = _game_folder(game_path)
-    if folder and folder.parent.name.casefold() == (GLOBAL_ROOT if _global_install(game_path) else _CN_ROOT):
+    if not folder:
+        return None
+    if (folder.name.casefold() == EPIC_GAME_DIR
+            and folder.parent.name.casefold() == 'game'
+            and folder.parent.parent.name.casefold() == 'epic'
+            and folder.parent.parent.parent.name.casefold() == EPIC_ROOT):
+        return _launcher_at(folder.parent.parent)
+    if folder.name.casefold() == 'silver palace' and folder.parent.name.casefold() == (
+            GLOBAL_ROOT if _global_install(game_path) else _CN_ROOT):
         return _launcher_at(folder.parent)
+    return None
 
 
 def _monitors_game(launcher, folder):
@@ -137,21 +154,43 @@ def _registered_launcher(game_path):
     uninstall = r'Software\Microsoft\Windows\CurrentVersion\Uninstall'
     candidates = set()
     parts = {p.casefold() for p in (*folder.parts, *Path(game_path).parts)} if folder else set()
-    for name, other in (('SilverPalaceLauncherCN', GLOBAL_ROOT), ('SilverPalaceLauncherGlobal', _CN_ROOT)):
-        if other in parts:
+    if folder is None:
+        entries = (
+            ('SilverPalaceLauncherCN', _CN_ROOT, '', (GLOBAL_ROOT, EPIC_ROOT)),
+            ('SilverPalaceLauncherGlobal', GLOBAL_ROOT, '', (_CN_ROOT, EPIC_ROOT)),
+            (EPIC_UNINSTALL_KEY, EPIC_ROOT, 'epic', (_CN_ROOT, GLOBAL_ROOT)),
+        )
+    else:
+        is_epic = folder.name.casefold() == EPIC_GAME_DIR or EPIC_ROOT in parts
+        entries = (
+            ((EPIC_UNINSTALL_KEY, EPIC_ROOT, 'epic', (_CN_ROOT, GLOBAL_ROOT)),)
+            if is_epic else (
+                ('SilverPalaceLauncherCN', _CN_ROOT, '', (GLOBAL_ROOT, EPIC_ROOT)),
+                ('SilverPalaceLauncherGlobal', GLOBAL_ROOT, '', (_CN_ROOT, EPIC_ROOT)),
+            )
+        )
+    for key_name, root_name, subdir, others in entries:
+        if any(other in parts for other in others):
             continue
         for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
             for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
                 try:
-                    with winreg.OpenKey(hive, uninstall + '\\' + name, 0, winreg.KEY_READ | view) as key:
+                    with winreg.OpenKey(hive, uninstall + '\\' + key_name, 0, winreg.KEY_READ | view) as key:
                         root = Path(winreg.QueryValueEx(key, 'InstallLocation')[0])
-                    if root.name.casefold() == name.casefold() and (launcher := _launcher_at(root)):
-                        if not folder:
-                            # 首次连接只认同目录的完整标准安装，仍由 request_start 验证签名。
-                            game = root / 'Silver Palace' / 'SilverPalace' / 'Binaries' / 'Win64' / GAME_EXE
-                            if native_launcher(game) != launcher:
-                                continue
-                        candidates.add(launcher)
+                    launcher_dir = root / subdir if subdir else root
+                    if root.name.casefold() != root_name or not (launcher := _launcher_at(launcher_dir)):
+                        continue
+                    if not folder:
+                        # 首次连接只认同目录的完整标准安装，仍由 request_start 验证签名。
+                        if subdir == 'epic':
+                            game = (root / 'epic' / 'Game' / EPIC_GAME_DIR / 'SilverPalace'
+                                    / 'Binaries' / 'Win64' / GAME_EXE)
+                        else:
+                            game = (root / 'Silver Palace' / 'SilverPalace'
+                                    / 'Binaries' / 'Win64' / GAME_EXE)
+                        if native_launcher(game) != launcher:
+                            continue
+                    candidates.add(launcher)
                 except (OSError, TypeError, ValueError):
                     continue
     if len(candidates) > 1:
@@ -170,7 +209,30 @@ def check_launch_install(saved, actual, *, exact=False):
             raise RuntimeError('游戏窗口与启动前的安装目录不符，已取消启动。请确认客户端后重新连接。')
 
 
+def _epic_install(game_path):
+    if not game_path:
+        return False
+    parts = {p.casefold() for p in Path(game_path).parts}
+    if EPIC_ROOT in parts or EPIC_GAME_DIR in parts:
+        return True
+    folder = _game_folder(game_path)
+    return bool(folder and (folder.name.casefold() == EPIC_GAME_DIR
+                            or EPIC_ROOT in {p.casefold() for p in folder.parts}))
+
+
+def _epic_launcher(path):
+    if path.name.casefold() == GLOBAL_EXE:
+        return (path.parent.parent.name.casefold() == 'epic'
+                and path.parent.parent.parent.name.casefold() == EPIC_ROOT
+                and re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', path.parent.name) is not None)
+    return (path.name.casefold() == 'launcher.exe'
+            and path.parent.name.casefold() == 'epic'
+            and path.parent.parent.name.casefold() == EPIC_ROOT)
+
+
 def _global_launcher(path):
+    if _epic_launcher(path):
+        return True
     if path.name.casefold() == GLOBAL_EXE:
         return (path.parent.parent.name.casefold() == GLOBAL_ROOT
                 and re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', path.parent.name) is not None)
@@ -179,7 +241,13 @@ def _global_launcher(path):
 
 def trusted_native_launcher(launcher):
     """让 Windows 校验 Authenticode，并核对已确认的发行者。没能完成核验（超时、命令出错）时返回 None。"""
-    if _global_launcher(launcher):
+    if _epic_launcher(launcher):
+        identity = (
+            r"$s.SignerCertificate.Subject -match '^CN=ELEMENTA GAMES PTE\. LTD\.,.* SERIALNUMBER=202027011D(,|$)' "
+            " -and $file.VersionInfo.ProductName -eq 'SilverPalaceEpic Launcher' "
+            "-and $file.VersionInfo.OriginalFilename -eq $file.Name"
+        )
+    elif _global_launcher(launcher):
         identity = (
             r"$s.SignerCertificate.Subject -match '^CN=ELEMENTA GAMES PTE\. LTD\.,.* SERIALNUMBER=202027011D(,|$)' "
             " -and $file.VersionInfo.ProductName -eq 'SilverPalaceGlobal Launcher' "
@@ -226,7 +294,8 @@ def request_start(desktop, processes, open_url, *, game_path=None, open_launcher
                 path = ''
             if not path or path.endswith(('/pc games/754910/taptap/launcher.exe',
                                           '/silverpalacelaunchercn/launcher.exe',
-                                          f'/{GLOBAL_ROOT}/launcher.exe')):
+                                          f'/{GLOBAL_ROOT}/launcher.exe',
+                                          f'/{EPIC_ROOT}/epic/launcher.exe')):
                 return '启动器已在运行。请在启动器完成启动、登录或更新。'
     launcher = native_launcher(game_path) if open_launcher else None
     if open_launcher and launcher is None and (game_path or not desktop
@@ -240,6 +309,10 @@ def request_start(desktop, processes, open_url, *, game_path=None, open_launcher
             raise RuntimeError('没能完成白银之城官方启动器的签名核验，未启动。请稍后重试，或从官方入口打开游戏。')
         if not trusted:
             raise RuntimeError('无法核验白银之城官方启动器的签名，未启动。请从官方入口打开游戏后重试。')
+        if _epic_launcher(launcher):
+            if not open_url(EPIC_URL):
+                raise RuntimeError('Epic 客户端未接受启动请求，请从官方入口打开游戏后重试。')
+            return '已向 Epic 客户端发送启动请求。登录或更新请在官方窗口完成。'
         if not open_launcher(launcher):
             raise RuntimeError('Windows 未接受启动器请求，请从官方入口打开游戏后重试。')
         return '已请求打开白银之城官方启动器。登录或更新请在启动器处理。'
@@ -1036,6 +1109,8 @@ class LauncherPlay:
     def __init__(self, not_before=0.0, *, game_path=None):
         self.game_path = game_path
         self.registered_launcher = None
+        self._registered_checked = False
+        self._registered_candidate = None
         self.attempted = False
         self.state, self.label = 'missing', ''
         self._outcome = ''
@@ -1064,29 +1139,71 @@ class LauncherPlay:
     def _wait(self, state, label=''):
         self.state, self.label = state, label
 
-    def _trusted(self, window):
+    def _trusted_exe(self, exe, stamp=None):
         """每个程序文件得出结果后不再核验；None 表示还没能完成。"""
-        key = window.exe, window.stamp
+        if stamp is None:
+            try:
+                stat = exe.stat()
+            except OSError:
+                return False
+            stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        key = exe, stamp
         result, count, retry_at = self._signed.get(key, (None, 0, 0.0))
         if result is None and count < SIGNATURE_CHECKS and (not count or time.monotonic() >= retry_at):
-            result = trusted_native_launcher(window.exe)
+            result = trusted_native_launcher(exe)
             self._signed[key] = result, count + 1, time.monotonic() + SIGNATURE_RETRY
         return result
 
-    def _region_matches(self, target):
-        """保存过安装路径时，只接受与它同一区服、同一安装目录的启动器。"""
-        if self.registered_launcher:
-            root = self.registered_launcher.parent
-            return target.exe == self.registered_launcher or (
-                target.exe.parent.parent == root and target.exe.name.casefold() == root.name.casefold() + '.exe'
+    def _trusted(self, window):
+        return self._trusted_exe(window.exe, window.stamp)
+
+    def _ensure_registered_launcher(self):
+        """已打开 Epic 启动器跳过 request_start 时，也在首次复用前解析并核验注册表绑定。"""
+        if self.registered_launcher is not None:
+            return 'ok', self.registered_launcher
+        if not self.game_path or not _epic_install(self.game_path):
+            return 'none', None
+        if not self._registered_checked:
+            self._registered_checked = True
+            if native_launcher(self.game_path) is None:
+                try:
+                    self._registered_candidate = _registered_launcher(self.game_path)
+                except RuntimeError:
+                    self._registered_candidate = None
+        candidate = self._registered_candidate
+        if candidate is None:
+            return 'none', None
+        trusted = self._trusted_exe(candidate)
+        if trusted is None:
+            return 'unchecked', None
+        if not trusted:
+            return 'untrusted', None
+        self.registered_launcher = candidate
+        return 'ok', candidate
+
+    def _region_state(self, target):
+        """返回 'ok' 或拒绝原因（'region' / 'unchecked' / 'untrusted'）。"""
+        status, registered = self._ensure_registered_launcher()
+        if status in ('unchecked', 'untrusted'):
+            return status
+        if registered:
+            root = registered.parent
+            expected_exe = GLOBAL_EXE if _epic_launcher(registered) else root.name.casefold() + '.exe'
+            matched = target.exe == registered or (
+                target.exe.parent.parent == root and target.exe.name.casefold() == expected_exe
                 and re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', target.exe.parent.name) is not None)
+            return 'ok' if matched else 'region'
         if not self.game_path or not (_global_install(self.game_path) or _global_launcher(target.exe)):
-            return True
+            return 'ok'
         expected = native_launcher(self.game_path)
         if not expected or not _global_launcher(expected) or not _global_launcher(target.exe):
-            return False
+            return 'region'
         root = target.exe.parent.parent if target.exe.name.casefold() == GLOBAL_EXE else target.exe.parent
-        return root == expected.parent
+        return 'ok' if root == expected.parent else 'region'
+
+    def _region_matches(self, target):
+        """保存过安装路径时，只接受与它同一区服、同一安装目录的启动器。"""
+        return self._region_state(target) == 'ok'
 
     def find(self):
         """返回唯一可信启动器的主窗口。没有、有多个或有弹窗时返回 None，并记下原因。"""
@@ -1105,8 +1222,9 @@ class LauncherPlay:
         # 同一进程的其他窗口（登录、更新等）标题不一定含游戏名，也算弹窗。
         if target.owned or sum((window.pid, window.started) == (target.pid, target.started) for window in windows) > 1:
             return self._wait('popup')
-        if not self._region_matches(target):
-            return self._wait('region')
+        region = self._region_state(target)
+        if region != 'ok':
+            return self._wait(region)
         return target
 
     def already_open(self):

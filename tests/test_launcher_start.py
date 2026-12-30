@@ -164,6 +164,8 @@ class World:
 TAPTAP_EXE = 'TapTap/PC Games/754910/taptap/Launcher.exe'
 NATIVE_EXE = 'SilverPalaceLauncherCN/Launcher.exe'
 GLOBAL_EXE = 'SilverPalaceLauncherGlobal/Launcher.exe'
+EPIC_EXE = 'SilverPalaceLauncherEpic/epic/Launcher.exe'
+EPIC_VERSIONED_EXE = 'SilverPalaceLauncherEpic/epic/1.2.8.2379/SilverPalaceLauncherGlobal.exe'
 
 
 def versioned_launcher(entry):
@@ -399,6 +401,19 @@ class RegisteredLauncherTest(LauncherCase):
         with self.assertRaisesRegex(RuntimeError, '多个官方安装'):
             game_start._registered_launcher('')
 
+    def test_no_binding_accepts_epic_complete_install_and_requires_unique(self):
+        launcher = self.world.exe(EPIC_EXE)
+        self.entries['用户', game_start.EPIC_UNINSTALL_KEY, 64 | 1] = launcher.parent.parent
+        self.world.exe('SilverPalaceLauncherEpic/epic/Game/Silver Palace Epic/'
+                       'SilverPalace/Binaries/Win64/' + GAME_EXE)
+        self.assertEqual(game_start._registered_launcher(None), launcher)
+        self.assertEqual(game_start._registered_launcher(''), launcher)
+
+        cn = self.register(NATIVE_EXE)
+        self.world.exe(cn.parent / 'Silver Palace/SilverPalace/Binaries/Win64' / GAME_EXE)
+        with self.assertRaisesRegex(RuntimeError, '多个官方安装'):
+            game_start._registered_launcher(None)
+
     def test_missing_or_nonstandard_client_skips_registry(self):
         self.register(NATIVE_EXE)
         Path(self.game_path).unlink()
@@ -456,6 +471,65 @@ class RegisteredLauncherTest(LauncherCase):
         self.assertEqual(self.opened, [str(launcher)])
         self.assertNotIn('玩家甲', self.error())
         log.assert_called_once_with('无法打开 〈本地路径〉')
+
+    def test_registered_epic_launcher_dispatches_epic_url_and_matches_versioned_exe(self):
+        epic_launcher = self.world.exe(EPIC_EXE)
+        self.entries['用户', game_start.EPIC_UNINSTALL_KEY, 64 | 1] = epic_launcher.parent.parent
+        path = self.world.exe('自选目录/Silver Palace Epic/SilverPalace/Binaries/Win64/' + GAME_EXE)
+        self.manager.config['pc_full_path'] = self.desktop.path = self.game_path = str(path)
+        self.on_open = lambda: self.show(child_label(), EPIC_VERSIONED_EXE, title='白银之城Global')
+        self.assert_started()
+        self.assertEqual(self.opened, [game_start.EPIC_URL])
+
+    def test_registered_epic_launcher_reuses_already_open_launcher_and_rejects_other_channels(self):
+        epic_launcher = self.world.exe(EPIC_EXE)
+        self.entries['用户', game_start.EPIC_UNINSTALL_KEY, 64 | 1] = epic_launcher.parent.parent
+        path = self.world.exe('自选目录/Silver Palace Epic/SilverPalace/Binaries/Win64/' + GAME_EXE)
+        self.manager.config['pc_full_path'] = self.desktop.path = self.game_path = str(path)
+        self.show(child_label(), EPIC_VERSIONED_EXE, title='白银之城Global')
+        self.assert_started()
+        self.assertEqual(self.opened, [])
+
+        # 已开启动器复用注册表绑定时，仍拒绝未通过签名核验的注册表入口、其他渠道启动器与其他客户端窗口。
+        self.start_world(timeout=20)
+        self.world.unsigned.add(epic_launcher)
+        self.manager.config['pc_full_path'] = self.desktop.path = self.game_path = str(path)
+        self.show(child_label(), EPIC_VERSIONED_EXE, title='白银之城Global')
+        self.assert_no_click('签名')
+        self.assertEqual(self.opened, [])
+
+        self.start_world(timeout=20)
+        self.manager.config['pc_full_path'] = self.desktop.path = self.game_path = str(path)
+        self.show(child_label(), GLOBAL_EXE, title='白银之城Global')
+        self.assert_no_click('安装目录不符')
+        self.assertEqual(self.opened, [])
+
+        self.start_world(timeout=20)
+        self.manager.config['pc_full_path'] = self.game_path = str(path)
+        self.desktop.path = str(self.world.exe('另一份/Silver Palace Epic/SilverPalace/Binaries/Win64/' + GAME_EXE))
+        self.show(child_label(), EPIC_VERSIONED_EXE, title='白银之城Global')
+        self.assertFalse(self.start())
+        self.assertIn('安装目录不符', self.error())
+        self.assertEqual(self.opened, [])
+        self.assertEqual(self.approved, [])
+
+    def test_unrelated_global_registry_does_not_block_open_cn_launcher_for_custom_dir(self):
+        self.register(GLOBAL_EXE)
+        self.show(own_label(), NATIVE_EXE)
+        self.assert_started()
+        self.assertEqual(self.opened, [])
+        self.lookup.assert_not_called()
+
+    def test_epic_protocol_unavailable_classifies_as_not_submitted(self):
+        epic_launcher = self.world.exe(EPIC_EXE)
+        self.entries['用户', game_start.EPIC_UNINSTALL_KEY, 64 | 1] = epic_launcher.parent.parent
+        path = self.world.exe('自选目录/Silver Palace Epic/SilverPalace/Binaries/Win64/' + GAME_EXE)
+        self.manager.config['pc_full_path'] = self.desktop.path = self.game_path = str(path)
+        self.on_open = Mock(side_effect=OSError('没有关联的应用'))
+        self.assertFalse(self.start())
+        self.assert_stopped('Epic 客户端未接受启动请求，请从官方入口打开游戏后重试')
+        self.assertEqual(known_cause(self.error()).kind, Kind.NOT_SUBMITTED)
+        self.assertEqual(self.opened, [game_start.EPIC_URL])
 
 
 @unittest.skipIf(np is None, '需要 NumPy 与 OpenCV')
@@ -664,6 +738,27 @@ class HandoverTest(LauncherCase):
                 self.on_open = lambda: self.at(self.desktop.now + 4, lambda: self.show(make(), exe, title=title))
                 self.assert_started()
                 self.assertEqual(self.opened, [str(launcher)])
+
+    def test_epic_standard_path_opens_epic_url_and_matches_epic_launcher(self):
+        self.start_world()
+        self.world.exe(EPIC_EXE)
+        self.game_path = str(self.world.exe(
+            'SilverPalaceLauncherEpic/epic/Game/Silver Palace Epic/SilverPalace/Binaries/Win64/' + GAME_EXE))
+        self.manager.config['pc_full_path'] = self.desktop.path = self.game_path
+        self.on_open = lambda: self.at(
+            self.desktop.now + 4, lambda: self.show(child_label(), EPIC_VERSIONED_EXE, title='白银之城Global'))
+        self.assert_started()
+        self.assertEqual(self.opened, [game_start.EPIC_URL])
+
+    def test_epic_saved_path_rejects_standalone_global_launcher(self):
+        self.start_world()
+        self.world.exe(EPIC_EXE)
+        self.game_path = str(self.world.exe(
+            'SilverPalaceLauncherEpic/epic/Game/Silver Palace Epic/SilverPalace/Binaries/Win64/' + GAME_EXE))
+        self.manager.config['pc_full_path'] = self.desktop.path = self.game_path
+        self.show(child_label(), GLOBAL_EXE, title='白银之城Global')
+        self.assert_no_click('安装目录不符')
+        self.assertEqual(self.opened, [])
 
     def test_running_game_connects_directly(self):
         self.world.game_process = self.world.game_window = True

@@ -309,7 +309,7 @@ KNOWN = tuple((re.compile(pattern, re.S), kind, reason, action) for pattern, kin
     (r'游戏还在加载，未改分辨率。等加载完再点开始', _O, '游戏还在加载，未改分辨率', '等加载完再点开始'),
     (r'需要 Windows 10 2004（\d+）或更新的版本，现在是 \d+', _N, None, '更新 Windows 系统后重启电脑再启动'),
     (r'实机任务要求 WGC 截图，.*', _N, '游戏窗口尚未连接成功', RECONNECT),
-    (r'(?P<why>Windows 未接受启动器请求|TapTap 未接受启动请求)，请从官方入口打开游戏后重试', _N, '{why}', '从官方入口打开游戏后重试'),
+    (r'(?P<why>Windows 未接受启动器请求|TapTap 未接受启动请求|Epic 客户端未接受启动请求)，请从官方入口打开游戏后重试', _N, '{why}', '从官方入口打开游戏后重试'),
     # 总超时与动作超时
     (r'(?:(?:开始前|做完后)没有回到大世界：)?' + LOAD_TIMEOUT, _O, None, ''),
     (r'网络一直在重新连接，已停下', _O, None, '请检查网络，恢复后重新启动任务'),

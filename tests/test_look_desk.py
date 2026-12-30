@@ -681,8 +681,17 @@ class DeskTests(unittest.TestCase):
         self.pick(task)
         clock.settle()
         self.assertEqual(self.desk.words, ['设置', '本次进度'])
-        self.assertLessEqual({cp.WEEK_MODE_KEY, *cp.WEEK_COUNT_KEYS.values(), weekly_review_runner.STAGE_KEY},
-                             {f.key for f in self.desk.cards.body.fields})
+        from src.look.weekly import Allocation
+        fields = self.desk.cards.body.fields
+        panel, = [field for field in fields if isinstance(field, Allocation)]
+        self.assertLessEqual({cp.WEEK_MODE_KEY, weekly_review_runner.STAGE_KEY}, {f.key for f in fields})
+        # 两关仍是原生次数控件，现在同属一块分配面板。
+        self.assertEqual([f.key for f in panel.fields], list(cp.WEEK_COUNT_KEYS.values()))
+        self.assertTrue(all(f.control.isVisibleTo(self.desk.cards.body) for f in panel.fields))
+        for field in panel.fields:
+            field.control.turn(1)
+            self.assertEqual(task.config[field.key], 1)
+        self.assertEqual(panel.cost, '最多 120 精力')
 
     def test_recent_pages_refresh_settings_and_daily_choices(self):
         d, board = self.desk, self.desk.board

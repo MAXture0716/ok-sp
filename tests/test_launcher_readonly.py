@@ -93,3 +93,15 @@ class LauncherReadonlyTests(unittest.TestCase):
         button.FindAll.side_effect = RuntimeError('tree unavailable')
         with self.assertRaisesRegex(RuntimeError, 'tree unavailable'):
             reader.launcher_button_status(button, uia, api)
+
+    def test_epic_global_paths_are_classified_as_global(self):
+        epic_game = (r'D:\EpicLibrary\SilverPalaceLauncherEpic\epic\Game'
+                     r'\Silver Palace Epic\SilverPalace\Binaries\Win64\SilverPalaceClient-Win64-Shipping.exe')
+        custom_epic_game = r'E:\Games\Silver Palace Epic\SilverPalace\Binaries\Win64\SilverPalaceClient-Win64-Shipping.exe'
+        epic_launcher = r'D:\EpicLibrary\SilverPalaceLauncherEpic\epic\Launcher.exe'
+        self.assertTrue(reader.global_install(epic_game))
+        self.assertTrue(reader.global_install(custom_epic_game))
+        self.assertEqual(reader.launcher_edition(epic_launcher), 'global')
+        self.assertFalse(reader.launcher_edition_conflict(epic_launcher))
+        self.assertTrue(reader.launcher_edition_conflict(
+            r'D:\SilverPalaceLauncherCN\SilverPalaceLauncherEpic\epic\Launcher.exe'))

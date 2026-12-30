@@ -13,7 +13,7 @@ from ok.ui.qt.kit import theme
 from ok.ui.qt.tasks import tasks_page as base
 from src import task_registry as registry
 from src.daily_flow import daily_order, roam_topup
-from src.look import glass
+from src.look import glass, weekly
 from src.look.controls import tile as tile_mark, LEFT, Chips, Field, Menu, Pill, Roll, Segments, Toggle, blend, font, ramp, short as elide, wide
 from src.look.desk_meta import FIGHT as FIGHT_NAMES, SYMBOL, after_items, setting_keys, common, daily_items, groups, short, shown
 from src.look.melt import FOLD, seen
@@ -34,18 +34,24 @@ def deal(owner, parent, keys, kind):
 
 def deal_rows(owner, parent, keys, kind):
     """小窗和任务卡片共用。保留原来的控件和焦点，收起一半又点开就让同一行往回走。"""
+    keys = weekly.grouped(keys, owner.task.config)
     old = {f.key: f for f in owner.fields}
     live = seen(parent)
     fields = []
     for key in keys:
         field = old.pop(key, None)
         if field is None:
-            field = Field(owner.task, key, kind, SYMBOL.get(short(key), 'gear'), parent=parent)
+            if key == weekly.PANEL:
+                field = weekly.Allocation(owner.task, kind, parent)
+            else:
+                field = Field(owner.task, key, kind, SYMBOL.get(short(key), 'gear'), parent=parent)
             field.changed.connect(owner.edited)
             field.reveal = Spring(0, FOLD, .002)
             if kind == 'card':
                 field.lit.heard.append(owner.update)
             yield
+        elif key == weekly.PANEL:
+            field.refresh()
         fields.append(field)
     for i, field in enumerate(owner.fields):
         if field.key in old:
@@ -119,7 +125,12 @@ def limit_weekly_counts(owner, key):
     if key not in keys:
         return
     other = next((k for k in keys if k != key), None)
-    field = next((f for f in getattr(owner, 'fields', ()) if getattr(f, 'key', None) == other), None)
+    fields = getattr(owner, 'fields', ())
+    panel = next((f for f in fields if isinstance(f, weekly.Allocation)), None)
+    if panel is not None:
+        panel.refresh_plan()
+        fields = panel.fields
+    field = next((f for f in fields if getattr(f, 'key', None) == other), None)
     control = getattr(field, 'control', None)
     if other is None or not hasattr(control, 'turn'):
         return
@@ -181,7 +192,7 @@ class Sheet(QWidget):
             self.plan.setParent(None)
             self.plan.deleteLater()
             self.plan = None
-        keys = self.wanted()
+        keys = weekly.grouped(self.wanted(), self.task.config)
         self.ask = self.ask or self.tile.question(self)     # 换行时留着它，滑块才不会跳
         if type(self.task).__name__ == 'DailyUnifiedTask' and cp.EDIT_TRAIN_PLAN_KEY in keys:
             # 内嵌清单编辑器：不进 deal 的 Field 列表，由 arrange 按自身高度排在原生字段后面。
@@ -231,7 +242,7 @@ class Sheet(QWidget):
         limit_weekly_counts(self, key)
         from src.daily_flow import consumption_plan as cp
         self.tile.edited(key)
-        keys = self.wanted()
+        keys = weekly.grouped(self.wanted(), self.task.config)
         listed = cp.EDIT_TRAIN_PLAN_KEY in keys
         if ([f.key for f in self.fields if f.reveal.to] != [k for k in keys if k != cp.EDIT_TRAIN_PLAN_KEY]
                 or listed != (self.plan is not None)):
@@ -543,7 +554,7 @@ class CardsBody(Panel):
             plain.answer(self.task, '自动重案回顾', None)
         limit_weekly_counts(self, key)
         from src import daily_extended_ui as extended
-        if [f.key for f in self.fields if f.reveal.to] != extended.sheet_field_keys(self.task, shown(self.task, self.keys)):
+        if [f.key for f in self.fields if f.reveal.to] != weekly.grouped(extended.sheet_field_keys(self.task, shown(self.task, self.keys)), self.task.config):
             self.build()
         if self.energy_key:
             for field in self.fields:
@@ -1224,7 +1235,7 @@ class Desk(QWidget):
         cached = self.cache.get(task)
         ready = (cached or self.daily) and not stage.old
         if ready and not self.daily:
-            ready = shown(task, cached.body.keys) == [f.key for f in cached.body.fields]
+            ready = weekly.grouped(shown(task, cached.body.keys), task.config) == [f.key for f in cached.body.fields]
         if animate and not ready:
             self.job = self.build()
             clock.work(self.job)

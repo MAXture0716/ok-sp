@@ -40,6 +40,7 @@ class WeeklyConsumptionConfigTests(unittest.TestCase):
         expect = [*cp.WEEK_COUNT_KEYS.values()]
         self.assertEqual(task.config_type[cp.WEEK_MODE_KEY]['sub_configs'][cp.MODE_COUNT], expect)
         self.assertEqual(task.config_type[cp.WEEK_MODE_KEY]['sub_configs'][cp.MODE_ALL], expect)
+        self.assertEqual(task.config_type[cp.WEEK_MODE_KEY]['options'], [cp.MODE_NONE, cp.MODE_COUNT, cp.MODE_ALL])
         self.assertNotIn(cp.WEEK_PREVIEW_KEY, expect)
         self.assertEqual([task.default_config[k] for k in cp.WEEK_COUNT_KEYS.values()], [0, 0])
         self.assertEqual(task.default_config[cp.WEEK_MODE_KEY], cp.MODE_NONE)
@@ -107,6 +108,21 @@ class WeeklyTotalGuardTests(unittest.TestCase):
 
     def tearDown(self):
         _dispose_widgets(*reversed(self._widgets))
+
+    def test_closed_form_cancels_scheduled_weekly_guard(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QWidget
+        from src import consumption_ui
+
+        closed, open_form = QWidget(), QWidget()
+        self._widgets.extend((closed, open_form))
+        key = next(iter(cp.WEEK_COUNT_KEYS.values()))
+        with patch.object(consumption_ui, 'install_weekly_total_guard') as install:
+            consumption_ui.create_inline_widget(closed, key)
+            consumption_ui.create_inline_widget(open_form, key)
+            _dispose_widgets(closed)
+            self.app.processEvents()
+            install.assert_called_once_with(open_form)
 
     def test_weekly_two_numbers_share_one_hard_total_of_three(self):
         from PySide6.QtCore import QObject, Signal
