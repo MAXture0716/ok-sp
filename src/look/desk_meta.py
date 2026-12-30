@@ -212,8 +212,10 @@ def adopt_training(daily, training, touched=None):
              cp.GOAL: False, cp.TRAIN_MODE_KEY: cp.MODE_COUNT}
     if reserve > kept:
         patch[run.RESERVE] = reserve
-    plan = cp.training_plan({**config, **patch, cp.AUTO: True})
-    if not plan.ok or list(plan.allocations) != visits:
+    # 校验写入后可读回的原场数。共享余额只约束本轮预览与执行。
+    saved = cp.training_count_entries_from_config({**config, **patch})
+    if not saved or [(target, amount // unit) for target, amount in saved] != visits or any(
+            amount % unit for _, amount in saved):
         raise ValueError('无法按原场数转换，旧历练队列已保留')
     for key, value in patch.items():
         config[key] = value
