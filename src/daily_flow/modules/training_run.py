@@ -913,7 +913,7 @@ def _tap_aligned_reward(task, native, probe, guard, *, clock=monotonic):
             return True
         if clock() < next_press:
             return False
-        # 对中复核后立即发第一次 F，后续只检查面板是否已经打开。
+        # 对中复核后立即发第一次 F，后续检查面板和大世界标志。
         if count:
             ui, _ = probe()
             check()
@@ -1075,9 +1075,11 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     player = None
 
     def check_player():
-        if player is not None and player.movement_pressed:
-            task.info_set('历练星芒', '领奖接近中检测到玩家手动方向键，已停止整轮')
-            raise hard_stop('领奖接近中检测到玩家手动方向键，已停止整轮')
+        if player is not None and (player.movement_pressed or player.touched):
+            message = ('领奖接近中检测到玩家手动方向键，已停止整轮' if player.movement_pressed
+                       else '检测到手动操作键盘或鼠标')
+            task.info_set('历练星芒', message)
+            raise hard_stop(message)
 
     def check_budget():
         check_player()
@@ -2111,6 +2113,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                         raise RuntimeError('对中复核期间发生重连，未向领奖点前进')
                     if verified.page in ('reward_prompt', 'single', 'double', 'result'):
                         return verified
+                    if verified.page not in field_pages:
+                        raise hard_stop('对中复核未确认领奖场景，未前进或按 F')
                     fresh = verified.reward_star
                     if (fresh is None or not verified.reward_star_checked
                             or abs(fresh[0] - 960) > center_tol
@@ -2523,9 +2527,17 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
         """
         frame = capture()
         if navigable and auto_rate:
-            # 正式一键日常已完成对准。连点只看面板模板，导航图标遮住按键也可交互。
             payout = Feature('sp_auto_training_payout', (438/1920, 246/1080, 701/1920, 351/1080))
-            return ('reward_panel' if unique_hit(frame, features, payout, .90) else None), None
+            if unique_hit(frame, features, payout, .90):
+                return 'reward_panel', None
+            # 与步行识别一致，只有右上角和步行键同时存在才继续冲刺。
+            corner = (1780/1920, 77/1080, 1895/1920, 135/1080)
+            foot = Feature('sp_auto_hud_h', (310/1920, 25/1080, 365/1920, 88/1080))
+            if not (any(unique_hit(frame, features, Feature(name, corner), .81)
+                        for name in ('sp_auto_hud_alt', 'sp_auto_hud_esc'))
+                    and unique_hit(frame, features, foot, .84)):
+                raise hard_stop('冲刺期间未确认大世界，已停止移动和交互')
+            return None, None
         ui = _walk_reward_ui(frame, features)
         if ui is not None:
             return ui, None

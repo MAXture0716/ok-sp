@@ -95,14 +95,18 @@ class StarSessionSamplingTests(unittest.TestCase):
         self.assertIs(view.reward_star_checked, True)
         self.assertIsNone(view.reward_star)
 
-    def test_daily_walk_probe_checks_only_panel_template(self):
+    def test_daily_walk_probe_requires_world_hud_or_panel(self):
         session = tr.open_session(self.task, self.native, self.lease, target=tr.EXERCISE,
                                   settings=lambda: None, navigable=True, auto_rate=True)
         with patch.object(tr, 'recognize', side_effect=AssertionError('unexpected full recognition')), \
-                patch.object(tr, 'unique_hit', side_effect=[None, (500, 300)]) as hit:
+                patch.object(tr, 'unique_hit', side_effect=[None, (1, 1), (2, 2), (500, 300)]) as hit:
             self.assertEqual(session.walk_probe(), (None, None))
             self.assertEqual(session.walk_probe(), ('reward_panel', None))
-        self.assertEqual([c.args[2].name for c in hit.call_args_list], ['sp_auto_training_payout']*2)
+        self.assertEqual([c.args[2].name for c in hit.call_args_list],
+                         ['sp_auto_training_payout', 'sp_auto_hud_alt', 'sp_auto_hud_h', 'sp_auto_training_payout'])
+        with patch.object(tr, 'unique_hit', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, '大世界'):
+                session.walk_probe()
 
     def test_walk_probe_uses_lightweight_frame_check_without_full_recognition(self):
         from src.daily_flow.modules import training_reward_star
@@ -646,6 +650,32 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
             self._crossings(self._star(960), record, watch=lambda: nullcontext(player))
         self.assertFalse(record['walks'] or record['taps'] or record.get('sidesteps'))
         self.assertEqual(record['clicks'], ['training_enter'])
+
+    def test_physical_mouse_motion_stops_star_navigation(self):
+        from contextlib import nullcontext
+        from src.daily_flow.player_input import PlayerInput
+        player = PlayerInput()
+        item = SimpleNamespace(header=SimpleNamespace(device=1, type=0),
+                               data=SimpleNamespace(mouse=SimpleNamespace(buttons=0, x=60, y=0)))
+        for now in (1., 1.1, 1.2, 1.3):
+            player.feed(item, now)
+        self.assertTrue(player.touched)
+        self.assertFalse(player.movement_pressed)
+        record = {}
+        with self.assertRaisesRegex(RuntimeError, '手动操作键盘或鼠标'):
+            self._crossings(self._star(960), record, watch=lambda: nullcontext(player))
+        self.assertFalse(record['walks'] or record['taps'] or record.get('sidesteps'))
+
+    def test_centered_star_on_non_reward_page_never_starts_sprint(self):
+        for page in ('unknown', 'battle'):
+            with self.subTest(page=page):
+                initial = self._star(960)
+                record = {}
+                state = {'current': None, 'settle': [],
+                         'after_combat': [initial] * 2 + [tr.replace(initial, page=page)] * 3}
+                with self.assertRaisesRegex(RuntimeError, '领奖场景'):
+                    self._flow(reward_world=initial, state=state, record=record)
+                self.assertFalse(record['walks'] or record['taps'])
 
     def test_centered_glare_disappears_or_jumps_before_sprint(self):
         for repeats, second in ((2, None), (2, (836, 400)), (3, (960, 520)), (4, (836, 400))):

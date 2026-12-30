@@ -141,7 +141,14 @@ class TrainingAimSweepTests(TestCase):
                 seen.append(pointer.moved)
                 return ('centered', pointer.moved) if pointer.moved >= 12 else None
 
-            result = scan.training_aim_sweep('right', lambda: None, observe, max_seconds=1.0)
+            from contextvars import ContextVar
+            context = ContextVar('aim_task')
+            context.set('caller')
+
+            def guard():
+                self.assertEqual(context.get(None), 'caller')
+
+            result = scan.training_aim_sweep('right', guard, observe, max_seconds=1.0)
         self.assertIsNotNone(result)
         self.assertEqual(result[0], 'centered')
         self.assertGreaterEqual(result[1], 12)

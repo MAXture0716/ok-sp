@@ -1509,7 +1509,7 @@ class LiveInput(PynputInteraction):
                 worker_error[0] = exc
                 stop_event.set()
 
-        rotator = threading.Thread(target=rotate, daemon=True, name='ok-sp-training-smooth-aim')
+        rotator = threading.Thread(target=copy_context().run, args=(rotate,), daemon=True, name='ok-sp-training-smooth-aim')
         rotator.start()
         answer = None
         observer_error = None

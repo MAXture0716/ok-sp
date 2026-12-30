@@ -15,6 +15,25 @@ from tests.child_agent_fakes import FakeAgentClient, WireClient
 
 
 class TrainingTurnTests(unittest.TestCase):
+    def test_training_aim_worker_inherits_task_context(self):
+        from contextvars import ContextVar
+        from threading import current_thread
+        caller = current_thread()
+        marker = ContextVar('aim_task')
+        marker.set('caller')
+        adapter, client, _ = make_adapter()
+
+        def guard():
+            if current_thread() is not caller:
+                self.assertEqual(marker.get(None), 'caller')
+                raise RuntimeError('worker checked')
+
+        with patch.object(rt, '_f10_pressed', return_value=False):
+            driver = adapter.foreground_input()
+            with self.assertRaisesRegex(RuntimeError, 'worker checked'):
+                driver.training_aim_sweep('right', guard, lambda: None, max_seconds=1.)
+        self.assertNotIn('move_relative', client.names())
+
     def test_jump_while_running_releases_space_before_w_even_on_stop(self):
         from src.daily_flow.modules.marker_walk import jump_forward
         for stop in (False, True):
