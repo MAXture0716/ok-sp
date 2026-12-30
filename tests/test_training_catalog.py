@@ -82,6 +82,19 @@ class CatalogTest(unittest.TestCase):
         self.seen['notice'] = (960,414)
         self.assertIsNone(read())
 
+    def test_clipped_decay_card_only_when_template_and_label_agree(self):
+        self.seen['catalog_decay'] = (848,739)
+        def locate(*words):
+            return list_target(_Frame(), self.hit, '腐化实验', lambda box: words)
+        label = ('腐化实验',849,738)
+        self.assertEqual(locate(('重力实验',849,532),label,('潜质突破材料-腐化',824,768)),
+                         ('list',(848,739)))
+        for words in [(), (('纯化实验',849,738),), (('腐化实验',849,533),),
+                      (('腐化实验',801,739),), (label,('腐化实验',850,700))]:
+            self.assertEqual(locate(*words),('scroll',(1160,672)))
+        self.seen['notice'] = (960,414)
+        self.assertIsNone(locate(label))
+
     def test_tab_selected_card_and_matching_price(self):
         read = lambda: list_target(_Frame(), self.hit, '滚石的炮火')
         self.seen.update(gear=(352,618))

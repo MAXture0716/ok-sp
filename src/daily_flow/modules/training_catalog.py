@@ -1,4 +1,4 @@
-"""国服历练两级目录。只在同一帧同时核对分类、关卡名、标价和前往按钮。"""
+"""国服历练两级目录。正常核对分类、关卡名、标价和前往按钮。末行被裁切时可用双重确认的标题导航。"""
 import re
 from unicodedata import normalize
 
@@ -142,13 +142,19 @@ def list_target(frame, hit, target, read=None):
     # 播放记录 090354 第 2100 帧：潜质探索最后一项滚动后上移约 76 像素。
     # 按实际标题定位同列卡片，不能在未露出的底部按钮位置盲点。
     x = 871 + 379*(index%3)
-    title = find(titles[index], x-141, 287, x+51, 785, .85)
+    title = title_hit = find(titles[index], x-141, 287, x+51, 785, .85)
     if not title and read is not None:
         title = _find_label(read((x-141, 287, x+51, 785)), target)
     if not title:
         return None
     button_y = title[1]+135
     if target == '腐化实验' and 804 < button_y < 904:
+        # 底行正文也能打开地图。仅点击可见的标题，不推算被列表遮住的按钮。
+        # 要求模板、完整名称及所在行一致。地图、入场和领奖仍分别核对目标和费用。
+        if title_hit and read is not None and 810 <= title[0] <= 885 and 690 <= title[1] <= 750:
+            label = _find_label(read((x-141, 287, x+51, 785)), target)
+            if label and abs(label[0]-title[0]) <= 12 and abs(label[1]-title[1]) <= 8:
+                return 'list', title
         return 'scroll', (1160, 672)
     if not 360 <= button_y <= 804:
         return None
