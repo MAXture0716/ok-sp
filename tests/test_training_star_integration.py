@@ -96,17 +96,38 @@ class StarSessionSamplingTests(unittest.TestCase):
         self.assertIsNone(view.reward_star)
 
     def test_daily_walk_probe_requires_world_hud_or_panel(self):
+        from src.daily_flow.modules import training_reward_star
+
         session = tr.open_session(self.task, self.native, self.lease, target=tr.EXERCISE,
                                   settings=lambda: None, navigable=True, auto_rate=True)
         with patch.object(tr, 'recognize', side_effect=AssertionError('unexpected full recognition')), \
+                patch.object(training_reward_star, 'daily_star_point', return_value=(986, 402)) as detect, \
                 patch.object(tr, 'unique_hit', side_effect=[None, (1, 1), (2, 2), (500, 300)]) as hit:
-            self.assertEqual(session.walk_probe(), (None, None))
+            self.assertEqual(session.walk_probe(), (None, (986, 402)))
             self.assertEqual(session.walk_probe(), ('reward_panel', None))
+        detect.assert_called_once_with(self.frame)
         self.assertEqual([c.args[2].name for c in hit.call_args_list],
                          ['sp_auto_training_payout', 'sp_auto_hud_alt', 'sp_auto_hud_h', 'sp_auto_training_payout'])
         with patch.object(tr, 'unique_hit', return_value=None):
             with self.assertRaisesRegex(RuntimeError, '大世界'):
                 session.walk_probe()
+
+    def test_daily_walk_probe_accepts_h_key_fallback_and_keeps_star(self):
+        from src.daily_flow.modules import training_reward_star
+
+        session = tr.open_session(self.task, self.native, self.lease, target=tr.EXERCISE,
+                                  settings=lambda: None, navigable=True, auto_rate=True)
+        self.task.executor.feature_set.feature_dict = {
+            'sp_auto_hud_h': SimpleNamespace(mat=object())}
+        with patch.object(tr, 'unique_hit', side_effect=[None, (1, 1), None]) as hit, \
+                patch.object(tr, 'key_inside', return_value=True) as key, \
+                patch.object(training_reward_star, 'daily_star_point',
+                             return_value=(955, 401)) as detect:
+            self.assertEqual(session.walk_probe(), (None, (955, 401)))
+        self.assertTrue(key.called)
+        detect.assert_called_once_with(self.frame)
+        self.assertEqual([c.args[2].name for c in hit.call_args_list],
+                         ['sp_auto_training_payout', 'sp_auto_hud_alt', 'sp_auto_hud_h'])
 
     def test_walk_probe_uses_lightweight_frame_check_without_full_recognition(self):
         from src.daily_flow.modules import training_reward_star
@@ -259,13 +280,19 @@ class StarRewardFlowTests(unittest.TestCase):
             with self.subTest(panel_at=at):
                 self._panel_during_walk(at, taps)
 
+    def test_daily_direct_only_uses_the_same_walk_release_guard(self):
+        for at, taps in ((2, 1), (4, 2)):
+            with self.subTest(panel_at=at):
+                self._panel_during_walk(at, taps, direct_only=True)
+        self._panel_during_walk(2, 1, drift=(1021, 1021), delay=3, direct_only=True)
+
     def test_drift_then_delayed_panel_does_not_restart_or_repeat_f(self):
         self._panel_during_walk(2, 1, drift=(1021, 1021), delay=3)
 
     def test_one_frame_of_drift_is_rechecked_before_any_new_tap(self):
         self._panel_during_walk(2, 1, drift=(1021, 975))
 
-    def _panel_during_walk(self, panel_at, expected_taps, drift=(), delay=0):
+    def _panel_during_walk(self, panel_at, expected_taps, drift=(), delay=0, direct_only=False):
         offsets = iter(drift)
         delayed = iter(['reward_walk'] * delay)
 
@@ -344,7 +371,8 @@ class StarRewardFlowTests(unittest.TestCase):
             with patch.object(tr.combat, "run_combat", side_effect=combat):
                 message = tr.execute(self.task, native, Mock(), self.journal,
                                      sample, lambda: None, auto_rate=True,
-                                     walk_probe=probe)
+                                     direct_only=direct_only, walk_probe=probe,
+                                     expected_energy=240 if direct_only else None)
 
         self.assertIn("已显示双倍奖励", message)
         self.assertEqual(walks, [(("w", "shift"), 6.0)])
@@ -364,10 +392,13 @@ class StarRewardFlowTests(unittest.TestCase):
     def test_walk_probe_lost_star_releases_hold_and_does_not_tap_again(self):
         self._unconfirmed_walk(None)
 
+    def test_daily_direct_only_lost_star_releases_hold_and_does_not_tap_again(self):
+        self._unconfirmed_walk(None, direct_only=True)
+
     def test_persistent_drift_and_walk_page_stop_the_whole_round(self):
         self._unconfirmed_walk((1021, 400))
 
-    def _unconfirmed_walk(self, point):
+    def _unconfirmed_walk(self, point, *, direct_only=False):
         from src.daily_flow.window_retry import INTERRUPTIONS
         self.addCleanup(INTERRUPTIONS.clear)
         state = [self.first]
@@ -413,7 +444,8 @@ class StarRewardFlowTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as caught:
                     tr.execute(self.task, native, Mock(), self.journal,
                                lambda _reward: state[0], lambda: None, auto_rate=True,
-                               walk_probe=probe)
+                               direct_only=direct_only, walk_probe=probe,
+                               expected_energy=240 if direct_only else None)
         self.assertIn("仍在战后移动页" if point else "提前松手原因：新帧未见领奖星芒", str(caught.exception))
         self.assertEqual(INTERRUPTIONS.hard_stop, str(caught.exception))
         self.assertEqual(taps, [])

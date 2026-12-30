@@ -893,46 +893,6 @@ def _confirm_reward(journal, receipt, plan, label, *, check_budget, submit, wait
     return result
 
 
-def _tap_aligned_reward(task, native, probe, guard, *, clock=monotonic):
-    """对准后保持前进并点按 F，直到领奖面板出现或到达移动上限。"""
-    epoch = recoveries()
-    keys, seconds = ('w', 'shift'), 6.
-    deadline = clock() + seconds
-    count, next_press = 0, 0.
-    panel = False
-
-    def check():
-        guard()
-        if recoveries() != epoch:
-            raise hard_stop('对中复核期间发生重连，未向领奖点前进')
-
-    def tick():
-        nonlocal count, next_press, panel
-        check()
-        if clock() >= deadline:
-            return True
-        if clock() < next_press:
-            return False
-        # 对中复核后立即发第一次 F，后续检查面板和大世界标志。
-        if count:
-            ui, _ = probe()
-            check()
-            panel = ui in ('reward_panel', 'single', 'double', 'result')
-            if panel or clock() >= deadline:
-                return True
-        native.activity_tap_during_hold('f', check)
-        count += 1
-        next_press = clock() + .05
-        return False
-
-    try:
-        with release_on_reconnect():
-            native.activity_keys(keys, seconds, check, release_when=tick)
-        check()
-    finally:
-        task.info_set('历练连点', f'星芒对准后点按 F {count} 次，识别到面板={panel}')
-
-
 def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, receipt=None,
             direct_only=False, prepare=None, turn_probe=None, measure_turn=None, walk_probe=None, expected_energy=None, from_restart=False,
             retry_next=False, reserve=0, on_entry=None, remaining_authorization=None, auto_rate=False, single_only=False,
@@ -2222,9 +2182,6 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             task.sleep(.12)
             current = sample(True)
         task.info_set('历练星芒', f'已对中：{source} x={point[0]:.0f}（容差±{center_tol}px），转向{turns}次；一次长按 W+Shift 并全程连点 F')
-        if direct_only and walk_probe:
-            _tap_aligned_reward(task, native, walk_probe, check_budget)
-            return wait({'single', 'double'})
         taps = [0]
         next_f = [0.0]
         stopped = [None]
@@ -2535,9 +2492,12 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
             foot = Feature('sp_auto_hud_h', (310/1920, 25/1080, 365/1920, 88/1080))
             if not (any(unique_hit(frame, features, Feature(name, corner), .81)
                         for name in ('sp_auto_hud_alt', 'sp_auto_hud_esc'))
-                    and unique_hit(frame, features, foot, .84)):
+                    and (unique_hit(frame, features, foot, .84)
+                         or (features.feature_exists('sp_auto_hud_h')
+                             and key_inside(frame, features.feature_dict['sp_auto_hud_h'].mat)))):
                 raise hard_stop('冲刺期间未确认大世界，已停止移动和交互')
-            return None, None
+            from src.daily_flow.modules.training_reward_star import daily_star_point
+            return None, daily_star_point(frame)
         ui = _walk_reward_ui(frame, features)
         if ui is not None:
             return ui, None
