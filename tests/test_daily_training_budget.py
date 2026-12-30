@@ -723,8 +723,18 @@ class LastBalanceTests(TestCase):
         session = SimpleNamespace(guard=Mock(), sample=Mock(side_effect=[
             tr.Scene('list', energy=n, energy_cap=cap) for n in readings]))
         with patch.object(tr, 'open_session', return_value=session), patch.object(daily_training.training_nav, 'prepare'):
-            return daily_training._settled_balance(task, Mock(), Mock(), gateway, tr.EXERCISE, last,
+            usable = daily_training._settled_balance(task, Mock(), Mock(), gateway, tr.EXERCISE, last,
                                                    lambda:None, shared, reserve)
+
+        self.assertEqual(last.energy_after, readings[-1])
+        self.assertEqual(last.charged, 60)
+        return usable
+
+    def test_recovery_keeps_actual_balance_separate_from_shared_permission(self):
+        # 89 恢复到 90，较高的预留为 60。回执记实读值，可用量还受共享上限约束。
+        for limit in (29, 30, 31):
+            with self.subTest(limit=limit):
+                self.assertEqual(self.read([89, 90, 90], reserve=30, common=60, limit=limit), min(30, limit))
 
     def test_recovery_can_cross_threshold(self):
         self.assertEqual(self.read([29,30,30]), 30)
