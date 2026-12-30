@@ -234,6 +234,20 @@ class TrainingTests(TestCase):
                     adopt_training(daily, training)
                 self.assertEqual((daily.config, training.config), ({}, old(rounds, budget)))
 
+    def test_shared_cap_limits_preview_but_not_migrated_queue(self):
+        from src.daily_flow import reward_budget
+        target = next(t for t in cp.TRAIN_TARGETS if any(t == v[1] for v in queue.OPTIONS.values()))
+        for rate, unit in ((run.SINGLE, 30), (run.DOUBLE, 60)):
+            with self.subTest(rate=rate):
+                daily = SimpleNamespace(config={reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: 60})
+                old = {queue.ENABLE: True, queue.QUEUE: [queue.label(cp.training_category(target), target, 3)],
+                       run.RATE: rate, run.BUDGET: 3 * unit, run.RESERVE: 0, run.RUNS: 1}
+                self.assertTrue(adopt_training(daily, SimpleNamespace(config=old)))
+                self.assertEqual(cp.training_count_entries_from_config(daily.config), ((target, 3 * unit),))
+                preview = cp.training_plan({**daily.config, cp.AUTO: True})
+                self.assertTrue(preview.ok)
+                self.assertEqual(preview.allocations, ((target, 60 // unit),))
+
     def test_a_queue_that_outgrows_its_budget_stays_where_it_is(self):
         """前面的打不了时，旧队列会拿省下的预算打后面的。装不下就不搬，免得把后面的副本丢掉。"""
         targets = [t for t in cp.TRAIN_TARGETS if any(t == v[1] for v in queue.OPTIONS.values())][:2]

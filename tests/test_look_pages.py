@@ -231,6 +231,85 @@ class PageTests(SettingsCase):
                 self.assertLess(rows[cp.TRAIN_MODE_KEY].geometry().bottom(), editor.y())
                 self.assertLess(editor.geometry().bottom(), rows[cp.RESERVE].y())
 
+    def test_weekly_panel_edits_native_counts_and_hides_without_erasing_settings(self):
+        from PySide6.QtWidgets import QWidget
+        from src.daily_flow import consumption_plan as cp
+        from src import daily_extended_ui as extended
+        from src.look.desk import Cards, Sheet, Tile, daily_items
+        from src.look.weekly import Allocation
+        from src.tasks.DailyUnifiedTask import DailyUnifiedTask
+
+        task = DailyUnifiedTask(executor=SimpleNamespace(scene=None), app=None)
+        task.load_config()
+        a, b = cp.WEEK_COUNT_KEYS.values()
+        task.config.update({extended.AUTO_WEEKLY: True, cp.WEEK_MODE_KEY: cp.MODE_COUNT, a: 2, b: 1})
+        record = next(row for _, rows in daily_items(task) for row in rows if row[0] == extended.AUTO_WEEKLY)
+        desk = SimpleNamespace(window=lambda: self.win, reset=QWidget(self.win), edited=lambda _: None,
+                               host_sky=lambda _: None, soften=lambda *_: None, sky=lambda *_: None,
+                               thrown=lambda: (), throw=lambda *_: None)
+        cards = self.show(Cards(desk, task, record[5], [], self.win))
+        body = cards.body
+        panel = body.findChild(Allocation)
+        self.assertEqual(panel.cost, '最多 180 精力')
+        self.assertIn('120 精力', panel.fields[0].name)
+        untouched = {k: v for k, v in task.config.items() if k not in (a, b, cp.WEEK_MODE_KEY)}
+        panel.fields[1].control.turn(1)
+        self.step(1)
+        self.assertEqual((task.config[a], task.config[b]), (1, 2))
+        panel.fields[0].control.turn(-1)
+        self.step(1)
+        self.assertIn('跳过', panel.fields[0].name)
+        self.assertEqual(panel.cost, '最多 120 精力')
+        self.assertEqual(extended.weekly_summary(task), '计划 2 次 · 最多 120 精力')
+        sheet = desk.sheet = Sheet(desk, body, Tile(body, *record[:6]), 0)
+        self.addCleanup(sheet.close_now)
+        self.step(1)
+        quick = sheet.findChild(Allocation)
+        self.assertEqual(quick.counts, (0, 2))
+        quick.fields[0].control.turn(3)
+        self.step(1)
+        self.assertEqual(quick.counts, (3, 0))
+        self.assertEqual((task.config[a], task.config[b]), (3, 0))
+        for mode in (cp.MODE_NONE, cp.MODE_ALL):
+            task.config[cp.WEEK_MODE_KEY] = mode
+            sheet.edited(cp.WEEK_MODE_KEY)
+            self.step(1)
+            visible = [f for f in sheet.fields if isinstance(f, Allocation)]
+            self.assertEqual(len(visible), int(mode == cp.MODE_ALL))
+            self.assertEqual((task.config[a], task.config[b]), (3, 0))
+        self.assertEqual(visible[0].counts, (3, 0))
+        self.assertEqual(untouched, {k: v for k, v in task.config.items() if k not in (a, b, cp.WEEK_MODE_KEY)})
+
+    def test_standalone_weekly_panel_never_presents_invalid_counts_as_spendable(self):
+        from PySide6.QtWidgets import QWidget
+        from src.daily_flow import consumption_plan as cp
+        from src.look.desk import Cards, common
+        from src.look.weekly import Allocation
+        from src.tasks.WeeklyReviewTask import WeeklyReviewTask
+
+        task = WeeklyReviewTask(executor=SimpleNamespace(scene=None), app=None)
+        task.load_config()
+        a, b = cp.WEEK_COUNT_KEYS.values()
+        task.config.update({cp.WEEK_MODE_KEY: cp.MODE_ALL, a: 0, b: 0})
+        desk = SimpleNamespace(window=lambda: self.win, reset=QWidget(self.win), edited=lambda _: None,
+                               host_sky=lambda _: None, soften=lambda *_: None, sky=lambda *_: None,
+                               thrown=lambda: (), throw=lambda *_: None)
+        cards = self.show(Cards(desk, task, common(task), [], self.win))
+        panel = cards.body.findChild(Allocation)
+        self.assertIn('跳过', panel.note)
+        self.assertEqual(panel.cost, '最多 0 精力')
+        task.config.update({a: 2, b: 2})
+        panel.refresh()
+        self.assertTrue(panel.problem)
+        self.assertEqual(panel.cost, '')
+        self.assertEqual((task.config[a], task.config[b]), (2, 2))
+        task.config.update({a: 1, b: 0, cp.WEEK_MODE_KEY: cp.MODE_COUNT,
+                            cp.WEEK_COUNT_PLAN_KEY: 'broken'})
+        panel.refresh()
+        self.assertTrue(panel.problem)
+        self.assertEqual(panel.cost, '')
+        self.assertNotIn(panel.key, task.config)
+
     def test_long_training_list_keeps_permission_and_last_row_reachable(self):
         from PySide6.QtWidgets import QWidget
         from src.daily_flow import consumption_plan as cp

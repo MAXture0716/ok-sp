@@ -538,9 +538,24 @@ class DailyPlanExecutorTests(TestCase):
                          (ModuleStatus.UNCERTAIN, 1, 2))
         self.assertFalse(result.returned_home)
 
+        self.assertIn('计划上限 90 精力，已核验结算 1 场，共 30 精力', result.note)
+        self.assertIn('各场领奖前精力依次为 150，另有 1 场未核实费用', result.note)
+
+    def test_duplicate_receipt_is_reported_only_once(self):
+        class RepeatedReceipt(PlanGame):
+            def execute(self, *args, receipt, **kwargs):
+                note = super().execute(*args, receipt=receipt, **kwargs)
+                receipt.later_rounds.append(receipt)
+                return note
+
+        _, _, _, result = self.play(RepeatedReceipt(150), entries=(('凶手的执意', 30),))
+        self.assertEqual((result.actions, result.verified_actions), (1, 1))
+        self.assertIn('已核验结算 1 场，共 30 精力，各场领奖前精力依次为 150。', result.note)
+
     def test_all_executor_distributes_actual_energy_across_groups(self):
         targets = ('资金筹集', '凶手的执意')
         module, game, seen, result = self.play(PlanGame(170), targets=targets)
+        self.assertIn('初始分配 150 精力，已核验结算 3 场，共 150 精力，各场领奖前精力依次为 170、110、80。', result.note)
         self.assertEqual(seen[0]['all_plan_targets'], targets)
         self.assertIs(seen[0]['potions'], module.potions)
         self.assertIsNone(seen[1]['potions'])
@@ -606,6 +621,7 @@ class DailyPlanSkipReturnTests(TestCase):
         self.assertFalse(result.returned_home)
         self.assertFalse(result.returned_menu)
         self.assertIn('未确认返回', result.note)
+        self.assertIn('已核验结算 2 场，共 60 精力', result.note)
         self.assertEqual(result.verified_actions, 2)  # 已核验的第一副本仍然计入
 
     def test_all_later_group_skip_verifies_world_return(self):

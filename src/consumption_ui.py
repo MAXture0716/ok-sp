@@ -129,7 +129,7 @@ def configure_weekly(task):
     # 新任务页只保留消耗方式和两个次数；试算仍留给旧设置页，别混进小卡片。
     counts = [*cp.WEEK_COUNT_KEYS.values()]
     task.config_type[cp.WEEK_MODE_KEY] = {
-        'type': 'drop_down', 'options': list(cp.MODES),
+        'type': 'drop_down', 'options': [cp.MODE_NONE, cp.MODE_COUNT, cp.MODE_ALL],
         'sub_configs': {cp.MODE_COUNT: counts, cp.MODE_ALL: counts},
     }
     for key in cp.WEEK_COUNT_KEYS.values():
@@ -138,7 +138,7 @@ def configure_weekly(task):
         'type': 'button', 'buttons': weekly_preview_buttons(task), 'hidden': True}
     if hasattr(task, 'config_description'):
         task.config_description.update({
-            cp.WEEK_MODE_KEY: f'每周最多 {cp.WEEKLY_MAX_COUNT} 次，两项合计不能超过；填 0 表示不打对应重案回顾副本。',
+            cp.WEEK_MODE_KEY: f'两关每周合计最多 {cp.WEEKLY_MAX_COUNT} 次，设 0 跳过。超出时自动调低另一关次数。',
             **{key: f'每场60精力；0=不打，两项合计最多{cp.WEEKLY_MAX_COUNT}次，仍受重案回顾次数与余额限制。'
                for key in cp.WEEK_COUNT_KEYS.values()},
         })
@@ -189,7 +189,8 @@ def create_inline_widget(form, key):
     """task_settings 的 ConfigForm 钩子：替换历练清单按钮为设置页内嵌行。"""
     if key in cp.WEEK_COUNT_KEYS.values():
         # 第一个次数控件创建时另一个尚未出现；等表单建完再挂合计上限保护。
-        QTimer.singleShot(0, lambda: install_weekly_total_guard(form))
+        # 若设置页已关闭，控件会跟随表单销毁，同时取消尚未执行的连接。
+        QTimer.singleShot(0, form, lambda: install_weekly_total_guard(form))
         return None
     if key != cp.EDIT_TRAIN_PLAN_KEY:
         return None
