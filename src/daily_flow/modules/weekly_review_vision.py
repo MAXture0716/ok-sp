@@ -17,7 +17,7 @@ PANEL_DESC_REGION = (530, 340, 1080, 405)
 PANEL_ROW_REGION = (560, 440, 960, 535)
 PANEL_BUTTONS_REGION = (560, 700, 1350, 820)
 PANEL_ENERGY_REGION = (1742, 34, 1841, 83)  # 面板右上角「106/240」
-WORLD_ENERGY_REGION = (1623, 34, 1722, 83)  # 大世界右上角「106/240」，与历练一致
+DETAIL_ENERGY_REGION = (1623, 34, 1722, 83)  # 难度详情页右上角「106/240」，与历练一致
 DIAG_REGION = (420, 160, 1500, 900)  # 确认后只用于把屏幕文字写进待核说明
 
 # 2026-12-22 20:48 实机扫描证实：光球会从画面左右边缘进出，旧范围会裁掉整颗球
@@ -511,11 +511,11 @@ def claim_panel_readings(task, frame, *, read=None):
     return energy, cap, cost
 
 
-def claim_world_energy(task, frame, *, read=None):
-    """领奖回到大世界后重读右上角当前精力；OCR 未读出返回 None。"""
+def claim_detail_energy(task, frame, *, read=None):
+    """领奖回到难度详情页后重读右上角当前精力；OCR 未读出返回 None。"""
     reader = _read if read is None else read
     try:
-        return _energy(reader(task, frame, WORLD_ENERGY_REGION), ())
+        return _energy(reader(task, frame, DETAIL_ENERGY_REGION), ())
     except RuntimeError:
         return None
 

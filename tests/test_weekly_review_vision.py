@@ -150,7 +150,7 @@ class VisionMonkeypatchSeamTests(unittest.TestCase):
         fake = SimpleNamespace(shape=(1080, 1920, 3))
 
         with patch.object(runner, '_read', return_value=[SimpleNamespace(text='88/240', x=.90, y=.055)]):
-            bal = runner._claim_world_energy(task, fake)
+            bal = runner._claim_detail_energy(task, fake)
         self.assertEqual((bal.amount, bal.cap), (88, 240))
 
         with patch.object(runner, '_read', return_value=_words('|领取奖励｜')):
@@ -230,9 +230,9 @@ class VisionPixelBehaviorAndSafetyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vision.claim_panel(task, panel_frame, read=raise_value)
 
-        self.assertIsNone(vision.claim_world_energy(task, panel_frame, read=raise_runtime))
+        self.assertIsNone(vision.claim_detail_energy(task, panel_frame, read=raise_runtime))
         with self.assertRaises(ValueError):
-            vision.claim_world_energy(task, panel_frame, read=raise_value)
+            vision.claim_detail_energy(task, panel_frame, read=raise_value)
 
 
 if __name__ == '__main__':
