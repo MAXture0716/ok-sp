@@ -129,7 +129,10 @@ class FakeAgentClient(WireClient):
         self.calls.append((cmd, dict(kwargs)))
         down = self.state['down']
         if cmd == 'ok_probe':
-            return self.probe(**kwargs)
+            return dict(self.probe(**kwargs), aim_watched=getattr(self, 'aim_watched', False))
+        if cmd == 'ok_aim_watch':
+            self.aim_watched = kwargs['enabled']
+            return {'ok': True, 'aim_watched': self.aim_watched}
         if cmd == 'ok_clear_stop':
             self.latched = False
             return {'ok': True}

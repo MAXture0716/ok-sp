@@ -719,6 +719,17 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
         self.assertFalse(record['walks'] or record['taps'] or record.get('sidesteps'))
         self.assertEqual(record['clicks'], ['training_enter'])
 
+    def test_sweep_stops_on_unknown_page_even_without_a_star(self):
+        state = {'current': None, 'settle': []}
+
+        def sweep(direction, guard, observe, **kw):
+            state['current'] = tr.Scene('unknown', reward_star_checked=True)
+            observe()
+            self.fail('continued sweeping after losing the field')
+
+        with self.assertRaisesRegex(RuntimeError, '画面不明'):
+            self._flow(reward_world=self._star(1200), state=state, sweep=sweep)
+
     def test_physical_mouse_motion_stops_star_navigation(self):
         from contextlib import nullcontext
         from src.daily_flow.player_input import PlayerInput

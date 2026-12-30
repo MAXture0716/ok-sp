@@ -248,13 +248,32 @@ def _vks_for(agent, key):
         return set()
 
 
+def _aim_watch(agent, enabled):
+    """仅在历练连续转向期间监听子会话内真实设备，模拟移动不算接管。"""
+    player = getattr(agent, '_ok_aim_player', None)
+    if enabled and player is None:
+        from src.daily_flow.player_input import PlayerInput
+        agent._ok_aim_player = PlayerInput().__enter__()
+    elif not enabled and player is not None:
+        agent._ok_aim_player = None
+        player.__exit__(None, None, None)
+
+
+def _aim_taken(agent):
+    player = getattr(agent, '_ok_aim_player', None)
+    return player is not None and player.touched
+
+
 def _manual_pressed(agent, extra=()):
+    if _aim_taken(agent):
+        return True
     return _pressed_vks() - set(getattr(agent, "_ok_owned_vk", set())) - set(extra)
 
 
 def _latch_if_unsafe(agent, result):
     down = set(result.get("down") or [])
-    if F10_VK in down or not result.get("exists") or not result.get("foreground"):
+    result['aim_watched'] = getattr(agent, '_ok_aim_player', None) is not None
+    if _aim_taken(agent) or F10_VK in down or not result.get("exists") or not result.get("foreground"):
         agent._ok_stop_latch = True
     result["safety_stop"] = bool(getattr(agent, "_ok_stop_latch", False))
 
@@ -949,6 +968,7 @@ def _install():
         try:
             return original_serve(self)
         finally:
+            _aim_watch(self, False)
             if getattr(self, "_ok_guard_state", None) is not None:
                 from src import child_session_guard as guard
                 guard.stop_startup_cleanup(self)
@@ -970,7 +990,11 @@ def _install():
             if edition is None and hwnd is None:
                 return _launcher_control(invoke=True), None
             return _launcher_control(invoke=True, expected_edition=edition, expected_hwnd=hwnd), None
+        if cmd == "ok_aim_watch":
+            _aim_watch(self, req.get("enabled") is True)
+            return {"ok": True, "aim_watched": getattr(self, "_ok_aim_player", None) is not None}, None
         if cmd == "ok_clear_stop":
+            _aim_watch(self, False)
             # Only a fresh task may clear the latch. If a manual key or F10 is
             # still down, the very next probe/input re-latches it.
             self._ok_stop_latch = False

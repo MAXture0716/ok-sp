@@ -1547,6 +1547,8 @@ class KnownTextTests(unittest.TestCase):
             self.assertIn('手动', known_cause(text).action)
         visited = '手动走到奖励处领取，或放弃本场奖励'
         for text in (
+            '子会话历练连续对中鼠标回中失败，已停止转动',
+            '子会话历练连续转向线程未按时停止，已停止输入',
             '历练连续对中循环参数无效',
             '历练连续对中鼠标回中失败，已停止转动',
             '历练连续转向线程未按时停止，已停止输入',
@@ -1557,7 +1559,8 @@ class KnownTextTests(unittest.TestCase):
                 cause = known_cause(text)
                 self.assertIsNotNone(cause)
                 self.assertEqual((cause.kind, cause.reason), (Kind.STOPPED, text))
-        for text in ('历练连续对中起点被遮挡，未调整视角', '历练连续对中鼠标未到起点，未调整视角'):
+        for text in ('子会话历练连续对中起点被遮挡，未调整视角', '子会话历练连续对中鼠标未到起点，未调整视角',
+                     '历练连续对中起点被遮挡，未调整视角', '历练连续对中鼠标未到起点，未调整视角'):
             with self.subTest(text):
                 cause = known_cause(text)
                 self.assertIsNotNone(cause)

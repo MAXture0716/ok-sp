@@ -14,7 +14,51 @@ from src import child_session_runtime as rt
 from tests.child_agent_fakes import FakeAgentClient, WireClient
 
 
+@unittest.skipUnless(importlib.util.find_spec("ok"), "需要 ok-script")
 class TrainingTurnTests(unittest.TestCase):
+    def test_agent_latches_real_motion_only_while_watching(self):
+        from src import child_session_agent as agent
+        player = Mock(touched=False)
+        context = Mock()
+        context.__enter__ = Mock(return_value=player)
+        player.__exit__ = Mock()
+        owner = SimpleNamespace()
+        with patch('src.daily_flow.player_input.PlayerInput', return_value=context):
+            agent._aim_watch(owner, True)
+            result = dict(exists=True, foreground=True)
+            agent._latch_if_unsafe(owner, result)
+            self.assertFalse(result['safety_stop'])
+            player.touched = True
+            agent._latch_if_unsafe(owner, result)
+            self.assertTrue(result['safety_stop'])
+            self.assertTrue(agent._manual_pressed(owner))
+            agent._aim_watch(owner, False)
+            player.__exit__.assert_called_once()
+            self.assertFalse(agent._aim_taken(owner))
+
+    def test_stop_during_probe_suppresses_move_and_acceleration_uses_real_cursor(self):
+        for stop in (True, False):
+            adapter, client, _ = make_adapter()
+            with self.subTest(stop=stop), patch.object(rt, '_f10_pressed', return_value=False):
+                driver = adapter.foreground_input()
+                def cycle(*, stop_event, send_step, **kwargs):
+                    probe = driver._probe
+                    def sample(*args):
+                        reply = probe(*args)
+                        if stop:
+                            stop_event.set()
+                        elif 'move_relative' in client.names() and not args:
+                            reply['cursor_client'] = [driver.size[0] - 1, 300]
+                        return reply
+                    with patch.object(driver, '_probe', side_effect=sample):
+                        send_step(1)
+                with patch.object(rt, 'training_aim_cycle', side_effect=cycle):
+                    driver.training_aim_sweep('right', lambda: None, lambda: None, max_seconds=1.)
+                self.assertEqual(client.names().count('move_relative'), int(not stop))
+                self.assertEqual(client.names().count('move'), 1 if stop else 2)
+                self.assertFalse(client.aim_watched)
+
+
     def test_training_aim_worker_inherits_task_context(self):
         from contextvars import ContextVar
         from threading import current_thread
