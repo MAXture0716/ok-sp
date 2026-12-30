@@ -1,5 +1,5 @@
-"""结算页右上角的空闲行程读数。只读余额，不判定扣减或到账。"""
-import re
+"""读取空闲行程和精力的余额与上限，不判定扣减或到账。"""
+from src.daily_observation import Balance, parse_balance  # noqa: F401  各玩法从这里取
 
 
 def read_idle_balance(frame, task):
@@ -8,5 +8,4 @@ def read_idle_balance(frame, task):
     if not answers or len(answers) != 1:
         return None
     text, score = answers[0]
-    match = re.fullmatch(r'([0-9]{1,3})/300', text.strip())
-    return int(match[1]) if match and score >= .90 and int(match[1]) <= 300 else None
+    return parse_balance(text) if score >= .90 else None

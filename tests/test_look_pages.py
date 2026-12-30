@@ -104,6 +104,23 @@ class PageTests(SettingsCase):
         self.assertFalse(self.folds())
         self.assertFalse(self.form().config_widget_by_key['第0组第0项'].isHidden())
 
+    def test_log_page_only_offers_export_and_diagnosis(self):
+        from ok.ui.qt.kit import Button
+        from ok.ui.qt.shell.log_page import LogPage
+        from src.look import shell
+        log = self.show(LogPage(Path(self.enterContext(TemporaryDirectory())) / '日志'))
+        if not vars(log).get('dressed'):
+            shell.logs(log)
+        seen = lambda: [b.text() for b in log.findChildren(Button) if not b.isHidden() and b is not log.tail_button]
+        extra = log.level_combo, log.filter_edit, log.pause_button, log.clear_button, log.status_label
+        self.assertEqual(seen(), [log.export_button.text(), '诊断'])
+        self.assertTrue(all(w.isHidden() for w in extra))
+        log.append_lines(['一行'])
+        self.assertFalse(log.view.document().isEmpty())     # 藏起来的筛选不会把日志也筛没
+        self.rollback()
+        self.assertFalse(any(w.isHidden() for w in extra))
+        self.assertNotIn('诊断', seen())
+
     def test_log_can_still_be_used_while_fading(self):
         from ok.ui.qt.shell.log_page import LogPage
         from PySide6.QtCore import Qt
@@ -147,7 +164,7 @@ class PageTests(SettingsCase):
         label = QLabel('第一项', right)
         label.setGeometry(right.rect().adjusted(0, 132, 0, 0))
         label.show()
-        desk = SimpleNamespace(right=right, sky=lambda *_: None, slide=Desk.slide, bands=lambda: [QRectF(label.rect())])
+        desk = SimpleNamespace(right=right, tabs=label, sky=lambda *_: None, slide=Desk.slide, bands=lambda: [QRectF(label.rect())])
         stage = desk.stage = Stage(desk)
 
         def change(text):
@@ -173,17 +190,23 @@ class PageTests(SettingsCase):
 
     def test_cards_and_sheet_keep_the_control_and_reverse(self):
         from PySide6.QtWidgets import QWidget
+        from src.look.board import Tile
         from src.look.desk import Cards, Sheet
         task = SimpleNamespace(config={'展开': False, '次数': 1, '下一项': True}, config_description={},
                                config_type={'展开': {'sub_configs': {True: ['次数']}}})
         task.default_config = dict(task.config)
         keys = ['展开', '下一项']
         desk = SimpleNamespace(window=lambda: self.win, reset=QWidget(self.win), edited=lambda _: None,
-                               host_sky=lambda _: None, soften=lambda *_: None)
-        cards = self.show(Cards(desk, task, keys, [('选项', 'gear', keys, '')], self.win))
+                               host_sky=lambda _: None, soften=lambda *_: None, sky=lambda *_: None,
+                               thrown=lambda: (), throw=lambda *_: None)
+        cards = self.show(Cards(desk, task, keys, [], self.win))
         for body in (cards.body, None):
             if body is None:
-                body = desk.sheet = Sheet(desk, cards.body, cards.body.tiles[0], 0)
+                tile = Tile(cards.body, '选项', '选项', 'gear', '', keys, keys)
+                tile.w = 236
+                tile.x.jump(30)
+                tile.y.jump(200)
+                body = desk.sheet = Sheet(desk, cards.body, tile, 0)
                 self.addCleanup(body.close_now)
                 self.step(1)
             first, last = body.fields
@@ -220,6 +243,76 @@ class PageTests(SettingsCase):
         pages.added(SimpleNamespace(_pages={'ok_sp_axis': lazy}))   # 还没搭时不能出错，出错整个新界面都会退回去
         self.assertFalse(lazy.is_built())
         self.assertIn('refresh', vars(lazy.page()))
+
+    def test_axis_action_names_and_help(self):
+        from src import axis_page
+        store = axis_page.data.Store(Path(self.enterContext(TemporaryDirectory())) / '轴')
+        store.save(axis_page.data.parse('队伍: 灰姑娘\n1 奇袭, 长按技能 1秒, 长按普攻 1秒'))
+        page = self.show(axis_page.build_page(store))
+        page.help_button.click()
+        self.assertIn('奇袭技', page.help_text.text())
+        self.assertIn('用奇袭技或等待', page.help_text.text())
+        board = page.boards['loop']
+        for i, name in enumerate(('奇袭技', '技能长按', '蓄力')):
+            board.selected = i
+            page.pick('loop')
+            self.assertIn(name, page.detail_name.text())
+        board.mouseMoveEvent(SimpleNamespace(position=lambda: board.cell(2).center()))
+        self.assertEqual(board.toolTip(), '按住左键，松开打出重击')
+
+    def test_axis_hold_pair_and_hundredths(self):
+        from src import axis_page
+        store = axis_page.data.Store(Path(self.enterContext(TemporaryDirectory())) / '轴')
+        store.save(axis_page.data.parse('队伍: 灰姑娘\n1 普攻 0.12秒'))
+        page = self.show(axis_page.build_page(store))
+        for kind in ('hold', 'wait', 'release'):
+            page.palette_tiles.picked.emit(page.palette_tiles.steps.index(axis_page.make(kind)))
+            if kind == 'hold':
+                self.assertIn('结束前', page.status.text())
+            if kind == 'wait':
+                page.seconds.setValue(.07)
+                page.seconds.plus_button.click()
+                self.assertEqual(page.seconds.value(), .12)
+        self.assertEqual(store.load(page.axis.name).loop[-2].seconds, .12)
+        self.assertIn('可以用了', page.status.text())
+
+    def test_axis_note_moves_with_its_tile_and_is_plain_text(self):
+        from PySide6.QtWidgets import QScrollArea
+        from src import axis_page
+        from src.look import pages
+        store = axis_page.data.Store(Path(self.enterContext(TemporaryDirectory())) / '轴')
+        store.save(axis_page.data.parse('队伍: 灰姑娘, 汀思黎\n1 技能'))
+        toast = self.enterContext(patch('ok.ui.qt.kit.show_toast'))
+        page = self.show(axis_page.build_page(store))
+        pages.added(SimpleNamespace(_pages={'打轴': page}))
+        for kind, slot in (('ambush', 2), ('finish', 0)):
+            page.palette_tiles.picked.emit(page.palette_tiles.steps.index(axis_page.make(kind, slot)))
+            self.step(1)
+            self.assertEqual(page.step().kind, kind)
+            self.assertEqual(page.note.text(), '')
+            page.note.insert('<b>等一下</b>' if slot else '红圈')
+            self.assertEqual(store.load(page.axis.name).loop[-1].note, page.note.text())
+        page.left_button.click()
+        self.step(1)
+        self.assertEqual(page.step().note, '红圈')
+        board = page.boards['loop']
+        board.selected = 3
+        page.pick('loop')
+        self.step(1)
+        self.assertEqual(page.note.text(), '<b>等一下</b>')
+        board.mouseMoveEvent(SimpleNamespace(position=lambda: board.cell(3).center()))
+        self.assertIn('&lt;b&gt;等一下&lt;/b&gt;', board.toolTip())
+        page.note.insert('字'*21)
+        toast.assert_called_once()
+        self.assertEqual(page.note.text(), '<b>等一下</b>')
+        page.note.selectAll()
+        page.note.backspace()
+        self.assertEqual(store.load(page.axis.name).loop[-1].note, '')
+        page.setFixedWidth(680)
+        page.add(axis_page.make('hold_skill'))
+        self.step(1)
+        area = page.findChild(QScrollArea)
+        self.assertLessEqual(area.widget().width(), area.viewport().width())
 
     def test_axis_moves_the_drawn_cells_and_restores_the_delete_button(self):
         from src import axis_page
@@ -269,10 +362,10 @@ class PageTests(SettingsCase):
         page.populate(tuple(workshop.Plugin(str(i), f'作品{i}', '', '工具', '1.0.0') for i in range(12)), '目录')
         self.step(1)
         page.next.click()
-        self.assertEqual(page.offset, 10)
+        self.assertEqual(page.offset, 12)
         self.assertEqual(len(self.fading()), 2)
         self.step(1)
-        page.sort.setCurrentIndex(1)
+        page.sort._choose(1)
         self.assertEqual(page.offset, 0)
         self.assertEqual(len(self.fading()), 2)
         self.step(1)

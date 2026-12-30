@@ -82,7 +82,8 @@ def pinned_clock():
             return real_datetime(2026, 12, 21, 8, 0, 0, tzinfo=tz)
 
     stack = ExitStack()
-    stack.enter_context(patch('src.daily_flow.journal.time.time_ns', return_value=1766275200123456789))
+    clock = stack.enter_context(patch('src.daily_flow.journal.time', wraps=time))
+    clock.time_ns.return_value = 1766275200123456789
     stack.enter_context(patch('src.daily_flow.journal.datetime', FixedDatetime))
     return stack
 
@@ -119,6 +120,22 @@ class Fixture(unittest.TestCase):
         self.dir.mkdir()
         self.journal = ActionJournal(self.dir / 'daily-pending.json', self.dir / 'estate-pending.txt')
         self.leases = WindowLeaseManager()
+
+    def isolate_preview(self):
+        from src import log_overlay
+        # 只测待核验入口。日志小窗会启动常驻快捷键线程，自动连接会订阅窗口变化。
+        widget = log_overlay._widget
+        self.addCleanup(lambda: self.assertIs(log_overlay._widget, widget))
+        self.enterContext(patch.object(log_overlay, 'install'))
+        self.enterContext(patch('src.axis_overlay.install'))
+        try:
+            import src.windows as windows
+        except ImportError:
+            from types import ModuleType
+            windows = sys.modules['src.windows'] = ModuleType('src.windows')
+            self.addCleanup(sys.modules.pop, 'src.windows', None)
+        self.enterContext(patch.object(windows, 'install_game_start', create=True))
+        self.enterContext(patch.object(windows, 'install_auto_connect', create=True))
 
     def write(self, name, payload):
         data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False,
@@ -414,6 +431,26 @@ class ArchiveTests(Fixture):
         self.assertEqual(self.tree(), before)
         self.archive(self.record(DAILY))  # 租约释放后可以归档，且归档本身会释放租约
         self.leases.acquire().release()
+
+    def test_disk_full_flushing_copy_result_or_guard_keeps_the_original(self):
+        import errno
+        original = self.write('daily-pending-coffee.json', coffee_record())
+        record = self.record(COFFEE)
+        flush = os.fsync
+        for step in (1, 2, 3):
+            writes = []
+
+            def full(fd):
+                writes.append(fd)
+                if len(writes) == step:
+                    raise OSError(errno.ENOSPC, '磁盘空间不足')
+                flush(fd)
+
+            with self.subTest(step=step), patch.object(os, 'fsync', full), patch('src.daily_flow.journal._fsync_dir'):
+                with self.assertRaises(PendingArchiveError):
+                    self.archive(record)
+                self.assertEqual((self.dir / record.file_name).read_bytes(), original)
+                self.assertTrue(self.journal.for_module('street').has_pending())
 
     def test_result_write_failure_keeps_record_in_place(self):
         self.write_all()
@@ -948,6 +985,17 @@ class CrashSafetyTests(Fixture):
         self.assertEqual(sorted(r.kind for r in list_pending_records(self.restarted())),
                          sorted([DAILY, COFFEE, VINE_SHOP, LEGACY_ESTATE]))
 
+    def test_deeply_nested_archive_files_remain_visible_and_block(self):
+        for tag in ('archiving', 'blocked'):
+            name = f'daily-pending-{tag}-1.json'
+            self.write(name, b'[' * 10000 + b']' * 10000)
+            with self.subTest(tag=tag):
+                record, = list_pending_records(self.journal)
+                self.assertFalse(record.archivable)
+                self.assertIn('维护者', record.refusal)
+                self.assertIn(name, self.journal.pending_message())
+            (self.dir / name).unlink()
+
     def test_partial_guard_file_blocks(self):
         (self.dir / 'daily-pending-archiving-20261220-000000-000000001.json').write_bytes(b'{"kind": "archive_gu')
         journal = self.restarted()
@@ -1126,6 +1174,16 @@ class CollisionReviewTests(Fixture):
         journal = CrashSafetyTests.restarted(self)
         self.assertTrue(journal.has_pending())
         self.assertTrue(journal.coffee_reward().has_pending())  # 只由原位记录按平时规则阻止
+
+    @unittest.skipUnless(os.name == 'nt', '核对 Windows 改名时的同名保护')
+    def test_guard_without_hard_links_does_not_replace_a_competing_file(self):
+        from src.daily_flow import journal
+        tmp, final = self.dir / 'guard.tmp', self.dir / 'guard.json'
+        tmp.write_bytes(b'new')
+        final.write_bytes(b'old')
+        with patch.object(os, 'link', side_effect=OSError), patch.object(Path, 'exists', return_value=False):
+            self.assertFalse(journal._publish_exclusive(tmp, final))
+        self.assertEqual(final.read_bytes(), b'old')
 
     def test_guard_publish_never_overwrites_a_name_taken_in_the_window(self):
         # 检查之后、发布之前，标记的正式名被别人占用：不能覆盖。
@@ -1461,6 +1519,8 @@ class ReviewFaultTests(Fixture):
             self.archive(self.record(COFFEE))
         self.assertFalse(self.restarted().has_pending())
         archive_dir = self.dir / ARCHIVE_DIR_NAME
+        (archive_dir / 'broken.result.json').write_bytes(b'[' * 10000 + b']' * 10000)
+        self.assertFalse(self.restarted().has_pending())
         real_scandir = os.scandir
 
         def scandir(path='.'):
@@ -1710,16 +1770,7 @@ class PendingRecordsOffscreenTests(Fixture):
         # 其他测试可能重新导入过 src.overview：始终使用 preview 实际引用的那份模块。
         used = preview.attach_pending_entry.__globals__
         real = used['list_pending_records']
-        # on_show_main_window 还会按需导入 src.windows（#87 启动游戏与 WGC 自动连接），它在模块顶层导入
-        # win32process 等 Windows 专用库。只有在本机导入不了时才换成空壳，Windows 上照常走真实模块。
-        try:
-            import src.windows  # noqa: F401
-        except ImportError:
-            stub = ModuleType('src.windows')
-            stub.install_game_start = lambda app: None
-            stub.install_auto_connect = lambda: None
-            sys.modules['src.windows'] = stub  # 只放这一项，结束时只移走它，不动测试期间导入的其他模块
-            self.addCleanup(sys.modules.pop, 'src.windows', None)
+        self.isolate_preview()
         with patch.dict(used, {'list_pending_records': lambda journal=None: real(journal or self.journal)}):
             window = QWidget()
             self.addCleanup(window.deleteLater)
@@ -1870,6 +1921,19 @@ class PendingRecordsOffscreenTests(Fixture):
         self.assertEqual([r.kind for r in dialog.records], [DAILY, VINE_SHOP, LEGACY_ESTATE])
         for name in ('daily-pending.json', 'daily-pending-vine-shop.json', 'estate-pending.txt'):
             self.assertEqual((self.dir / name).read_bytes(), files[name])
+
+    def test_corrupt_records_give_a_way_to_get_help(self):
+        dialog = self.dialog()
+        for name, content in (('daily-pending-mail.json', b'{'), ('estate-pending.txt', b'?'),
+                              ('daily-pending.json', b' ' * 65537)):
+            with self.subTest(name=name):
+                self.write(name, content)
+                dialog.refresh()
+                dialog.select_record(name)
+                self.assertFalse(dialog.archive_button.isEnabled())
+                self.assertIn('维护者', dialog.detail.text())
+                self.assertNotIn('能确认结果后再归档', dialog.detail.text())
+            (self.dir / name).unlink()
 
     def test_refusals_show_reason_and_keep_record(self):
         self.write('daily-pending.json', b'{broken')
@@ -2214,6 +2278,22 @@ class ReceiptRuleTests(Fixture):
         restarted.confirm(token, evidence='同一笔只读回执')
         self.assertFalse(restarted.has_pending())
 
+    def test_matching_token_in_a_broken_record_cannot_unlock_after_restart(self):
+        token = self.begin()
+        data = self.write('daily-pending.json', {'token': token})
+        restarted = ActionJournal(self.journal.path, self.journal.legacy_path)
+        with self.assertRaises(PendingOperationError):
+            restarted.confirm(token, '同页读回')
+        self.assertEqual(self.journal.path.read_bytes(), data)
+
+    def test_missing_receipt_cannot_be_converted_to_text_and_unlock(self):
+        token = self.begin()
+        before = self.tree()
+        for evidence in (None, False, 0, '  '):
+            with self.subTest(evidence=evidence), self.assertRaises(PendingOperationError):
+                self.journal.confirm(token, evidence)
+            self.assertEqual(self.tree(), before)
+
     def test_scoped_records_block_only_their_scope(self):
         self.journal.coffee_reward().begin(ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim', '行程',
                                                       mutating=True))
@@ -2405,6 +2485,7 @@ class RecoveryOffscreenTests(Fixture):
         self.buttons(prompt)['我已核对，归档此笔'].click()
         self.settle()
         self.assertFalse(seen.get('box'))  # 不对换过的那一笔弹确认
+        self.assertIsNone(self.overview()._manager.selected())
         self.assertEqual((self.dir / 'daily-pending-coffee.json').read_bytes(), data)
         self.assertFalse(self.archived())
         self.assertIn('已变化', self.prompt_text(prompt))
@@ -2560,6 +2641,8 @@ class RecoveryOffscreenTests(Fixture):
             manager = self.overview()._manager
             self.assertIsNone(manager.selected())
             self.assertFalse(manager.archive_button.isEnabled())
+            manager.select_record('daily-pending-coffee.json')
+            self.assertIn('解除文件占用后刷新', manager.detail.text())
         self.assertEqual(self.tree(), before)
         # 能读但格式不对的记录仍按报错所指那一笔显示，只是不能归档。
         self.write('daily-pending-coffee.json', b'{broken')
@@ -2567,6 +2650,21 @@ class RecoveryOffscreenTests(Fixture):
         self.assertEqual(prompt.target.kind, COFFEE)
         self.assertFalse(self.buttons(prompt)['我已核对，归档此笔'].isEnabled())
         self.assertIn('查看详情', self.buttons(prompt))
+
+    def test_same_name_replacement_requires_a_new_selection(self):
+        name = 'daily-pending-coffee.json'
+        self.write(name, coffee_record())
+        prompt = self.prompt(self.message(self.journal.coffee_reward()))
+        manager = prompt.view_details()
+        self.assertEqual(manager.selected(), prompt.target)
+        data = self.write(name, dict(coffee_record(), token='coffee:coffee_reward:99'))
+        manager.refresh()
+        self.assertIsNone(manager.selected())
+        prompt.view_details()
+        self.assertIsNone(manager.selected())
+        self.assertIn('变化', manager.detail.text())
+        self.assertFalse(manager.archive_button.isEnabled())
+        self.assertEqual(self.tree(), {name: data})
 
     def test_manager_keeps_selection_by_name_and_never_preselects(self):
         self.write('daily-pending-coffee.json', coffee_record())
@@ -2742,6 +2840,8 @@ class RecoveryOffscreenTests(Fixture):
         prompt = self.prompt(self.message(self.journal))
         self.assertFalse(self.buttons(prompt)['我已核对，归档此笔'].isEnabled())
         self.assertIn('不能归档', self.prompt_text(prompt))
+        self.assertIn('维护者', self.prompt_text(prompt))
+        self.assertNotIn('能确认结果后再归档', self.prompt_text(prompt))
         self.assertTrue(self.buttons(prompt)['查看详情'].isEnabled())
         self.assertEqual(self.tree(), before)
 
@@ -2846,6 +2946,43 @@ class RecoveryOffscreenTests(Fixture):
 
     def new_estate_record(self):
         self.write('estate-pending.txt', '2026-12-18 08:30:00 可获得奖励'.encode('utf8'))
+
+    def test_auto_review_waits_without_a_notice_but_stays_on_the_page(self):
+        from datetime import datetime, timezone
+        from src.daily_flow import free_claim
+        watch = self.watch()
+        page = watch.page = self.overview().PendingPage(self.journal, self.leases)
+        self.addCleanup(page.deleteLater)
+        with patch.object(free_claim, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 19, 13, tzinfo=timezone.utc)
+            effect = '邮件领取全部，游戏日 cn:2026-12-19，账号 ' + 'a'*24
+            self.write('daily-pending-mail.json', daily_record(expected_page='reward_mail', expected_effect=effect))
+            self.assertIsNone(watch.check())
+            self.assertIn('邮件', page.records_text())
+            self.write('daily-pending-coffee.json', coffee_record())
+            text = shown_text(watch.check())
+            self.assertIn('咖啡', text)
+            self.assertNotIn('邮件', text)
+            clock.now.return_value = datetime(2026, 12, 20, 13, tzinfo=timezone.utc)
+            self.assertIn('邮件', shown_text(watch.check()))
+
+    def test_notice_gets_out_of_the_way_when_a_run_starts(self):
+        watch = self.watch()
+        self.new_estate_record()
+        notice = watch.check()
+        with self.leases.acquire():
+            watch.check()
+            self.assertFalse(notice.isVisible())
+
+    def test_notice_explains_the_check_and_closes_after_archiving(self):
+        watch = self.watch()
+        self.journal.for_module('estate').begin_estate('当前可领取')
+        notice = watch.check()
+        for text in ('城中动向', '冷却', '不会丢'):
+            self.assertIn(text, shown_text(notice))
+        self.archive(self.record('estate'))
+        watch.check()
+        self.assertFalse(notice.isVisible())
 
     def test_no_reminder_over_the_open_detail_window(self):
         watch = self.watch()
@@ -2995,6 +3132,10 @@ class RecoveryOffscreenTests(Fixture):
         self.assertNotIn(self.tmp.name, view.toPlainText())
         manager = view.open_pending_manager(self.journal, self.leases, 'daily-pending.json')
         self.assertEqual(manager.selected().kind, DAILY)
+        self.write('daily-pending.json', daily_record(token='mail:mail-1:2'))
+        manager = view.open_pending_manager(self.journal, self.leases, 'daily-pending.json')
+        self.assertIsNone(manager.selected())
+        self.assertFalse(manager.archive_button.isEnabled())
 
     @unittest.skipUnless(importlib.util.find_spec('ok'), '需要 ok-script 才能导入 src.preview')
     def test_preview_installs_page_and_prompts_on_blocked_task_notification(self):
@@ -3009,14 +3150,7 @@ class RecoveryOffscreenTests(Fixture):
                 sys.modules.pop('src.preview', None)
                 from src import preview
             sys.modules.pop('src.preview', None)
-        try:
-            import src.windows  # noqa: F401
-        except ImportError:
-            stub = ModuleType('src.windows')
-            stub.install_game_start = lambda app: None
-            stub.install_auto_connect = lambda: None
-            sys.modules['src.windows'] = stub
-            self.addCleanup(sys.modules.pop, 'src.windows', None)
+        self.isolate_preview()
         from ok.core.events import communicate
         used = preview.attach_pending_entry.__globals__
         real = _journal_module.list_pending_records
@@ -3042,7 +3176,7 @@ class RecoveryOffscreenTests(Fixture):
                 self.addCleanup(communicate.notification.disconnect, app._on_notification)
             self.assertEqual([(text, icon) for _w, icon, text, _s in window.pages],
                              [('待核验记录', 'alert'), ('打轴', 'timer'),
-                              ('抽卡总结', 'layers'), ('路线编辑', 'globe')])
+                              ('抽卡总结', 'layers')])
             page = window.pages[0][0]
             self.assertIn('1 笔', page.summary.text())
             # 其他测试可能重新导入过 src.overview：用 preview 实际引用的那份模块。

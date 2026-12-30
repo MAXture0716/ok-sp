@@ -1,21 +1,23 @@
 """实时辅助：开着就一直看画面，出现战斗、剧情或地图上点开的地点才动手，结束后继续等。
 
-玩家动键盘或鼠标就让开，松手约一秒后再接手。只在游戏窗口位于前台时工作；F10 停止全部实时辅助。"""
-from time import monotonic
+玩家动键盘或鼠标就让开，松手约一秒后再接手。只在游戏窗口位于前台时工作；按 F10 停止全部实时辅助。"""
+from contextlib import contextmanager
 
 from ok import TriggerTask
 from ok.ui.qt.kit import icon
 
 from src import task_settings
-from src.daily_flow import battle_mode, mode_prompt
+from src.daily_flow.reconnect import monotonic
+from src.daily_flow import battle_mode, mode_prompt, reconnect
 from src.daily_flow.actions import LeaseBusy, acquire_window_lease, check_task_runtime
+from src.daily_flow.failure import HELD_ADVICE, HELD_INPUT
 from src.daily_flow.journal import ActionJournal, PendingOperationError
 from src.daily_flow.modules import combat, fight_icon, map_travel, qte, story
 from src.daily_flow.player_input import PlayerInput, f10_down, last_input_tick, player_idle
 from src.daily_flow.window_retry import INTERRUPTIONS, RetryExhausted, WindowTemporarilyBlocked
 from src.start_queue import onetime_active
 from src.tasks.AxisTask import AxisAssist
-from src.tasks.BaseSPTask import BaseSPTask
+from src.tasks.BaseSPTask import BaseSPTask, background_clicks
 from src.tasks.CombatTask import CombatTask
 from src.tasks.StoryTask import NUDGE, StoryTask
 
@@ -39,6 +41,7 @@ class Assist(TriggerTask):
     rebind = True  # 每次接手都重新核对游戏窗口（约 0.1 秒）；False 时只在第一次和出错后核对
     _bound = False
     _hits = 0
+    _reported_keys = ''
 
     def on_foreground(self):
         import win32gui
@@ -46,7 +49,7 @@ class Assist(TriggerTask):
         return bool(window and window.hwnd) and win32gui.GetForegroundWindow() == window.hwnd
 
     def wants_background(self):
-        return False
+        return background_clicks(self)
 
     def can_run_window(self):
         if not self.wants_background():
@@ -63,14 +66,16 @@ class Assist(TriggerTask):
 
     def picture(self):
         from src.resolution import normalize_frame, unsupported_reason
+        from src.windows import fix_live_size, live_size_fine
         frame = self.frame
         if frame is None:
+            live_size_fine()
             return None
         if unsupported_reason(frame.shape[:2][::-1]):
-            from src.windows import fix_live_size
             self._bound = False  # 窗口尺寸变了，接手前重新核对
-            fix_live_size()
+            fix_live_size(frame, self)
             return None
+        live_size_fine()
         frame = normalize_frame(frame)
         self.executor.feature_set.check_size(frame)
         return frame
@@ -85,7 +90,7 @@ class Assist(TriggerTask):
             self.info_set('状态', '已按 F10 停止实时辅助')
             return False
         frame = self.picture()
-        if frame is not None and qte.unfinished(frame):  # 没按完的 QTE 留给玩家，消失前不接手
+        if frame is not None and (reconnect.is_reconnecting(frame, self) or qte.unfinished(frame)):  # 没按完的 QTE 留给玩家，消失前不接手
             self._hits = 0
             return False
         self._hits = self._hits + 1 if frame is not None and self.seen(frame) else 0
@@ -103,9 +108,12 @@ class Assist(TriggerTask):
                 self._bound = True
                 try:
                     result = self.engage(native, lease)
+                    self._reported_keys = ''
                     if result:
                         self.info_set('状态', result)
                 finally:
+                    if getattr(native, 'keys_cleared', False):
+                        self._reported_keys = ''
                     if hasattr(native, 'on_destroy'):
                         native.on_destroy()
                     else:
@@ -119,8 +127,15 @@ class Assist(TriggerTask):
                 self.info_set('状态', '已按 F10 停止实时辅助')
             elif (isinstance(error, (LeaseBusy, WindowTemporarilyBlocked, RetryExhausted))
                   or any(w in str(error) for w in YIELD)):
-                self.info_set('状态', f'先让开：{error}')
-            elif not self.wait_for_player(error):
+                notice = f'先让开：{error}'
+                if held := HELD_INPUT.match(str(error)):
+                    notice += HELD_ADVICE
+                    if held['keys'] == self._reported_keys:
+                        self.info['状态'] = notice  # 恢复被「接手」覆盖的状态，不重复写日志
+                        return True
+                    self._reported_keys = held['keys']
+                self.info_set('状态', notice)
+            elif isinstance(error, reconnect.NetworkTimeout) or not self.wait_for_player(error):
                 raise  # 框架会关掉这一项的开关并报告
         return True
 
@@ -156,7 +171,7 @@ class CombatAssist(FightAssist, CombatTask):
         self.name = '自动战斗（常驻）'
         self.description = '开着时，看到战斗就自动打，打完继续等。你持续操作（按住、连按或转视角）就让开，误碰一两下不停；松手约一秒后接着打。'
         self.instructions = ('副本、剧情和街头揭发后的战斗都认；观察路人和按「揭发」仍由你来。'
-                             '没看到简化模式会提醒，默认打完回到大世界后去设置里打开。长按 F10 停止。'
+                             '没看到简化模式会提醒，默认打完回到大世界后去设置里打开。按 F10 停止。'
                              '开启「优先后台输入（PostMessage，实验）」后可在游戏失焦时后台出招。')
         self.default_config[BG_INPUT] = False
         self.default_config[AUTO_SIMPLE] = True
@@ -175,7 +190,7 @@ class CombatAssist(FightAssist, CombatTask):
             tips=combat.TIPS)
 
     def wants_background(self):
-        return bool(getattr(self, 'config', {}).get(BG_INPUT, False))
+        return super().wants_background() or bool(getattr(self, 'config', {}).get(BG_INPUT, False))
 
     def disable(self):
         self._pending_mode = None
@@ -243,7 +258,7 @@ class CombatAssist(FightAssist, CombatTask):
         self.info_set('状态', '看到战斗，接手')
         bg = bool(getattr(native, 'is_background', False))
         self._fight_window = native.identity
-        with PlayerInput() as raw_player:
+        with PlayerInput(foreground_target=native.target if bg else None) as raw_player:
             player = _ForegroundPlayer(raw_player, self.on_foreground) if bg else raw_player
             try:
                 result = combat.run_combat(self, native, lease, journal, lost_after=FIGHT_LOST, untimed=True,
@@ -285,7 +300,7 @@ class CombatAssist(FightAssist, CombatTask):
             except _Changed:
                 return
             except RuntimeError as error:
-                if (isinstance(error, (PendingOperationError, WindowTemporarilyBlocked))
+                if (isinstance(error, (PendingOperationError, WindowTemporarilyBlocked, reconnect.NetworkTimeout))
                         or '释放' in str(error) or 'F10' in str(error) or any(w in str(error) for w in YIELD)):
                     raise
                 self._mode_failed = True
@@ -360,7 +375,9 @@ class StoryAssist(Assist, StoryTask):
 
     def engage(self, native, lease):
         self._skips, self._control_since = self._skips or 0, None
-        with PlayerInput() as player:
+        bg = getattr(native, 'is_background', False) is True
+        with PlayerInput(foreground_target=native.target if bg else None) as raw_player:
+            player = _ForegroundPlayer(raw_player, self.on_foreground) if bg else raw_player
             self._skips += self.run_loop(native, lease, lost_after=STORY_LOST, player_acting=lambda: player.touched)
 
 
@@ -380,11 +397,42 @@ class TravelAssist(Assist, BaseSPTask):
         self.description = ('在地图上点一下传送点，自动点「快速移动」。点任务点等不能直接传送的地点时，'
                             '自动点「前往」并确认，传到最近的思维图钉。')
         self.instructions = ('「前往」会按游戏规则把追踪目标换成这个地点。只想看地点说明时请先关掉这一项。'
-                             '同一个地点只处理一次，取消后不会再点。长按 F10 停止。')
+                             '同一个地点只处理一次，取消后不会再点。按 F10 停止。')
         self.trigger_interval = .02
         self._travel, self._target = map_travel.Travel(), None
 
+    _gather_paused = False
+    _wait_map_clear = False
+
+    @property
+    def enabled(self):
+        # TriggerTask.disable() 会把关闭写入配置。临时暂停只影响调度和界面。
+        return not self._gather_paused and super().enabled
+
+    @contextmanager
+    def suspend_for_gather(self):
+        from ok.core.events import communicate
+        previous = self._gather_paused
+        self._gather_paused = True
+        self._target = None
+        self._hits = 0
+        try:
+            self._travel.reset()
+            communicate.task.emit(self)
+            yield
+        finally:
+            # F10 或异常可能留下详情栏、确认框。等旧面板消失再接受新的点击。
+            self._wait_map_clear = True
+            self._gather_paused = previous
+            communicate.task.emit(self)
+
     def seen(self, frame):
+        if self._gather_paused:
+            return False
+        if self._wait_map_clear:
+            if map_travel.panel_open(frame) or map_travel.confirm_button(frame):
+                return False
+            self._wait_map_clear = False
         self._target = self._travel.look(frame, monotonic())
         return self._target is not None
 
@@ -406,10 +454,19 @@ class TravelAssist(Assist, BaseSPTask):
                     self._travel.clicked(monotonic())
                     until, result = monotonic() + FOLLOW, f'已点「{name}」'
             guard()
-            self.next_frame()
-            frame = self.picture()
+            frame = self._next_picture(guard)
             self._target = None if frame is None else self._travel.look(frame, monotonic())
         return result
+
+    def _next_picture(self, guard):
+        def read():
+            self.next_frame()
+            return self.picture()
+
+        frame = read()
+        if reconnect.is_reconnecting(frame, self):
+            return reconnect.wait_for_frame(self, read, guard)
+        return frame
 
     def _recheck(self, name, guard):
         """点击途中（等玩家松手时、按下前）每次都换新画面核对。第一次调用紧跟着识别，不重复看。"""
@@ -421,8 +478,7 @@ class TravelAssist(Assist, BaseSPTask):
             if first:
                 first = False
                 return
-            self.next_frame()
-            frame = self.picture()
+            frame = self._next_picture(guard)
             if frame is None or not self._travel.still(frame, name):
                 raise _Changed('画面已变化，未点击')
         return check

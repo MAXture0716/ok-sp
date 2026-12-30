@@ -62,6 +62,9 @@ def hold_keys(controller, keys, seconds, guard, release_when=None):
 
 def check_key_runtime(task):
     # OK 的 check_enabled() 默认会等暂停结束，持键期间必须使用非阻塞检查。
+    # 松手后的 F10 也要停：小窗记下的是这一轮，不是此刻还按着没有。
+    from src.daily_flow.player_input import check_f10
+    check_f10(task)
     executor = task.executor
     event = getattr(executor, 'exit_event', None)
     if event is not None and event.is_set():

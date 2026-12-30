@@ -7,6 +7,7 @@ import json
 import threading
 
 from src import child_session_runtime as rt
+from src.child_session_agent import _VK_LIST
 
 GAME_HWND = 101
 INPUTS = ('click', 'send_key', 'key_down', 'mouse_down', 'move', 'move_relative', 'scroll', 'swipe', 'input_text')
@@ -76,12 +77,13 @@ class FakeAgentClient(WireClient):
         self.calls, self.landed = [], []
         self.owned, self.latched, self.ignore_move = set(), False, False
         self.state = {
-            'agent_pid': 12, 'session': 2, 'elevated': True, 'exists': True, 'hwnd': GAME_HWND,
+            'agent_pid': 12, 'session': 2, 'elevated': True, 'exists': True, 'hwnd': GAME_HWND, 'window_binding': True,
             'title': 'SilverPalace ', 'width': size[0], 'height': size[1], 'visible': True, 'iconic': False,
             'foreground': True, 'match_count': 1, 'match_hwnds': [GAME_HWND], 'target_matches_spec': True,
             'game_class': rt.GAME_CLASS, 'game_pid': 88, 'game_exe': rt.GAME_EXE, 'game_age': 1000,
             'cursor_client': [500, 400], 'cursor_inside': True, 'cursor_on_game': True,
             'point_clear': True, 'cursor_at_point': True, 'down': [], 'safety_stop': False,
+            'watched': list(_VK_LIST),
         }
 
     def names(self):
@@ -111,11 +113,17 @@ class FakeAgentClient(WireClient):
         if set(self.state['down']) - self.owned:
             self.latched = True
             return 'not sent: manual key/button pressed'
+        if kwargs.get('expected_window') != self.window():
+            self.latched = True
+            return 'not sent: 窗口、进程或客户区发生变化，已停止输入'
         if not self.state['foreground']:
             return 'not sent: game window is not in front (foreground: other)'
         if kwargs.get('x', -1) >= 0 and kwargs.get('y', -1) >= 0 and not self.state['point_clear']:
             return 'not sent: target point is covered'
         return None
+
+    def window(self):
+        return {k: self.state[k] for k in ('hwnd', 'game_pid', 'width', 'height')}
 
     def call(self, cmd, **kwargs):
         self.calls.append((cmd, dict(kwargs)))
@@ -138,15 +146,15 @@ class FakeAgentClient(WireClient):
         if kwargs.get('x', -1) >= 0 and kwargs.get('y', -1) >= 0 and not self.ignore_move:
             self.state['cursor_client'] = [kwargs['x'], kwargs['y']]
         if cmd == 'move':
-            return {'ok': True}
+            return {'ok': True, 'window_checked': True}
         if cmd == 'move_relative':
             if not self.ignore_move:
                 self.state['cursor_client'][0] += int(kwargs.get('dx', 0))
                 self.state['cursor_client'][1] += int(kwargs.get('dy', 0))
-            return {'ok': True}
+            return {'ok': True, 'window_checked': True}
         if cmd in ('key_down', 'mouse_down'):
             vks = _vks(kwargs['key'])
             down.extend(sorted(vks - set(down)))
             self.owned |= vks
         self.landed.append(cmd)
-        return {'ok': True}
+        return {'ok': True, 'window_checked': True}

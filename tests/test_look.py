@@ -39,6 +39,21 @@ class LookImports(unittest.TestCase):
 
 @unittest.skipUnless(QT, '需要 OK 和 Qt')
 class LookTests(unittest.TestCase):
+    def test_white_edges_stay_white_with_the_strongest_grain(self):
+        """纯白的边线加上最大的噪点不能绕回 0，不然白边上会冒黑点（浅色渐变、125% 缩放时每张卡片一个）。"""
+        import numpy as np
+        from PySide6.QtGui import QImage
+        from src.look import glass
+        glass._plate.cache_clear()
+        self.addCleanup(glass._plate.cache_clear)
+        with patch.object(glass, '_grain', lambda h, w: np.full((h, w), .999995, np.float32)):
+            image = glass._plate(242, 64, 24, 'tile', 0, 1.25, '渐变', False)[1].toImage()
+        image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        pixels = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.bytesPerLine() // 4, 4)
+        solid = pixels[pixels[..., 3] > 250]
+        self.assertGreater(len(solid), 100)
+        self.assertGreater(solid[:, :3].min(), 200)
+
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -91,8 +106,8 @@ class LookTests(unittest.TestCase):
         self.assertUntouched()
 
     def test_installation_preserves_component_order_in_both_groups(self):
-        from src.look import pages, popups, settings, shell
-        expected = [part.patches() for part in (shell, settings, popups, pages)]
+        from src.look import pages, plates, popups, settings, shell
+        expected = [part.patches() for part in (shell, settings, plates, popups, pages)]
         for actual, groups in zip(look._patches(), zip(*expected, strict=True), strict=True):
             self.assertEqual([(owner, name) for owner, name, _ in actual],
                              [(owner, name) for group in groups for owner, name, _ in group])
@@ -171,6 +186,9 @@ class LookTests(unittest.TestCase):
         from src.tasks.DailyUnifiedTask import DailyUnifiedTask
         self.enterContext(patch.object(Config, 'config_folder', self.enterContext(TemporaryDirectory())))
         executor = MagicMock(paused=True, current_task=None, exclusive_owner=None, basic_options={})
+        from tests.test_look_desk import MemoryPlans
+        self.enterContext(patch('src.daily_flow.daily_plans.Plans', MemoryPlans))
+        executor.current_job = None
         task = DailyUnifiedTask(executor=executor, app=None)
         task.load_config()
         task._enabled = False

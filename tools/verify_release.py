@@ -24,7 +24,7 @@ from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
 
 
-TEMPLATE_MANIFEST = '6683be25b452672eb713b950254ffee4d11fee0761c8847e7f627ca9203526cd'
+TEMPLATE_MANIFEST = '389925faedd7a2e95c6d204bb2ea5a126b47d3ac53438b69412b8a3ac648bd9d'
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = 'ok-sp'
@@ -51,7 +51,7 @@ LABEL_RE = re.compile(r'''(?<![A-Za-z0-9.])(?:
     )(?![A-Za-z0-9]|\.\d)''', re.I | re.X)
 DATE_RE = re.compile(r'(?<![0-9])(?:19|20)\d\d([._-])\d{1,2}\1\d{1,2}(?![0-9])')
 # 通用模板和旅馆角色图另按清单核对；其余随包图片只允许下列已审核文件。
-IMAGES = {'assets/ok-sp.png', 'docs/daily-ui.png'}
+IMAGES = {'assets/ok-sp.png', 'docs/daily-ui.png', 'docs/wechat-appreciation.jpg'}
 IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.jfif', '.bmp', '.webp', '.gif', '.tif', '.tiff', '.heic', '.heif', '.avif')
 ARCHIVE_EXT = ('.zip', '.7z', '.rar', '.tar', '.gz', '.tgz', '.bz2', '.xz')
 MEDIA_EXT = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.dmp')

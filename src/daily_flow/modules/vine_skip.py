@@ -7,6 +7,8 @@ from src.daily_flow.ocr import read_region_words as _read
 
 QUANTITY, DESCRIPTION = (899, 574, 1026, 628), (748, 623, 1176, 669)
 FEE = (1140, 907, 1295, 957)
+THREE_FEE = (1224, 907, 1379, 957)
+THREE_LABELS = ((515, 958, 722, 1020), (850, 960, 1090, 1017), (1210, 957, 1402, 1020))
 SHARE_COST = 5      # 每份奖励消耗的空闲行程
 # 退出前整块复读的范围：标题下方到底部按钮。避开右上角行程余额、回合数和左下角 UID。
 PAGE = (300, 225, 1620, 1030)
@@ -21,7 +23,7 @@ LEFT_LABEL, RIGHT_LABEL = (620, 958, 785, 1020), (1123, 958, 1310, 1020)
 PAID_TEXT = re.compile('消耗|耗费|领取|取奖|领奖|空闲|行程|需要|购买|[0-9]份|确定|确认|取消|提示|是否|退出|重新挑战|跳过')
 # OCR 可能把付费原文断成几段：整段恰好是原文的一截时也算。「奖励」除外，它可能是首通标签。
 PAID_PHRASES = ('有竞秘奖励需要耗费空闲行程领取,可能获得', '消耗', '领取奖励')
-# 首通数量的写法。每份 5 点、行程上限 300，份数和总份数不超过两位，千分位不会是读错的份数。
+# 首通数量的写法。份数最多三位，带千分位的数字不会是份数。
 AMOUNT_TEXT = re.compile(r'[×xX+]?[1-9][0-9]{0,5}|[1-9][0-9]{0,2}(,[0-9]{3})+|[1-9][0-9]{0,3}(\.[0-9])?万')
 # 份数的分隔符，或数字与其他字符混在一起（2/15、2|15、3O、消耗缺字后的 :5）。
 SHARE_TEXT = re.compile(r'[/\\|:丨×+]|[0-9][^0-9]|[^0-9][0-9]')
@@ -61,7 +63,7 @@ def parse_preview(quantity, fee):
 
 
 def _button_style(frame, x):
-    """核对新录像的底部两按钮金色轮廓及内底，避开文字和鼠标遮挡。"""
+    """核对底部按钮金色轮廓及内底，避开文字和鼠标遮挡。"""
     crop = frame[959:1019, x:x+319, :3].astype('int16')
     b, g, r = (crop[:, :, i] for i in range(3))
     gold = (r > 135) & (g > 126) & (b > 90) & (r >= b)
@@ -78,10 +80,21 @@ def _button_style(frame, x):
 
 def _page_words(frame, task):
     """整块只读一次，返回 (文字, (左, 上, 右, 下))，坐标为整页坐标。不分块，避免把数字切成两半。"""
+    ocr = getattr(task, 'ocr', None)
+    shape = getattr(frame, 'shape', ())
+    if len(shape) != 3 or shape[:2] != (1080, 1920) or shape[2] < 3 or not callable(ocr):
+        return ()
     x, y, r, b = PAGE
-    words = task.ocr(frame=frame[:, :, :3], x=x/1920, y=y/1080, to_x=r/1920, to_y=b/1080, threshold=.75)
-    return tuple((''.join(normalize('NFKC', w.name).split()),
-                  (int(w.x), int(w.y), int(w.x+w.width)+1, int(w.y+w.height)+1)) for w in words or ())
+    words = ocr(frame=frame[:, :, :3], x=x/1920, y=y/1080, to_x=r/1920, to_y=b/1080, threshold=.75)
+    out = []
+    for w in words or ():
+        name = getattr(w, 'name', None)
+        if not isinstance(name, str):
+            continue
+        text = ''.join(normalize('NFKC', name).split())
+        if text:
+            out.append((text, (int(w.x), int(w.y), int(w.x+w.width)+1, int(w.y+w.height)+1)))
+    return tuple(out)
 
 
 # 整页复读时，份数和标价旁边的按钮、图标可能被读成单个字符（－、＋、金币图标）。
@@ -121,7 +134,8 @@ def _whole(box, words):
         for _, (x, y, r, b) in words:
             if x < grown[2] and r > grown[0] and y < grown[3] and b > grown[1]:
                 if x < grown[0] or y < grown[1] or r > grown[2] or b > grown[3]:
-                    grown = (min(grown[0], x-8), min(grown[1], y-8), max(grown[2], r+8), max(grown[3], b+8))
+                    grown = (max(0, min(grown[0], x-8)), max(0, min(grown[1], y-8)),
+                             min(1920, max(grown[2], r+8)), min(1080, max(grown[3], b+8)))
         if grown == box:
             return box
         box = grown
@@ -133,10 +147,11 @@ def _plain(words):
 
 
 def _paid(text):
-    return bool(PAID_TEXT.search(text)) or text != '奖励' and any(text in phrase for phrase in PAID_PHRASES)
+    return bool(text) and (bool(PAID_TEXT.search(text))
+                           or text != '奖励' and any(text in phrase for phrase in PAID_PHRASES))
 
 
-def _exit_block(frame, task):
+def exit_block(frame, task, *, claimed):
     """按钮已确认为「退出」「重新挑战」后，返回仍不能退出的原因；没有付费迹象时返回 None。
 
     不看道具在哪、有几件、叫什么。首通数量只作为「不是付费份数」的判断，不代表已扣费或已到账。"""
@@ -149,7 +164,6 @@ def _exit_block(frame, task):
     if labels != ['退出', '重新挑战']:
         return '整页复读未确认两个按钮'
     # 本轮领奖已核验时，「已领取」只是回执；未领奖却出现它，说明状态不符，仍不点。
-    claimed = getattr(task, 'vine_paid_receipt', False) is True
     for text, rect in words:
         if _inside(rect, LEFT_LABEL) or _inside(rect, RIGHT_LABEL) or claimed and text == '已领取':
             continue
@@ -173,33 +187,52 @@ def _exit_block(frame, task):
     return None
 
 
-def result_action(frame, task, why=None, seen=None):
-    """只返回 skip/exit。调用方须确认领取为零并用新帧复核后点击左按钮。
+def three_buttons(frame):
+    """重打胜利页左、中为深色，右为亮色。还须核对三个按钮的文字。"""
+    return (_button_style(frame, 462) == 'dark' and _button_style(frame, 801) == 'dark'
+            and _button_style(frame, 1139) == 'light')
 
-    why 为列表时，按钮已是「退出」「重新挑战」却不能退出的原因会追加进去；
-    seen 为列表时，按钮是「跳过」「领取奖励」的奖励预览读数会追加进去。都只供提示。"""
+
+def lost_preview(frame, task):
+    """竞秘失败也可能有能选份数的奖励。三个按钮是「退出」「重新挑战」「领取奖励」，标题和说明都要对上。份数和标价由调用方核对。"""
+    return (three_buttons(frame)
+            and tuple(''.join(_read(frame, task, *box)) for box in THREE_LABELS) == ('退出', '重新挑战', '领取奖励')
+            and ''.join(_read(frame, task, *HEADING_BOX)) == HEADING
+            and '需要耗费空闲行程领取' in ''.join(_read(frame, task, *DESCRIPTION)))
+
+
+def result_action(frame, task, why=None, seen=None):
+    """左按钮为跳过、跳过并退出或退出。调用方须核对设置并用新帧复核后点击。
+
+    why 记录不能退出的原因，seen 记录奖励预览读数。"""
     if frame is None or frame.shape[:2] != (1080, 1920):
         return None
     # 避开标题上沿的金色装饰，防止 OCR 在「竞秘成功」前额外读出 D。
-    if (_read(frame, task, 880, 175, 1048, 225) not in (('竞秘成功',), ('竞秘胜利',))
-            or _read(frame, task, *HEADING_BOX) != (HEADING,)
-            or _button_style(frame, 547) != 'dark'):
+    if (''.join(_read(frame, task, 880, 175, 1048, 225)) not in ('竞秘成功', '竞秘胜利')
+            or ''.join(_read(frame, task, *HEADING_BOX)) != HEADING):
         return None
-    left = ''.join(_read(frame, task, 620, 958, 785, 1020))
-    right = ''.join(_read(frame, task, 1123, 958, 1310, 1020))
+    three = three_buttons(frame)
+    if three:
+        labels = tuple(''.join(_read(frame, task, *box)) for box in THREE_LABELS)
+        if labels != ('跳过并退出', '重新挑战', '领取奖励'):
+            return None
+    elif _button_style(frame, 547) == 'dark':
+        labels = tuple(''.join(_read(frame, task, *box)) for box in (LEFT_LABEL, RIGHT_LABEL))
+    else:
+        return None
     quantity = ''.join(_read(frame, task, *QUANTITY))
     description = ''.join(_read(frame, task, *DESCRIPTION))
-    cost = ''.join(_read(frame, task, *FEE))
-    right_style = _button_style(frame, 1055)
-    if left == '跳过' and right == '领取奖励':
+    cost = ''.join(_read(frame, task, *(THREE_FEE if three else FEE)))
+    if three or labels == ('跳过', '领取奖励'):
         # 跳过本身不消耗，但份数、标价和说明须互相印证，才能确认这就是奖励预览页。选中几份都一样。
         preview = parse_preview(quantity, cost)
         if seen is not None:
             seen.append(preview)
-        if right_style == 'light' and preview.agrees and '需要耗费空闲行程领取' in description:
-            return 'skip'
-    if left == '退出' and right == '重新挑战' and right_style == 'dark':
-        block = '仍显示付费消耗' if cost else _exit_block(frame, task)
+        if (three or _button_style(frame, 1055) == 'light') and preview.agrees and '需要耗费空闲行程领取' in description:
+            return 'skip_exit' if three else 'skip'
+    if labels == ('退出', '重新挑战') and _button_style(frame, 1055) == 'dark':
+        claimed = getattr(task, 'vine_paid_receipt', False) is True
+        block = '仍显示付费消耗' if cost else exit_block(frame, task, claimed=claimed)
         if block is None:
             return 'exit'
         if why is not None:

@@ -426,6 +426,8 @@ def load_live(state):
         'ok.device.capture_methods.windows_graphics': module(
             'ok.device.capture_methods.windows_graphics', WindowsGraphicsCaptureMethod=type('WGC', (), {})),
         'ok.device.interaction_methods': module('ok.device.interaction_methods'),
+        'ok.device.interaction_methods.post_message': module(
+            'ok.device.interaction_methods.post_message', PostMessageInteraction=type('PostMessage', (), {})),
         'ok.device.interaction_methods.pynput': module(
             'ok.device.interaction_methods.pynput', PynputInteraction=type('Pynput', (), {})),
     }

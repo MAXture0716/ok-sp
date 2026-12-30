@@ -159,6 +159,33 @@ class LobbyTests(unittest.TestCase):
                 self.assertEqual(self.actions.count((x, 834)), 1)
                 self.dots.add(POINTS)
 
+    def test_lobby_and_reward_need_two_new_frames_after_a_gap(self):
+        from src.daily_flow.frame_gate import FrameGate, read_frame
+        self.here, self.dots = 'level', {POINTS}
+        original = self.read
+        counts = {'lobby': 0, POINTS: 0}
+        clicked = {}
+        gate = FrameGate()
+        self.native.size, self.native.check = (1920, 1080), lambda: None
+        self.task.executor = NS(_last_frame_time=0)
+
+        def capture():
+            if self.here in counts:
+                counts[self.here] += 1
+            if counts.get(self.here) != 2:
+                self.task.executor._last_frame_time += 1
+            return original()
+
+        def click(label, point, check):
+            if self.here in counts:
+                clicked.setdefault(self.here, counts[self.here])
+            self.click(label, point, check)
+
+        self.task.next_frame, self.native.click_client = capture, click
+        self.read = lambda: read_frame(gate, self.task, self.native, lambda: None)
+        self.assertIn('积分兑换已领取', self.collect())
+        self.assertEqual(clicked, {'lobby': 5, POINTS: 4})
+
     def test_waits_until_the_points_row_stops(self):
         self.dots, self.slide = {POINTS}, [300, 144, 60, 20, 4]
         self.assertIn('积分兑换已领取', self.collect())

@@ -96,8 +96,8 @@ class ShopTests(unittest.TestCase):
         return bought, why, said
 
     def test_buys_the_best_it_can_afford_until_the_coins_run_out(self):
-        for mode, coins, expected in (('生存优先', 200, ['火欧珀']), ('输出优先', 320, ['猛火油', '弱点识破']),
-                                      ('生存优先', 130, ['弱点识破']), ('生存优先', 100, [])):
+        for mode, coins, expected in (('保守', 200, ['火欧珀']), ('伤害', 320, ['启动资金', '弱点识破']),
+                                      ('保守', 130, ['弱点识破']), ('保守', 100, [])):
             with self.subTest(mode=mode, coins=coins):
                 counter = Counter(coins)
                 bought, why, said = self.visit(counter, mode)
@@ -132,21 +132,21 @@ class ShopTests(unittest.TestCase):
         for faults in ({'late': 2.4}, {'late': 6.}, {'late': 9.}, {'quiet': True}, {'quiet': True, 'late': 6.}):
             with self.subTest(faults):
                 counter = Counter(320, **faults)
-                bought, why, _ = self.visit(counter, '输出优先')
-                self.assertEqual((bought, why, counter.coins), (['猛火油', '弱点识破'], '剩下的买不起或不需要', 20))
+                bought, why, _ = self.visit(counter, '伤害')
+                self.assertEqual((bought, why, counter.coins), (['启动资金', '弱点识破'], '剩下的买不起或不需要', 20))
                 self.assertEqual(self.paid(counter), 2)     # 两件各点一次
 
     def test_a_purchase_that_was_not_pressed_may_be_tried_again(self):
-        for refused, bought, clicks in ((1, ['猛火油', '弱点识破'], 2), (2, ['猛火油', '弱点识破'], 2), (3, ['弱点识破'], 1)):
+        for refused, bought, clicks in ((1, ['弱点识破', '猛火油'], 2), (2, ['弱点识破', '猛火油'], 2), (3, ['猛火油'], 1)):
             with self.subTest(refused):
                 counter = Counter(320, refused={'购买': refused}, goods=GOODS[1:2]+GOODS[4:5])
-                self.assertEqual(self.visit(counter, '输出优先')[0], bought)
+                self.assertEqual(self.visit(counter, '伤害')[0], bought)
                 self.assertEqual(self.paid(counter), clicks)
 
     def test_upgrade_pages_after_a_catalyst_are_closed_before_the_next_purchase(self):
         counter = Counter(320, after=('bonus', 'reforge'))
-        bought, why, _ = self.visit(counter, '输出优先')
-        self.assertEqual((bought, why), (['猛火油', '弱点识破'], '剩下的买不起或不需要'))
+        bought, why, _ = self.visit(counter, '伤害')
+        self.assertEqual((bought, why), (['启动资金', '弱点识破'], '剩下的买不起或不需要'))
         self.assertEqual([c for c in counter.clicks if c[0] != '商品'],
                          [('购买', shop.BUY_POINT), ('关闭', shop.CLOSE_POINT), ('关闭', shop.CLOSE_POINT), ('确认催化剂重塑', 'f')]*2)
 
@@ -154,16 +154,46 @@ class ShopTests(unittest.TestCase):
         for name in ('商品', '关闭', '确认催化剂重塑'):
             with self.subTest(name):
                 counter = Counter(320, lost={name: 1}, after=('reforge',))
-                bought, why, _ = self.visit(counter, '输出优先')
-                self.assertEqual((bought, why, counter.coins), (['猛火油', '弱点识破'], '剩下的买不起或不需要', 20))
+                bought, why, _ = self.visit(counter, '伤害')
+                self.assertEqual((bought, why, counter.coins), (['启动资金', '弱点识破'], '剩下的买不起或不需要', 20))
 
     def test_wished_names_come_first_and_kinds_can_be_limited(self):
         counter = Counter(200)
-        task = NS(config={hotel_policy.MODE: '输出优先', hotel_policy.WISHLIST: '开幕示威'}, _hotel_team=None)
+        task = NS(config={hotel_policy.MODE: '伤害', hotel_policy.WISHLIST: '开幕示威'}, _hotel_team=None)
         items = shop.shelves(counter, task)
         self.assertEqual([i.name for i in items], [name for _, name, _ in GOODS])
         self.assertEqual(shop.ranked(items, task)[0].name, '开幕示威')
-        self.assertEqual(self.visit(counter, kinds=('礼宾卡', '纪念品'))[0], ['玻璃人偶'])
+        self.assertEqual(self.visit(counter, kinds=('礼宾卡', '纪念品'))[0], ['启动资金'])
+
+    def test_same_visit_purchase_feeds_into_next_ranking(self):
+        goods = (('催化剂', '斜长晶', 180), ('礼宾卡', '炼金药·生命', 180), ('礼宾卡', '开幕示威', 180))
+        counter = Counter(360, goods=goods)
+        task = NS(config={hotel_policy.MODE: '伤害', hotel_policy.WISHLIST: '斜长晶'}, _hotel_team=None, _hotel_owned=set())
+        said = []
+        bought, why = shop.visit(
+            task, lambda: (counter.tick(.3), counter)[1], counter.click, said.append,
+            sleep=counter.tick, clock=lambda: counter.now,
+        )
+        self.assertEqual((bought, why), (['斜长晶', '炼金药·生命'], '剩下的买不起或不需要'))
+        self.assertEqual(task._hotel_owned, set())
+
+    def test_shop_prefers_curios_and_privileges_and_skips_extra_lead_catalyst(self):
+        items = [
+            shop.Item('催化剂', '云母铀', 180, (100, 140)),
+            shop.Item('礼宾卡', '开幕示威', 180, (100, 420)),
+            shop.Item('纪念品', '黄金壶', 180, (100, 700)),
+        ]
+        # 主控 3 槽未满：纪念品与礼宾卡仍排在普通新催化剂前面
+        task = NS(config={hotel_policy.MODE: '伤害'}, _hotel_team=None, _hotel_owned=set())
+        order = [i.name for i in shop.ranked(items, task)]
+        self.assertEqual(order[-1], '云母铀')
+        self.assertIn(order[0], ('开幕示威', '黄金壶'))
+        # 主控 3 槽已满：跳过无关第 4 张新主控催化剂，但保留可重塑同名卡
+        task._hotel_owned = {'发烟硫', '斜长晶', '绿磷叶'}
+        items_full = [*items, shop.Item('催化剂', '发烟硫', 180, (280, 140))]
+        order_full = [i.name for i in shop.ranked(items_full, task)]
+        self.assertNotIn('云母铀', order_full)
+        self.assertIn('发烟硫', order_full)
 
 
 if __name__ == '__main__':

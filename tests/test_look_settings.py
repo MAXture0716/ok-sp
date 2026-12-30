@@ -45,7 +45,7 @@ class SettingsCase(unittest.TestCase):
         with patch.object(look, '_log'):
             self.assertTrue(look.install())
         self.page = self.open_page()
-        self.bar, self.rail = self.page.scroll.verticalScrollBar(), self.page.rail
+        self.bar, self.reel = self.page.scroll.verticalScrollBar(), self.page.reel
 
     def open_page(self):
         from ok.ui.qt.settings.settings_page import SettingsPage
@@ -75,94 +75,66 @@ class SettingsCase(unittest.TestCase):
 
 
 class SettingsLookTests(SettingsCase):
-    def test_page_and_highlight_glide_to_the_clicked_entry(self):
-        first, item = self.page.anchors[0], self.page.anchors[3]
-        top = self.rail.mark()[0].top()
-        item.click()
+    def go(self, n):
+        """从别处跳到第 n 组设置。"""
+        self.page.scroll_to(self.page.anchors[n].target)
+
+    def test_only_the_groups_are_left_on_the_page(self):
+        self.assertTrue(self.page.anchors[0].parentWidget().isHidden())     # 各页已经排在「设置」左边那一列，里面不再套一列
+        self.assertEqual(self.page.scroll.x(), 0)
+        self.assertEqual(self.page.appearance_section.layout().itemAt(0).widget().text(), '外观')
+        from src.look.settings import align
+        align(self.page)
+        self.win.resize(1700, 420)
+        self.app.processEvents()
+        self.assertLessEqual(self.page.appearance_section.width(), 860)     # 窗口再宽，一行也不拉长
+
+    def test_page_glides_to_a_group_asked_for_elsewhere(self):
+        item = self.page.anchors[3]
+        self.go(3)
         self.assertEqual(self.bar.value(), 0)  # 还没走一步，什么都没跳
-        self.assertEqual(self.rail.mark()[0].top(), top)
         self.step(.08)
-        mark, spot = self.rail.mark()[0], self.rail.box(item)
         self.assertTrue(0 < self.bar.value() < self.target(item))
-        self.assertTrue(top < mark.top() < spot.top())
-        self.assertGreater(mark.height(), spot.height())  # 走在路上时拉长
-        self.assertTrue(item.isChecked() and not first.isChecked())  # 路过的几行不跟着亮
         self.step(2)
         self.assertEqual(self.bar.value(), self.target(item))
-        self.assertEqual(self.rail.mark()[0], self.rail.box(item))
-        self.assertTrue(self.rail.reel.isHidden())
+        self.assertTrue(self.reel.isHidden())
         self.assertFalse(self.clock.moving)
 
-    def test_clicking_again_half_way_turns_round_without_a_jump(self):
-        self.page.anchors[4].click()
+    def test_going_elsewhere_half_way_turns_round_without_a_jump(self):
+        self.go(4)
         self.step(.1)
         before = self.bar.value()
-        self.page.anchors[2].click()
-        self.page.anchors[0].click()
+        self.go(2)
+        self.go(0)
         self.assertEqual(self.bar.value(), before)
         self.step(2)
         self.assertEqual(self.bar.value(), self.target(self.page.anchors[0]))
-        self.assertIs(self.rail.now, self.page.anchors[0])
         self.assertFalse(self.clock.moving)
 
     def test_own_scrolling_takes_over_at_once(self):
-        self.page.anchors[4].click()
+        self.go(4)
         self.step(.1)
         self.bar.setValue(self.bar.value() + 30)
         at = self.bar.value()
-        self.assertTrue(self.rail.reel.isHidden())
+        self.assertTrue(self.reel.isHidden())
         self.step(1)
         self.assertEqual(self.bar.value(), at)
-        self.assertLess(self.page.anchors.index(self.rail.now), 4)  # 亮块改跟着看到的那一段
-
-    def test_entry_stays_lit_when_the_page_cannot_scroll_that_far(self):
-        item = self.page.anchors[-2]
-        self.win.resize(900, 700)
-        self.app.processEvents()
-        self.assertGreater(item.target.y() - 8, self.bar.maximum())
-        item.click()
-        self.step(2)
-        self.assertEqual(self.bar.value(), self.bar.maximum())
-        self.assertIs(self.rail.now, item)
-        self.bar.setValue(0)
-        self.assertIs(self.rail.now, self.page.anchors[0])
-
-    def test_arrow_keys_move_the_highlight(self):
-        from PySide6.QtCore import QEvent, Qt
-        from PySide6.QtGui import QKeyEvent
-
-        def press(key):
-            self.app.sendEvent(self.rail.now, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
-
-        press(Qt.Key_Down)
-        self.assertIs(self.rail.now, self.page.anchors[1])
-        press(Qt.Key_Up)
-        press(Qt.Key_Up)
-        self.assertIs(self.rail.now, self.page.anchors[-1])
-        self.step(2)
-        self.assertEqual(self.bar.value(), self.bar.maximum())
 
     def test_everything_is_in_place_at_once_without_animations(self):
         self.moves = False
-        self.page.anchors[3].click()
+        self.go(3)
         self.assertEqual(self.bar.value(), self.target(self.page.anchors[3]))
-        self.assertTrue(self.rail.reel.isHidden())
-        self.assertEqual(self.rail.mark()[0], self.rail.box(self.page.anchors[3]))
+        self.assertTrue(self.reel.isHidden())
         self.assertFalse(self.clock.moving)
 
     def test_page_goes_back_to_the_original_after_a_rollback(self):
-        from ok.ui.qt.settings.settings_page import AnchorItem, SettingsPage
-        self.page.anchors[2].click()
+        self.go(2)
         self.step(.05)
         with patch.object(look, '_log'):
             look.uninstall()
-        self.assertEqual({'paintEvent', 'scroll_to'} & set(vars(SettingsPage)), {'scroll_to'})
-        self.assertNotIn('paintEvent', vars(AnchorItem))
-        self.assertTrue(self.rail.reel.isHidden())
-        with patch.object(type(self.rail), 'entry') as entry, patch.object(type(self.rail), 'draw') as draw:
-            self.page.grab()
-        entry.assert_not_called()
-        draw.assert_not_called()
+        self.assertTrue(self.reel.isHidden())
+        self.assertFalse(self.page.anchors[0].parentWidget().isHidden())
+        self.assertNotEqual(self.page.appearance_section.layout().itemAt(0).widget().text(), '外观')
         item = self.page.anchors[3]
         item.click()
         self.assertEqual(self.bar.value(), self.target(item))

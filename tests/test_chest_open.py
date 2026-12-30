@@ -194,7 +194,7 @@ class BeforePressTests(Scene):
     def test_defaults_are_unknown(self):
         self.assertEqual(Chest((0, 0, 1, 1)).state, State.UNKNOWN)
         self.assertEqual(Prompt(), Prompt(None, False, '', False))
-        self.assertEqual(View(), View('unknown', (), None, co.UNKNOWN, None, False, (), False))
+        self.assertEqual(View(), View('unknown', (), None, co.UNKNOWN, None, False, (), False, False))
 
     def test_opened_or_restricted_target_is_reported_without_press(self):
         self.assertIn('已开', self.play([view(U, O, U)]).reason)
@@ -797,7 +797,8 @@ class NotWiredTests(unittest.TestCase):
 
     def test_nothing_in_the_app_refers_to_the_module(self):
         self.assertIn('pc_cycle.py', self.mentions('roam_paging'))  # 对照：同样的查找能发现已接入的模块
-        self.assertEqual(self.mentions('chest_open'), set())
+        self.assertEqual(self.mentions('chest_open'), {'chest_view.py', 'chest_progress.py'})
+        self.assertEqual(self.mentions('chest_progress'), set())
 
 
 if __name__ == '__main__':

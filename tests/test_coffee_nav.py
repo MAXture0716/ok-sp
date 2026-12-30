@@ -188,6 +188,46 @@ class CoffeeNavTests(unittest.TestCase):
                                               'coffee_nav_counter_near': (833, 418)}), ('approach', 'w'))
         self.assertEqual(self.step(centred | {'coffee_nav_cup_near': (834, 358)}), ('approach', 'w'))
 
+    def test_split_ocr_boxes_for_map_pin_district_and_prompt_with_bgra(self):
+        from types import SimpleNamespace as NS
+        bgra = np.zeros((1080, 1920, 4), np.uint8)
+        bgra[980:996, 1590:1640, :3] = 235
+        bgra[50:75, 1425:1540, :3] = 1
+        bgra[260:280, 120:219, :3] = 2
+        hits = {'coffee_nav_travel': (1618, 988)}
+
+        def make_ocr(title, pin_words, place):
+            def ocr(frame, **_):
+                words = {1: title, 2: pin_words, 0: place}[frame.max()]
+                return [NS(name=w) for w in words]
+            return ocr
+
+        def run(title, pin_words, place, *, extra_hits=()):
+            seen = dict(hits, **dict(extra_hits))
+            return nav.step(bgra, NS(ocr=make_ocr(title, pin_words, place)),
+                            lambda k, x, y, r, b, threshold=.9: seen.get(k))
+
+        self.assertEqual(run(('咖啡', '工坊'), ('咖啡', '工坊'), ('爵区', '莫戈街', '临河区')),
+                         ('travel', (1618, 988)))
+        # 严格红线：多出 L08 或错误店名/地名仍不传送
+        for bad in (
+            (('咖啡', '工坊'), ('咖啡', '工坊'), ('爵区 莫戈街 临河区', 'L08')),
+            (('咖啡工坊', '其他地点'), ('咖啡', '工坊'), ('爵区', '莫戈街', '临河区')),
+            (('咖啡工坊分店',), ('咖啡', '工坊'), ('爵区', '莫戈街', '临河区')),
+            (('咖啡', '工坊'), ('红藤秘弈',), ('爵区', '莫戈街', '临河区')),
+            (('咖啡', '工坊'), ('咖啡',), ('爵区', '莫戈街', '临河区')),
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(run(*bad))
+        # enter_prompt 拆词同样放行，但暗场或错名仍拦截
+        bgra[552:568, 1058:1076, :3] = 235
+        prompt_hit = lambda name, *a, **k: {'coffee_enter_key': (945, 564), 'coffee_enter_hint': (1080, 566)}.get(name)
+        self.assertEqual(nav.enter_prompt(bgra, NS(ocr=lambda **_: [NS(name='咖啡'), NS(name='工坊')]), prompt_hit),
+                         (945, 564))
+        self.assertIsNone(nav.enter_prompt(bgra, NS(ocr=lambda **_: [NS(name='红藤'), NS(name='秘弈')]), prompt_hit))
+        dark = np.zeros((1080, 1920, 4), np.uint8)
+        self.assertIsNone(nav.enter_prompt(dark, None, prompt_hit))
+
 
 class SteadyTests(unittest.TestCase):
     def test_only_same_side_small_jitter_counts_as_the_same_frame(self):

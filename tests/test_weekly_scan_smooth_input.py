@@ -112,6 +112,25 @@ class WeeklySmoothScanTests(TestCase):
 
 
 class WeeklyScanThreadTests(TestCase):
+    def test_child_scan_reports_the_distance_before_interruption(self):
+        from src import child_session_runtime
+        from tests.test_child_session_runtime import make_adapter
+        adapter, client, _ = make_adapter()
+        progress = {}
+
+        def observe():
+            if progress['moved']:
+                raise RuntimeError('采帧失败')
+
+        with patch.object(child_session_runtime, '_f10_pressed', return_value=False):
+            scan = adapter.foreground_input()
+            with self.assertRaisesRegex(RuntimeError, '采帧失败'):
+                scan.weekly_scan_for_glow(lambda: None, observe, progress=progress)
+        moved = sum(args['dx'] for cmd, args in client.calls if cmd == 'move_relative')
+        self.assertGreater(moved, 0)
+        self.assertEqual(progress['moved'], moved)
+        self.assertFalse(scan._held_buttons)
+
     def test_frames_are_observed_in_parallel_while_right_stays_down(self):
         target = 77
         hwnd_window = SimpleNamespace(hwnd=target)
@@ -159,8 +178,11 @@ class WeeklyScanThreadTests(TestCase):
         scan.move = lambda x, y: drag.pos.__setitem__(slice(None), [x, y])
         scan._wait_keys_clear = lambda guard=None: None
 
+        progress = {}
+
         def observe():
-            raise RuntimeError('采帧失败')
+            if drag.moved:
+                raise RuntimeError('采帧失败')
 
         with patch.object(live.win32gui, 'ClientToScreen', side_effect=lambda h, pt: tuple(pt)), \
                 patch.object(live.win32gui, 'WindowFromPoint', return_value=target), \
@@ -168,9 +190,10 @@ class WeeklyScanThreadTests(TestCase):
                 patch.object(live.win32api, 'mouse_event', side_effect=drag.emit), \
                 patch.object(live.win32api, 'SetCursorPos', side_effect=drag.recenter):
             with self.assertRaisesRegex(RuntimeError, '采帧失败'):
-                scan.weekly_scan_for_glow(lambda: None, observe, max_units=18000)
+                scan.weekly_scan_for_glow(lambda: None, observe, max_units=18000, progress=progress)
 
         self.assertFalse(drag.down)
+        self.assertEqual(progress['moved'], drag.moved)
         self.assertEqual(drag.events[-1], ('up',))
 
 

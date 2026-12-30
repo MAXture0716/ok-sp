@@ -9,7 +9,7 @@ def claim_allowed(config, budget, cost, *, max_count=10):
             and type(budget) is int and 0 < budget <= count * cost and budget % cost == 0)
 
 
-IDLE_MAX_CLAIMS = 15  # 300 点行程，每笔 20 点。
+IDLE_MAX_CLAIMS = 15  # 每次运行最多花 300 点，每笔 20 点。
 
 
 def idle_limit(config):
@@ -189,6 +189,7 @@ class ResourceBudget:
 ENABLED = '跨任务共享预算'
 ENERGY_LIMIT, ENERGY_RESERVE = '共享精力上限', '共享精力预留'
 TRIP_LIMIT, TRIP_RESERVE = '共享空闲行程上限', '共享空闲行程预留'
+# 这些是玩家可设置的预算和预留范围，不能用来判断画面中的余额。
 MAXIMUM = {ENERGY_LIMIT: 480, ENERGY_RESERVE: 240, TRIP_LIMIT: 300, TRIP_RESERVE: 300}
 DEFAULTS = {ENABLED: False, **dict.fromkeys(MAXIMUM, 0)}
 CONFIG_TYPE = {ENABLED: {'sub_configs': {True: list(MAXIMUM)}},

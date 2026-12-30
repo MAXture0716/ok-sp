@@ -278,14 +278,22 @@ class PackTest(unittest.TestCase):
 
 
 class IsolationTest(unittest.TestCase):
-    """定位只离线使用：正常启动和任务都不引用定位算法，定位模块也不引用输入、窗口或任务。
+    """定位模块本身不引用输入、窗口或任务；禁止其他玩法或启动入口直接引用。
 
-    #388 桌面路线编辑器只允许在 src/route_editor_page.py 的延迟加载函数内引用纯离线路线数据模块
-    （route / route_recorder），不得在顶层引用，且整个主程序与页面仍严格禁止引用定位四模块。
+    #388 桌面路线编辑器只允许延迟加载纯离线路线数据模块（route / route_recorder）。
+    #687 仅材料采集的只读数据/定位适配器、传送点与采集会话可以直接复用 pack 或 locate；
+    不放开旅馆、其他玩法、桌面页面或回放诊断模块。
     """
     PACKAGE = ROOT / 'src/daily_flow/modules/exploration'
-    MODULES = ('geo', 'locate', 'pack', 'replay')
+    MODULES = ('calibrate', 'geo', 'locate', 'pack', 'replay')
     OFFLINE_ROUTE_MODULES = ('route', 'route_recorder')
+    GATHER_READONLY = {
+        'src/daily_flow/modules/atlas_points.py': 'pack',
+        'src/daily_flow/modules/atlas_travel.py': 'pack',
+        'src/daily_flow/modules/harvest_materials.py': 'pack',
+        'src/daily_flow/modules/harvest_run.py': 'pack',
+        'src/daily_flow/modules/harvest_locate.py': 'locate',
+    }
     ALLOWED = {'dataclasses', 'math', 'json', 'os', 'pathlib', 're', 'contextlib', 'struct', 'time', 'cv2', 'numpy',
                'src.daily_flow.frame_gate'}
     ROUTE_TOPLEVEL_ALLOWED = {'contextlib', 'dataclasses', 'json', 'math', 'os', 'pathlib', 're', 'tempfile', 'typing'}
@@ -325,6 +333,17 @@ class IsolationTest(unittest.TestCase):
                 bad_users.append(f'{rel}: 禁止引用 explore_replay')
             tree = ast.parse(text, filename=rel)
             mentioned_by_regex = bool(re.search(r'modules[./]exploration|import exploration', text))
+            if rel in self.GATHER_READONLY:
+                module = self.GATHER_READONLY[rel]
+                # 仅此文件既有的一条精确导入；不允许另加 replay、geo、资源库或动态包入口。
+                mentions = [line.strip() for line in text.splitlines()
+                            if re.search(r'modules[./]exploration|import exploration', line)]
+                expected = [f'from {inside} import {module}']
+                targets = [(top, target) for top, target in self._imported_targets(tree)
+                           if target == inside or target.startswith(inside + '.')]
+                if mentions != expected or targets != [(True, inside), (True, f'{inside}.{module}')]:
+                    bad_users.append(f'{rel}: 只允许既有只读模块 {module}，禁止扩展探索包引用')
+                continue
             if rel != 'src/route_editor_page.py':
                 if mentioned_by_regex:
                     bad_users.append(f'{rel}: 非白名单文件引用了 exploration 包')

@@ -15,7 +15,7 @@ import numpy as np
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import vine_shop
 from src.resolution import normalize_frame
-from tests.test_vine_discard import PixelFeatures, hit_on, template
+from tests.test_vine_discard import PixelFeatures, hit_on, paste, template
 from tests.test_vine_shop_title import SIZES, page
 
 SLOT = (0, 222)         # 左下格，两张原图都是这一格
@@ -46,6 +46,39 @@ def whole(frame):
 
 
 class EmptySlotTests(unittest.TestCase):
+    def test_small_window_keeps_the_ledger_and_unaffordable_goods_on_the_shelf(self):
+        self.addCleanup(normalize_frame, np.zeros((1080, 1920, 3), np.uint8))
+        for size in ((1280, 720), (1366, 768), (1600, 900)):
+            with self.subTest(size=size):
+                frame = page(0., drop=('refresh',))
+                for x, y in vine_shop.SLOTS:
+                    paste(frame, 'shop_buy', (865+x, 460+y))
+                for x, y, r, b, sigma in ((279, 15, 355, 104, 1.35), (810, 440, 1500, 730, 1.1)):
+                    frame[y:b, x:r] = cv2.GaussianBlur(frame[y:b, x:r], (0, 0), sigma)
+                frame = normalize_frame(cv2.resize(frame, size, interpolation=cv2.INTER_AREA))
+                hit = hit_on(frame, MARKS)
+                self.assertFalse(hit('vine_shop_ledger', 279, 15, 355, 104))
+                self.assertFalse(hit('vine_shop_buy', 851, 450, 938, 500))
+                frame[290:470, 449:463] = (30, 140, 170)
+                labels = {(92, 374): ('5', '更换'), (86, 406): ('烟熏拉格',), (72, 232): ('3', '购买'),
+                          (290, 712): ('烟熏拉格', '提升三二互证等级,+25传闻+3可信度')}
+                task = NS(ocr=lambda frame, **kw: [NS(name=w) for w in labels.get(frame.shape[:2], ())])
+                self.assertTrue(vine_shop._shop(frame, hit, task))
+                self.assertEqual(vine_shop._shelf(frame, task, hit), ('烟熏拉格',)*4)
+                self.assertFalse(vine_shop._extra_offers(frame, task, hit, 2))
+                offer, = vine_shop._extra_offers(frame, task, hit, 3)
+                self.assertEqual((offer.name, offer.point), ('烟熏拉格', (894, 475)))
+                self.assertTrue(vine_shop._lit(frame, offer.point))
+                frame[450:500, 851:938] //= 2
+                self.assertFalse(vine_shop._lit(frame, offer.point))
+                frame[450:500, 851:938] = 0
+                self.assertIsNone(vine_shop._shelf(frame, task, hit))
+                frame[15:104, 279:355] = 0
+                self.assertFalse(vine_shop._shop(frame, hit, task))
+        for size in ((1920, 1080), (2560, 1440)):
+            frame = normalize_frame(np.zeros((size[1], size[0], 3), np.uint8))
+            self.assertIsNone(vine_shop.buy_button(frame, lambda *a, **k: None, 0, 0))
+
     def buy(self, frame):
         """买左下格的升级，8 条线索买完剩 5 条。返回 (成交与分值, 记录是否还在, 点击次数)。"""
         native = Mock()
@@ -66,7 +99,7 @@ class EmptySlotTests(unittest.TestCase):
             with self.subTest(size=size):
                 frame = shop(33, size)
                 self.assertLess(whole(frame), .90)
-                self.assertEqual(self.buy(frame), ((True, {}), False, 1))
+                self.assertEqual(self.buy(frame), ((True, {'同族': (65, 9)}), False, 1))
 
     def test_arm_without_the_sign_is_not_an_empty_slot(self):
         for size in SIZES:

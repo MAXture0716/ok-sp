@@ -101,11 +101,11 @@ class Evening(Game):
     def read_reward(self, frame, task, hit, *, why=None):
         title = '竞秘成功' if self.won else '竞秘失败'
         if self.page == 'paid':
-            return Reward('paid', title, self.energy) if self.claimed() <= self.receipts else None
+            return Reward('paid', title, self.energy, 300) if self.claimed() <= self.receipts else None
         if self.energy < COST:
             why.append('energy')
             return None
-        return Reward('ready', title, self.energy, (1330, 989) if self.won else (1306, 988))
+        return Reward('ready', title, self.energy, 300, (1330, 989) if self.won else (1306, 988))
 
     def claimed(self):
         return self.keys().count('vine_claim')

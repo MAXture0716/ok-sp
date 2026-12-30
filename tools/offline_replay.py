@@ -428,13 +428,11 @@ def table_slots(image, hand_size, hit):
     """逐牌位的读牌结果，不含牌面。改前：牌顶超出容差（#198 之前）或同牌面的牌
     出现第二次（#196 之前）时整手拒绝。"""
     from unittest.mock import patch
-    from src.daily_flow.modules import vine_recog, vine_rules
+    from src.daily_flow.modules import vine_recog
     read = ('已读出', '灰纹牌')
     live = [row['结果'] for row in vine_recog.slot_report(image, hand_size, hit) or ()]
     with patch.object(vine_recog, 'LIVE_REST_COUNTS', new=vine_recog.HAND_COUNTS):
         rows, stopped = vine_recog.slot_report(image, hand_size, hit, measure=True), False
-    if hand_size not in vine_rules.LIVE_HAND_COUNTS:
-        live = ['实机未启用'] * len(live)
     for row, now in zip(rows or (), live):
         after = row.pop('结果')
         before = '未读到（整手已拒绝）' if stopped else after
@@ -459,11 +457,10 @@ def table_report(images, features, hand_size=8):
     """逐张给出牌桌证据得分和改前、改后判定。每张都是新的 Player，不沿用上一张。
 
     改前指 #187、#196、#198 之前：没有弃牌按钮局部复核，手牌中有两张牌面相同或一张牌顶超出容差时整手拒绝。
-    #198 的规则对所有张数都试算；实机未启用的张数，读得出时标明「仅离线」。
-    10 张手牌在 #193 之前不支持，牌位是推算的，实机也未启用。"""
+    改前也不支持十张手牌（#193）。只有试用 #198 的亮底复核才能读出时，标明「仅离线」。"""
     from unittest.mock import patch
     from src.daily_flow.activities import Feature, unique_hit
-    from src.daily_flow.modules import vine, vine_recog, vine_rules
+    from src.daily_flow.modules import vine, vine_recog
 
     def matcher(image, prefix='sp_auto_vine_'):
         def hit(name, x, y, r, b, threshold=.90):
@@ -499,9 +496,7 @@ def table_report(images, features, hand_size=8):
                 (nullcontext() if review else patch.object(vine.Player, '_review_table', new=lambda *args: None)), \
                 (nullcontext() if review else patch.object(vine, 'read_hand', new=unique_only)), \
                 patch.object(vine_recog, 'LIVE_REST_COUNTS', new=(
-                    vine_recog.HAND_COUNTS if trial else vine_recog.LIVE_REST_COUNTS if review else ())), \
-                patch.object(vine_rules, 'LIVE_HAND_COUNTS', new=(
-                    vine_rules.HAND_COUNTS if trial else vine_rules.LIVE_HAND_COUNTS)):
+                    vine_recog.HAND_COUNTS if trial else vine_recog.LIVE_REST_COUNTS if review else ())):
             try:
                 state = player.step(image, SimpleNamespace(), hit)
             except RuntimeError as error:
@@ -534,8 +529,6 @@ def table_report(images, features, hand_size=8):
         after, trial = judge(image, True), judge(image, True, trial=True)
         if after['判定'] != trial['判定'] == '牌桌已确认':
             after = dict(trial, 判定=trial['判定']+OFFLINE_ONLY)
-        elif hand_size not in vine_rules.LIVE_HAND_COUNTS:
-            after = trial
         row = vine_recog.corner_row(image)
         hints, shown = [], scores['手牌数 8/8']
         eight = shown['得分'] is not None and shown['得分'] >= shown['阈值']

@@ -10,52 +10,23 @@ from unittest.mock import Mock, patch
 try:
     import numpy  # noqa: F401  combat 模块依赖 NumPy
     from src.daily_flow.modules import combat
+    from src.daily_flow.axis_sender import Clock
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
         raise
     combat = None
+    Clock = object
 
 DT = .04  # 合成场景的取帧间隔
 # 真实 _controller 只接受这些名字；鼠标三键走 pynput，其余走 OK 的 _key_controller。
 BUTTONS = {'left', 'right', 'middle', 'shift', 'q', 'e'}
 
 
-class Sim:
-    """单线程离散时钟。计时器到点后按时间顺序回调，代替 threading.Timer。"""
-
+class Sim(Clock):
     def __init__(self):
-        self.now = 0.
-        self.timers = []
+        super().__init__()
         self.events = []
         self.down = set()
-
-    def advance(self, until):
-        while True:
-            due = [t for t in self.timers if t.live and t.at <= until]
-            if not due:
-                break
-            timer = min(due, key=lambda t: t.at)
-            timer.live = False
-            self.now = max(self.now, timer.at)
-            timer.fn(*timer.args)
-        self.now = max(self.now, until)
-
-    def timer(self, seconds, fn, args=()):
-        sim = self
-
-        class FakeTimer:
-            daemon = False
-
-            def __init__(self):
-                self.at, self.fn, self.args, self.live = sim.now + seconds, fn, args, False
-
-            def start(self):
-                self.live = True
-                sim.timers.append(self)
-
-            def cancel(self):
-                self.live = False
-        return FakeTimer()
 
     def press(self, button):
         assert button in BUTTONS, button
@@ -81,7 +52,7 @@ def frames(spec, start=0.):
 
 
 def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False, simple=None, info=None, timed=True,
-        qte=None, holder=None, touch_at=None, click_at=None):
+        qte=None, holder=None, touch_at=None, click_at=None, sender=None):
     """返回 (sim, 结束信息或异常)。sequence 为 [(时间, 种类)]。"""
     sim, clicks = Sim(), [] if click_at is None else [click_at]
     if holder is not None:
@@ -90,7 +61,9 @@ def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False, simple
                 skill_ready=False, skill_dim=False, ultimate_dim=False, lock_hint=False,
                 parry=False, dodge=False)
     states = {'A': base, 'P': dict(base, parry=True), 'D': dict(base, dodge=True),
-              'U': {'page': 'unknown', 'label': '未确认'}, 'C': {'page': 'cleared', 'label': '敌人已全部击败'}}
+              'U': {'page': 'unknown', 'label': '未确认'},
+              'V': {'page': 'unknown', 'label': '未确认', 'clock': True, 'prompts_valid': True},
+              'C': {'page': 'cleared', 'label': '敌人已全部击败'}}
     pending = iter(sequence)
     current = [None]
     window = SimpleNamespace(hwnd=7)
@@ -143,6 +116,7 @@ def run(sequence, *, parry=True, attack=True, focus_at=None, dodge=False, simple
         try:
             result = combat.run_combat(task, native, SimpleNamespace(assert_valid=Mock()),
                                        SimpleNamespace(assert_clear=Mock()),
+                                       **({} if sender is None else dict(sender=sender, choose_attack=sender.choose)),
                                        **({} if simple is None else dict(
                                            untimed=True, lost_after=8.,
                                            person=SimpleNamespace(
@@ -385,6 +359,42 @@ class DodgeTimingTests(unittest.TestCase):
         presses = [b for _, k, b in sim.events if k == 'down' and b != 'left']
         self.assertEqual(presses, ['right', 'shift'])
         self.assertEqual(sim.down, set())
+
+    def test_axis_keeps_its_plan_over_a_few_unread_pictures(self):
+        """打轴：倒计时还在、只是漏认几张，旧计划不停，认回来两张才接着排。
+
+        倒计时也不见了（演出、菜单、打完）、出了提示或太久认不全，第一张就停。"""
+        def log(spec, **k):
+            holder, seen = [], []
+
+            class Plan:
+                until = presses = attacks = 0
+                start = check = close = lambda *_: None
+
+                def live(self):
+                    return holder[0].now < self.until
+
+                def pause(self):
+                    if self.until:
+                        seen.append((round(holder[0].now, 2), '停'))
+                    self.until = 0
+
+                def choose(self, frame, state, now):
+                    self.until = now+.5
+                    seen.append((round(now, 2), '排'))
+                    return [1]
+            run(frames(spec), simple=False, holder=holder, sender=Plan(), **k)
+            return seen
+        for spec, back in (('4A V 4A', .2), ('4A 3V 4A', .28), ('4A 10V 4A', .56)):
+            with self.subTest(spec):
+                got = log(spec)
+                self.assertNotIn('停', [what for t, what in got if t <= back+.12])
+                self.assertNotIn((back, '排'), got)
+                self.assertIn((round(back+DT, 2), '排'), got)
+        stops = {'4A 16V 4A': .64, '4A U 4A': .16, '4A 2V U 4A': .24, '4A P 4A': .16, '4A D 4A': .16, '4A C': .16}
+        for spec, at in stops.items():
+            with self.subTest(spec):
+                self.assertEqual(next(t for t, what in log(spec, dodge=True) if what == '停'), at)
 
     def test_untimed_fight_releases_when_all_down_and_ends_soon_after(self):
         info = Mock()

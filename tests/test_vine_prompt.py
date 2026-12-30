@@ -20,9 +20,9 @@ import numpy as np
 from src.daily_flow import failure
 from src.daily_flow.modules import vine, vine_prompt
 from src.daily_flow.modules.vine_plan import ES_POLICY, LOCAL_POLICY, POLICY_OPTION
-from src.daily_flow.modules.vine_prompt import BLANK, PROMPT_POINT, START
+from src.daily_flow.modules.vine_prompt import BLANK, GOAL, PROMPT_POINT, START
 from src.resolution import normalize_frame
-from tests.test_vine_discard import FEATURES, hit_on, paste, template
+from tests.test_vine_discard import FEATURES, cloth, hit_on, paste, template
 from tests.test_vine_long_animation import AFTER, play_choice
 from tests.test_vine_receipt import DISCARD3, H0 as FIRST, H1 as SECOND, H2 as THIRD, H3 as FOURTH, PLAY1, PLAY_KEY, Table, corner_tilt, select
 from tests.test_vine_redeal import H0, Features, Harness, Scene
@@ -76,9 +76,9 @@ def mixing(target):
     return best[1]
 
 
-def shrink(frame, factor):
-    """标题字号比模板大 factor 倍。"""
-    image, x, y = template('start')
+def shrink(frame, factor, key='start'):
+    """标题（或 key 指定的那行）字号比模板大 factor 倍。"""
+    image, x, y = template(key)
     area = cv2.copyMakeBorder(image, 20, 20, 20, 20, cv2.BORDER_REPLICATE)
     h, w = area.shape[:2]
     frame[y-20:y-20+h, x-20:x-20+w] = cv2.warpAffine(
@@ -161,6 +161,25 @@ class ReportedPageTests(unittest.TestCase):
                 with patch.object(vine_prompt, 'SCALES', new=(1.,)):        # 不允许缩放时认不出
                     self.assertFalse(vine_prompt.lettering_confirmed(frame, BLANK))
 
+    def test_score_line_kept_its_old_size_after_the_window_changed(self):
+        """在牌桌里换过窗口大小：标题和继续提示完全对上，只有「对手得分」窄 3%。12-27 实机 1080p 整块 .70。"""
+        for size in ((1280, 720), (1920, 1080), QHD, (3840, 2160)):
+            frame = page('round', .97, 1.).copy()
+            shrink(frame, .955, 'goal')        # 合成图连底条一起缩，取这个数时整块得分和实机一样
+            raw = frame if size == (1920, 1080) else cv2.resize(frame, size, interpolation=cv2.INTER_CUBIC)
+            with self.subTest(size=size):
+                self.assertLess(score(normalize_frame(raw), 'goal', GOAL), vine.ROUND_GOAL[2])
+                before = step(raw, before=True)
+                self.assertEqual((before['page'], before['gap']), ('unknown', ('回合开始页', '对手得分')))
+                player = vine.Player()
+                state = step(raw, player=player)
+                self.assertEqual((state['page'], state['click']), ('round', CONTINUE))
+                self.assertEqual(player.prompt_basis[GOAL.text], 'lettering')
+                with patch.object(vine, 'lettering_confirmed', new=lambda *a: False):
+                    self.assertEqual(step(raw, texts={GOAL.ocr: '对手得分', BLANK.ocr: BLANK.text, START.ocr: START.text})['page'], 'round')
+                    for text in ('对手得分1500', '胜利奖励', ''):
+                        self.assertEqual(step(raw, texts={GOAL.ocr: text, BLANK.ocr: BLANK.text, START.ocr: START.text})['page'], 'unknown')
+
     def test_text_read_is_the_alternative_and_must_be_the_whole_sentence(self):
         raw = page('round', .70)
         with patch.object(vine, 'lettering_confirmed', new=lambda *a: False):
@@ -188,6 +207,17 @@ class StillRefusedTests(unittest.TestCase):
             self.refuse(page(kind, .70, strength=.2), (place, '继续提示'))        # 还在淡入
             page.cache_clear()
 
+    def test_only_the_score_line_itself_counts(self):
+        """同一位置换成别的字，字号正好也小一点，都不算对手得分。"""
+        for order in ((0, 1, 2, 2), (0, 1, 3, 2), (1, 0, 2, 3), (2, 2, 3, 3)):
+            frame = page('round', .97, 1.).copy()
+            image, x, y = template('goal')
+            for to, source in enumerate(order):
+                (a, b), (c, d) = GOAL.columns[to], GOAL.columns[source]
+                frame[y:y+46, x+a:x+b] = cv2.resize(image[:, c:d], (b-a, 46))
+            with self.subTest(order=order), patch.object(vine, 'ROUND_GOAL', new=(*vine.ROUND_GOAL[:2], .999)):
+                self.refuse(frame, ('回合开始页', '对手得分'))
+
     def test_other_titles_in_the_same_lettering(self):
         for order in ((0, 1, 2, 2), (0, 1, 3, 3), (0, 0, 2, 3), (1, 1, 2, 3)):
             frame = page('round', .97, 1.).copy()
@@ -201,7 +231,7 @@ class StillRefusedTests(unittest.TestCase):
 
     def test_limits_are_pinned(self):
         self.assertEqual((vine_prompt.PROMPT_FLOOR, PROMPT_POINT), (.50, (962, 972)))
-        for line, edge in ((BLANK, .60), (START, .70)):
+        for line, edge in ((BLANK, .60), (START, .70), (GOAL, .70)):
             x, y = line.centre
             for seen, wanted in (((edge+.01, .16, (x, y)), True), ((edge-.01, .9, (x, y)), False),
                                  ((.9, .14, (x, y)), False), ((.9, .9, (x+12, y-8)), True), ((.9, .9, (x+13, y)), False),
@@ -539,6 +569,80 @@ class FlowTests(unittest.TestCase):
                     self.assertNotIn('手牌', cause.reason)
 
 
+class BrightPromptTests(unittest.TestCase):
+    def tearDown(self):
+        page.cache_clear()
+
+    def patterned(self, kind='win', **kw):
+        # 让亮色褶皱透过提示，整块模板低于 .50，字仍清晰。
+        frame = page(kind, .70, 1., **kw).copy()
+        area = frame[940:1000, 820:1104]
+        area[:] = np.clip(area*.70 + cloth(1, 284, 60)[:, :, None]*123 + 38, 0, 255)
+        return frame
+
+    def read(self, frame, *words, reconnect=False):
+        reads = []
+
+        def ocr(frame, **kw):
+            if frame.shape[:2] == (96, 476) and reconnect:
+                return [NS(name='网络重新连接中…')]
+            if frame.shape[:2] != (120, 568):
+                return []
+            reads.append(1)
+            return [NS(name=word) for word in words]
+
+        state = vine.Player().step(frame, NS(ocr=ocr), hit_on(frame))
+        return state, len(reads)
+
+    def test_only_the_full_hint_on_both_round_pages(self):
+        for kind in RESULT:
+            frame = self.patterned(kind)
+            self.assertLess(score(frame, 'blank', BLANK), BLANK.near)
+            for text in (BLANK.text, '点击空自处继续'):
+                with self.subTest(kind=kind, text=text):
+                    state, reads = self.read(frame, text)
+                    self.assertEqual((state['page'], state.get('click'), reads), (RESULT[kind], CONTINUE, 1))
+            for words in ((), ('点击空白处关闭',), ('点击空白处继',), ('点击空白处继续吧',),
+                          ('点击空日处继续',), (BLANK.text, '确定')):
+                with self.subTest(kind=kind, words=words):
+                    state, reads = self.read(frame, *words)
+                    self.assertEqual((state['page'], reads), ('unknown', 1))
+
+    def test_skip_read_when_already_confirmed_or_not_ready(self):
+        for kind in RESULT:
+            for target in (.97, .70):
+                state, reads = self.read(page(kind, target, 1.))
+                self.assertEqual((state['page'], reads), (RESULT[kind], 0))
+        for frame in (self.patterned(order=None), self.patterned(strength=.2), self.patterned()//2,
+                      self.patterned(drop=('win_clue',)), self.patterned('round', drop=('start',)),
+                      self.patterned(extra=('rule',)), self.patterned(extra=('notice',))):
+            state, reads = self.read(frame, BLANK.text)
+            self.assertNotIn('click', state)
+            self.assertEqual(reads, 0)
+
+    def test_reconnect_covers_a_readable_hint(self):
+        frame = self.patterned()
+        frame[630:653, 865:1055:5] = 180
+        state, reads = self.read(frame, BLANK.text, reconnect=True)
+        self.assertEqual((state['page'], reads), ('unknown', 0))
+
+    def test_read_again_before_click(self):
+        flow = Flow(self, ('win', 'end'))
+        flow.scenes['win'] = PixelScene(self.patterned())
+        reads = []
+
+        def ocr(frame, **kw):
+            if frame.shape[:2] != (120, 568):
+                return []
+            reads.append(flow.native.point)
+            return [] if flow.native.point else [NS(name=BLANK.text)]
+
+        flow.task.ocr = ocr
+        self.assertIn('发送前复核 3 次未通过', flow.run())
+        self.assertEqual(flow.inputs, [])
+        self.assertEqual(reads[:3], [None, None, CONTINUE])
+
+
 class NarrowClueTests(unittest.TestCase):
     """玩家反馈（12-25）：窗口模式每次打赢回合，都停在「竞秘成功」页等新手牌，最后报新手牌没有恢复。
 
@@ -717,7 +821,8 @@ class DismissedRoundTests(unittest.TestCase):
 
         def shown(player):
             hide = ('strategy', '_audit_run', '_round_clicked')
-            return ({k: v for k, v in vars(player).items() if k not in hide},
+            # 倍速按整桌记，两个牌手各有一份，比里面的内容。
+            return ({k: vars(v) if k == 'before_card' else v for k, v in vars(player).items() if k not in hide},
                     {k: v for k, v in vars(player.strategy).items()})
         self.assertEqual(shown(clicked), shown(skipped))
         fresh = vine.Player()

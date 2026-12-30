@@ -40,6 +40,31 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(dict(self.config), self.original)
         self.assertEqual(self.path.read_bytes(), self.before)
 
+    def test_review_shows_goal_and_local_permission(self):
+        from src.daily_flow import consumption_plan as cp
+        self.config.update({cp.GOAL: True, cp.ONLY: False, cp.RATE: cp.RATE_AUTO})
+        data = plans.capture({**self.config, cp.ONLY: True, '自动历练': True})
+        shown = dialog.review(self.task, data)
+        self.assertIn('按培养目标（仅当前危情等级）', dict(shown.lines)['历练目标'])
+        self.assertNotIn('实战锻炼', str(shown.lines))
+        self.assertIn('自动选择', dict(shown.lines)['精力设置'])
+        self.assertNotIn(cp.ALLOW, shown.patch)
+        self.assertIn('未允许', dict(shown.lines)['历练授权'])
+
+    def test_review_and_result_agree_when_this_machine_has_a_list(self):
+        from src.daily_flow import consumption_plan as cp
+        target = next(iter(cp.TRAIN_TARGETS))
+        old = plans.capture({**self.config, '日常筹备': plans.training_options.CHOOSE})
+        self.config.update({cp.GOAL: False, cp.ONLY: True, cp.TRAIN_MODE_KEY: cp.MODE_ALL,
+                            cp.TRAIN_ALL_PLAN_KEY: json.dumps([{'target': target}])})
+        shown = dialog.review(self.task, old)
+        self.assertEqual(dict(shown.lines)['历练目标'], '按本机的全部消耗清单')
+        self.assertNotIn(cp.GOAL, shown.patch)
+        self.config.update({cp.TRAIN_ALL_PLAN_KEY: '[]'})
+        shown = dialog.review(self.task, old)
+        self.assertIn('按培养目标（仅当前危情等级）', dict(shown.lines)['历练目标'])
+        self.assertIs(shown.patch[cp.GOAL], True)
+
     def test_apply_once_and_keep_local_settings(self):
         shown = dialog.review(self.task, self.data)
         self.unchanged()

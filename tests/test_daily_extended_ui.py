@@ -19,7 +19,7 @@ def daily(config=None):
     """真实对象不需要；只需要 type(task).__name__ == 'DailyUnifiedTask'。"""
     DailyUnifiedTask = type('DailyUnifiedTask', (), {})
     task = DailyUnifiedTask()
-    task.config = dict(config or {})
+    task.config = {tr.ALLOW: True, **(config or {})}
     return task
 
 
@@ -43,6 +43,21 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(
             extended.training_summary(daily({AUTO: True, cp.TRAIN_MODE_KEY: '旧消耗方式'})),
             '消耗方式设置待调整')
+
+    def test_missing_permission_is_said_on_the_card(self):
+        # 12-29 实机：恢复默认后只打开了「自动历练」，卡片写着「按培养目标 · 全部消耗」，日常却没有打。
+        chosen = {cp.MODE_COUNT: {cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config(((FIRST, 60),))},
+                  cp.MODE_ALL: {cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config((FIRST,))},
+                  cp.MODE_LEGACY: {tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.RATE: tr.SINGLE,
+                                   tr.BUDGET: 90, tr.RESERVE: 0}}
+        for mode, plan in chosen.items():
+            for goal in (True, False):
+                config = {AUTO: True, cp.GOAL: goal, cp.TRAIN_MODE_KEY: mode, **plan}
+                with self.subTest(mode=mode, goal=goal):
+                    self.assertEqual(extended.training_summary(daily({**config, tr.ALLOW: False})),
+                                     '已开启 · 还没允许消耗精力')
+                    self.assertNotIn('还没允许', extended.training_summary(daily(config)))
+        self.assertEqual(extended.training_summary(daily({AUTO: False, tr.ALLOW: False})), '未开启')
 
     def test_count_mode_lists_copies_and_total_energy(self):
         entries = ((FIRST, 60), (SECOND, 30))
@@ -109,6 +124,21 @@ class SheetAdaptationTests(unittest.TestCase):
         self.assertEqual(extended.sheet_field_keys(
             daily({cp.TRAIN_MODE_KEY: cp.MODE_ALL}), [AUTO, cp.EDIT_TRAIN_PLAN_KEY]), [AUTO, cp.EDIT_TRAIN_PLAN_KEY])
         self.assertEqual(extended.sheet_field_keys(daily({cp.TRAIN_MODE_KEY: cp.MODE_ALL}), [AUTO]), [AUTO])
+
+    def test_legacy_mode_offers_the_category_and_its_dungeon(self):
+        """旧版预算照手选的副本打：看不到也改不了的话，玩家不知道它会去打哪个。"""
+        picked = {tr.TARGET: '行装整顿', '行装整顿': '请选择副本', '日常筹备': tr.EXERCISE}
+        page = [cp.GOAL, cp.TRAIN_MODE_KEY, cp.EDIT_TRAIN_PLAN_KEY, cp.RATE_KEY, tr.BUDGET]
+        legacy = daily({cp.TRAIN_MODE_KEY: cp.MODE_LEGACY, **picked})
+        for keys in (page, [k for k in page if k != cp.EDIT_TRAIN_PLAN_KEY]):
+            self.assertEqual(extended.sheet_field_keys(legacy, keys),
+                             [cp.GOAL, cp.TRAIN_MODE_KEY, tr.TARGET, '行装整顿', cp.RATE_KEY, tr.BUDGET])
+        legacy.config[tr.TARGET] = '日常筹备'          # 换了分类，跟着换成那一类的副本
+        self.assertEqual(extended.sheet_field_keys(legacy, page)[2:4], [tr.TARGET, '日常筹备'])
+        legacy.config[tr.TARGET] = '不刷'              # 旧设置里留下的值，没有对应的副本
+        self.assertEqual(extended.sheet_field_keys(legacy, page)[2:4], [tr.TARGET, cp.RATE_KEY])
+        for mode in (cp.MODE_COUNT, cp.MODE_ALL, cp.MODE_NONE):
+            self.assertNotIn(tr.TARGET, extended.sheet_field_keys(daily({cp.TRAIN_MODE_KEY: mode, **picked}), page))
 
     def test_sheet_width_depends_on_mode(self):
         for mode, width in ((cp.MODE_COUNT, 430), (cp.MODE_ALL, 316), (cp.MODE_LEGACY, 316),

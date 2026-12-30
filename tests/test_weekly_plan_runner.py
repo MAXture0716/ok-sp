@@ -104,6 +104,19 @@ class WeeklyPlanModuleTests(unittest.TestCase):
         self.assertIsNone(energy.pending)
         self.assertFalse(self.task.shared_budget.locked)
 
+    def test_not_enough_energy_ends_the_plan_without_trying_the_other_dungeon(self):
+        """精力不够时另一个副本也一样领不到：到此收尾，不算失败；前面领到的照算。"""
+        poor = result(ModuleStatus.SKIPPED_NO_WORK, actions=0, verified=0, note='当前精力不够 60，没有进去打')
+        for before, status in ((0, ModuleStatus.SKIPPED_NO_WORK), (1, ModuleStatus.COMPLETED)):
+            with self.subTest(before=before):
+                FakeSingle.calls, FakeSingle.script = [], [result(ModuleStatus.COMPLETED)]*before+[poor]
+                done = self.run_module()
+                self.assertIs(done.status, status)
+                self.assertIs(done.returned_home, True)
+                self.assertEqual(len(FakeSingle.calls), before+1)
+                self.assertEqual(done.verified_actions, before)
+                self.assertIn('精力不够 60', done.note)
+
     def test_revoked_second_battle_after_first_completed_is_partial(self):
         FakeSingle.script = [result(ModuleStatus.COMPLETED),
                              result(ModuleStatus.NOT_AUTHORIZED, actions=1, verified=0, home=False,

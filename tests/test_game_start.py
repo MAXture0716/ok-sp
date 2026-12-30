@@ -76,6 +76,7 @@ class GameStartTests(unittest.TestCase):
         self.assertIn('启动器', self.start(proc))
         self.assertFalse(self.sent)
 
+    @patch.dict(sys.modules, {'winreg': None})
     def test_missing_global_launcher_does_not_fall_back_to_taptap(self):
         self.install()
         root = self.desktop / 'SilverPalaceLauncherGlobal'
@@ -101,6 +102,26 @@ class GameStartTests(unittest.TestCase):
             self.start()
             self.start(SimpleNamespace(info={'name': GAME_EXE.upper()}))
         self.assertEqual(self.sent, [TAPTAP_URL])
+
+    def test_shortcut_stays_fixed_and_read_error_is_refused(self):
+        from src.game_start import validate_shortcut
+        self.install()
+        self.assertTrue(validate_shortcut(self.shortcut))
+        with patch.object(Path, 'read_bytes', side_effect=OSError('gone')):
+            self.assertFalse(validate_shortcut(self.shortcut))
+        reordered = ('taptap://taptap.com/app?platform=pc&game_type=pc&app_id=754910'
+                     '&auto_launch=true&ch_src=desktop---')
+        self.install(reordered)
+        self.assertFalse(validate_shortcut(self.shortcut))
+
+    def test_custom_install_dir_is_not_treated_as_official_launcher(self):
+        # 放宽目录名会把「游戏库」整个目录当成启动器根目录，关闭启动器时可能误杀其他程序。
+        root = self.desktop / 'MySilverPalace'
+        game = root / 'Silver Palace' / 'SilverPalace' / 'Binaries' / 'Win64' / GAME_EXE
+        game.parent.mkdir(parents=True)
+        game.touch()
+        (root / 'Launcher.exe').touch()
+        self.assertIsNone(native_launcher(game))
 
 
 @unittest.skipUnless(sys.platform == 'win32', '需要 Windows Win32 窗口命中测试')
@@ -300,6 +321,144 @@ class LauncherActivateAndOcrFallbackTests(unittest.TestCase):
         ):
             center, _ = _extract_play_box(bad, 1280, 720)
             self.assertIsNone(center)
+
+        # 容忍播放符号粘字与词内空白，跳过异常坐标，但同区出现更新/下载/登录等阻止按钮时拒点
+        center, _ = _extract_play_box([
+            ([[100]], ('坏框', 0.99)),
+            (box(1000, 650), ('▶开 始 游 戏', 0.96)),
+            (box(850, 650), ('更新日志', 0.98)),
+        ], 1280, 720)
+        self.assertEqual(center, (1000.0, 650.0))
+        for blocker in ('更新', '立即更新', '下载中 45%', '预下载', '暂停', '修复', '登录', '下载游戏',
+                        '立即登录', '客户端更新', 'Update', 'Download', '下载1.2GB/5GB', '128MB/2.4GB'):
+            for score in (0.96, 0.5):
+                center, reason = _extract_play_box([
+                    (box(250, 620), ('开始游戏', 0.96)),
+                    (box(1120, 650), (blocker, score)),
+                ], 1280, 720)
+                self.assertIsNone(center, blocker)
+                self.assertNotIn(blocker, reason or '')
+        # 公告里带引号的「开始游戏」不是按钮
+        for quoted in ('「开始游戏」', '"开始游戏"', '开始游戏吧'):
+            center, _ = _extract_play_box([(box(1000, 650), (quoted, 0.96))], 1280, 720)
+            self.assertIsNone(center, quoted)
+
+    def test_says_play_is_fail_closed_after_normalising_whitespace(self):
+        for own, inner in (
+            ('开始游戏', []),
+            ('开始\u200b 游戏', []),
+            ('', ['开始游戏']),
+            ('开始游戏', ['开始\u3000游戏']),
+        ):
+            play = LauncherPlay()
+            with patch('src.game_start.control_labels', return_value=(own, inner)):
+                self.assertTrue(play._says_play(object(), object(), object()), (own, inner))
+        for own, inner in (
+            ('开始游戏', ['更新']),
+            ('开始游戏', ['下载中 45%']),
+            ('开始游戏', ['Update']),
+            ('开始游戏', ['Download 1.2GB/3.4GB']),
+            ('开始游戏', ['128MB/2.4GB']),
+            ('开始游戏', ['正在获取资源']),
+            ('开始游戏', ['实名认证']),
+            ('开始游戏', ['国服']),
+            ('', ['开始游戏', '更新']),
+            ('更新', []),
+            ('更新后开始游戏', []),
+            ('开始游戏(更新)', []),
+            ('开始游戏…', []),
+        ):
+            play = LauncherPlay()
+            with patch('src.game_start.control_labels', return_value=(own, inner)):
+                self.assertFalse(play._says_play(object(), object(), object()), (own, inner))
+                self.assertEqual(play.state, 'label', (own, inner))
+
+    def test_modal_blocks_ocr_fallback_for_global_zero_controls_and_cn_empty_status(self):
+        import numpy as np
+        from tests.test_launcher_start import API, Element
+
+        class FakeAuto:
+            def __init__(self, root):
+                self.root = root
+
+            def ElementFromHandle(self, _hwnd):
+                return self.root
+
+            def CreatePropertyCondition(self, prop, val):
+                return lambda e: getattr(e, prop) == val
+
+            def CreateAndCondition(self, a, b):
+                return lambda e: a(e) and b(e)
+
+            def CreateOrCondition(self, a, b):
+                return lambda e: a(e) or b(e)
+
+            def CreateTrueCondition(self):
+                return lambda e: True
+
+        ocr_lib = SimpleNamespace(ocr=lambda _crop: [
+            [([[900, 120], [1020, 120], [1020, 160], [900, 160]], ('▶开始游戏', 0.96))]
+        ])
+        cases = (
+            ('global_zero_controls', Path('D:/Games/SilverPalaceLauncherGlobal/Launcher.exe'), ()),
+            ('cn_empty_status_button', self.launcher, (Element('', 50000, 'GameStatusButton'),)),
+            ('cn_zero_controls', self.launcher, ()),
+        )
+        for name, exe, children in cases:
+            with self.subTest(case=name):
+                root = Element('', 50032, 'MainWindow', *children,
+                               Element('登录', 50032, 'Login', modal=True), pid=17)
+                target = LauncherWindow(16, 17, 5.0, exe, (1, 2, 3))
+                play = LauncherPlay()
+                with patch('src.game_start._launcher_windows', return_value=([target], False)), \
+                     patch.object(play, '_in_front', return_value=True), \
+                     patch('src.game_start._run_uia', side_effect=lambda fn: fn(FakeAuto(root), API)), \
+                     patch('src.game_start._capture_launcher_rect',
+                           return_value=(np.zeros((720, 1280, 3), np.uint8), self.rect)), \
+                     patch('src.game_start._get_ocr_lib', return_value=ocr_lib), \
+                     patch('src.game_start._point_belongs_to_window', return_value=True), \
+                     patch('src.game_start._click_screen_point') as click:
+                    self.assertIsNone(play.poll(lambda: False))
+                    self.assertEqual(play.state, 'popup')
+                    self.assertFalse(play.attempted)
+                    click.assert_not_called()
+
+    def test_ocr_find_play_point_skips_malformed_coordinates(self):
+        import numpy as np
+        from src.game_start import _ocr_find_play_point
+
+        bad_and_good = SimpleNamespace(ocr=lambda _crop: [[
+            ([[100]], ('坏框', 0.99)),
+            ([None], ('空点', 0.99)),
+            ([['x', 'y']], ('非数字', 0.99)),
+            ([[960, 100], [1040, 100], [1040, 140], [960, 140]], ('▶开 始 游 戏', 0.96)),
+        ]])
+        with patch('src.game_start._capture_launcher_rect',
+                   return_value=(np.zeros((720, 1280, 3), np.uint8), self.rect)), \
+             patch('src.game_start._get_ocr_lib', return_value=bad_and_good):
+            point, rect, reason = _ocr_find_play_point(self.target)
+        self.assertEqual((rect, reason), (self.rect, None))
+        self.assertEqual(point, (1100, 580))
+
+    def test_global_non_play_status_sets_label_instead_of_ocr_fallback(self):
+        api = SimpleNamespace(
+            UIA_ButtonControlTypeId=50000, UIA_WindowIsModalPropertyId='modal',
+            TreeScope_Descendants='descendants',
+        )
+        auto = SimpleNamespace(CreatePropertyCondition=lambda prop, val: (prop, val))
+        root = SimpleNamespace(FindFirst=lambda scope, cond: None)
+        btn = SimpleNamespace(CurrentClassName='GameStatusButton', CurrentName='开始游戏')
+        rect = SimpleNamespace(left=0, top=0, right=100, bottom=50)
+        for status, state in (('开始游戏 更新', 'label'), ('开始游戏 Update', 'label'),
+                              ('开始游戏 1.2GB/5GB', 'label'), ('', 'no_button')):
+            play_g = LauncherPlay()
+            with patch('src.game_start.play_controls', return_value=[btn]), \
+                 patch.object(play_g, '_ready', return_value=True), \
+                 patch('src.game_start.launcher_button_status', return_value=(status, rect)), \
+                 patch('src.child_session_agent._click_launcher_button') as click:
+                play_g._global_button(root, auto, api, self.target, lambda: False)
+                click.assert_not_called()
+            self.assertEqual(play_g.state, state, status)
 
     @unittest.skipUnless(sys.platform == 'win32', '需要 Windows Win32 API')
     def test_click_screen_point_allows_small_dpi_rounding_offset_and_rejects_large_or_busy(self):

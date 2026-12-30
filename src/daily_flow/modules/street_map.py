@@ -165,20 +165,22 @@ def _search(cost, estimate, ends):
     return None
 
 
-def _heading(path, cost):
+def _heading(path, cost, room):
     """看前面约八米。转弯时缩到能直走的地方，斜走也不能切墙角。"""
     travel, limit = 0., 1
     for limit, ((y, x), (v, u)) in enumerate(zip(path, path[1:]), 1):
         travel += hypot(v-y, u-x)*CELL
         if travel >= 8:
             break
+    # 路线本来留有空隙，抄直线时也要留一米。窄巷里仍能沿原路走。
+    clearance = min(1., min(room[p] for p in path[:limit+1]))
     for y, x in reversed(path[1:limit+1]):
         dy, dx = y-RADIUS, x-RADIUS
         n = max(abs(dx), abs(dy))
         v = u = RADIUS
         for i in range(1, n+1):
             r, c = RADIUS+round(dy*i/n), RADIUS+round(dx*i/n)
-            if max(cost[r, c], cost[r, u], cost[v, c]) == inf:
+            if room[r, c] < clearance or max(cost[r, c], cost[r, u], cost[v, c]) == inf:
                 break
             v, u = r, c
         else:
@@ -227,4 +229,4 @@ def plan(grid, bearing, distance, blocked=()):
     if distance is not None:
         length += float(estimate[path[-1]])*CELL
     confidence = sum(1 for p in path if grid[p] == FREE)/len(path)
-    return Route(_heading(path, cost), length, confidence, points)
+    return Route(_heading(path, cost, room), length, confidence, points)

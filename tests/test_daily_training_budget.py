@@ -1,6 +1,6 @@
 """#142 一键日常历练不设场数：按实际余额、领取倍率、剩余预算和预留精力逐场续战。
 
-用替身 execute 模拟每场的入场余额与结算回执，只验证续战决策；不连接游戏、不发输入。
+续战决策用替身 execute 模拟余额与回执，组间导航保留真实 execute。均不连接游戏、不发真实输入。
 """
 from types import SimpleNamespace
 from unittest import TestCase, skipIf
@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from src.daily_flow.actions import acquire_window_lease
 from src.daily_flow import consumption_plan as cp
+from src.daily_flow import reward_budget
 from src.daily_flow.contracts import ModuleStatus
 from src.daily_flow.journal import NoPendingJournal
 
@@ -135,7 +136,7 @@ class DailyBudgetRunTests(TestCase):
         self.assertTrue(issubclass(limit, tr.TrainingSkip))
         for error, expected in ((limit('入场前核实余额 60，扣除本场 30 后低于预留 45，未进入'), True),
                                 (tr.TrainingSkip('精力读数和上场扣减不符（应剩 210），不继续挑战'), False),
-                                (tr.TrainingSkip('入场前未确认精力与授权，未进入'), False)):
+                                (tr.TrainingSkip('没读到当前精力，未进入'), False)):
             with self.subTest(error=str(error)):
                 game = Game(None, 240)
                 original = game.execute
@@ -244,6 +245,79 @@ class PlanGame:
 
 
 @skipIf(tr is None, '需要 NumPy')
+class AllGroupHandoffTests(TestCase):
+    """保留实际分组、导航、单场执行和领取核验，复用独立历练队列的合成画面。"""
+
+    def play(self, *, start='world', exit_page='open_prompt', interrupted=None):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from src.daily_flow.journal import ActionJournal
+        from tests.test_training_queue import A, B, FakeGame
+
+        test_daily_training.DailyTrainingTests.setUp(self)
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.journal = self.gateway.journal = ActionJournal(folder/'pending.json', folder/'legacy.txt')
+        self.task._daily_simple_confirmed = True
+        self.task.config.update({tr.ALLOW: True, cp.GOAL: False, cp.TRAIN_MODE_KEY: cp.MODE_ALL,
+                                 cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config((A, B))})
+
+        def after_input(game, name):
+            if name == 'training_result' and game.target == A:
+                game.state = tr.Scene(exit_page)
+
+        game = FakeGame(self, energy=60, hook=after_input)
+        game.state = tr.Scene(start)
+        self.task.sleep = game.sleep
+        self.native.click_client, self.native.activity_keys = game.click, game.keys
+        self.native.send_reward_esc, self.native.send_reward_point = game.esc, game.point
+
+        def session(*args, auto_rate, **kwargs):
+            self.assertTrue(auto_rate)
+            active = game.open_session(*args, **kwargs)
+            if game.target == B and interrupted == 'unknown':
+                game.state = tr.Scene()
+            if game.target == B and interrupted == 'revoked':
+                self.task.config[tr.ALLOW] = False
+            return active
+
+        with acquire_window_lease() as lease, patch.object(tr, 'open_session', session), \
+                patch.object(tr.combat, 'run_combat', game.combat), patch.object(tr, 'monotonic', game.clock), \
+                patch.object(daily_training.training_nav, 'monotonic', game.clock), \
+                patch.object(daily_training.training_return, 'back', return_value=None), \
+                patch.object(daily_training, '_back_in_world', return_value=True):
+            result = daily_training.DailyTrainingAll((A, B)).run(self.task, lease, self.gateway)
+        return game, result
+
+    def test_all_changes_group_via_list_after_verified_exit(self):
+        from tests.test_training_queue import A, B
+        for page in ('open_prompt', 'gate_walk', 'world'):
+            with self.subTest(page=page):
+                game, result = self.play(exit_page=page)
+                self.assertEqual(result.status, ModuleStatus.COMPLETED, result.note)
+                self.assertEqual([move for target, move in game.moves if target == B][:4],
+                                 ['esc', 'roam_entry', 'training_list', 'training_travel'])
+                self.assertEqual(game.claims, {A: 1, B: 1})
+                self.assertEqual((game.energy, result.verified_actions), (0, 2))
+
+    def test_all_first_group_does_not_take_over_an_existing_gate(self):
+        for page in ('open_prompt', 'gate_walk'):
+            with self.subTest(page=page):
+                game, result = self.play(start=page)
+                self.assertFalse(game.moves)
+                self.assertEqual((game.energy, result.actions), (60, 0))
+
+    def test_unknown_or_revoked_before_second_group_sends_nothing(self):
+        from tests.test_training_queue import A, B
+        for interruption in ('unknown', 'revoked'):
+            with self.subTest(interruption=interruption):
+                game, result = self.play(interrupted=interruption)
+                self.assertNotEqual(result.status, ModuleStatus.COMPLETED)
+                self.assertFalse([move for target, move in game.moves if target == B])
+                self.assertEqual(game.claims, {A: 1})
+                self.assertEqual((game.energy, result.verified_actions), (30, 1))
+
+
+@skipIf(tr is None, '需要 NumPy')
 class DailyPlanExecutorTests(TestCase):
     """新消耗计划的两个执行器接入训练入口：清单换算成逐场固定扣费，正常上限和异常回执分别收口。"""
 
@@ -253,8 +327,115 @@ class DailyPlanExecutorTests(TestCase):
         # 合规约束：官方「允许消耗精力领奖」仍是所有历练路径（含新清单）的必需授权。
         self.task.config[tr.ALLOW] = True
 
+    def test_goal_keeps_rate_budget_and_per_row_charge_limits(self):
+        entries = ((tr.EXERCISE, 90), ('资金筹集', 30))
+        self.task.config.update({cp.GOAL: True, tr.BUDGET: 60, tr.RESERVE: 30,
+                                 cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config((tr.EXERCISE, '资金筹集')),
+                                 cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config(entries)})
+        for mode, rate, expected in ((cp.MODE_COUNT, cp.RATE_AUTO, [60, 30, 30]),
+                                     (cp.MODE_COUNT, tr.SINGLE, [30] * 4),
+                                     (cp.MODE_ALL, tr.SINGLE, [60, 60]),
+                                     (cp.MODE_LEGACY, tr.DOUBLE, [60])):
+            self.task.config.update({cp.TRAIN_MODE_KEY: mode, tr.RATE: rate})
+            before = self.task.config.copy()
+            game = PlanGame(150)
+            def session(*args, settings, **kwargs):
+                return SimpleNamespace(sample=lambda: tr.Scene('list', energy=game.balance, energy_cap=240),
+                                       guard=settings, turn_probe=None, measure_turn=None)
+
+            def execute(*args, target, charge_limit, reserve, **kwargs):
+                self.assertEqual((target, reserve), ('纯化实验', 30))
+                return game.execute(*args, charge_limit=charge_limit or 60, **kwargs)
+
+            with self.subTest(mode=mode, rate=rate), acquire_window_lease() as lease, \
+                    patch.object(daily_training.training_goal, 'choose', return_value='纯化实验') as choose, \
+                    patch.object(tr, 'open_session', session), patch.object(daily_training.training_nav, 'prepare'), \
+                    patch.object(tr, 'execute', execute), patch.object(daily_training, '_back_in_world', return_value=True):
+                module = next(m for m in self.task.build_modules() if m.module_id == 'training')
+                self.assertIn('按培养目标', module.title)
+                result = module.run(self.task, lease, self.gateway)
+                choose.assert_called_once()
+                self.assertEqual(game.fees, expected, result.note)
+                self.assertEqual(result.status, ModuleStatus.COMPLETED, result.note)
+                self.assertEqual(result.verified_actions, len(expected))
+                self.assertIn('纯化实验', result.title)
+                self.assertEqual(self.task.config, before)
+
+    def test_goal_obeys_shared_energy_and_potion_limit(self):
+        self.task.config.update({cp.GOAL: True, tr.energy_refill.LIMIT: 2,
+                                 reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: 30})
+        self.task.shared_budget = reward_budget.SharedBudget.start(self.task.config)
+        session = SimpleNamespace(sample=lambda: tr.Scene('list', energy=30, energy_cap=240),
+                                  guard=lambda: None, turn_probe=None, measure_turn=None)
+        with acquire_window_lease() as lease, patch.object(tr, 'open_session', return_value=session), \
+                patch.object(daily_training.training_goal, 'choose', return_value='纯化实验'), \
+                patch.object(daily_training.training_nav, 'prepare'), patch.object(tr.energy_refill, 'refill') as use, \
+                patch.object(tr, 'run_rounds') as rounds:
+            module = next(m for m in self.task.build_modules() if m.module_id == 'training')
+            module.run(self.task, lease, self.gateway)
+        use.assert_not_called()
+        self.assertEqual(self.task._daily_all_battles, (('纯化实验', 1, True),))
+        self.assertTrue(rounds.call_args.kwargs['single_last'])
+
+    def test_count_refill_through_daily_entry(self):
+        for rate, budget, balance, limit, shared, expected in (
+                (cp.SINGLE, 90, 30, 1, 30, 0),
+                (cp.SINGLE, 90, 30, 1, None, 1),
+                (cp.SINGLE, 90, 30, 0, None, 0),
+                (cp.DOUBLE, 180, 0, 3, None, 3),
+                (cp.DOUBLE, 180, 0, 1, None, 1),
+                (cp.RATE_AUTO, 90, 60, 3, 89, 0),
+                (cp.RATE_AUTO, 90, 60, 3, 90, 1),
+                (cp.RATE_AUTO, 90, 0, 3, None, 2)):
+            entries = ((tr.EXERCISE, budget),)
+            self.task.config.update({cp.TRAIN_MODE_KEY: cp.MODE_COUNT, cp.RATE_KEY: rate,
+                                     cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config(entries),
+                                     tr.energy_refill.LIMIT: limit, reward_budget.ENABLED: shared is not None,
+                                     reward_budget.ENERGY_LIMIT: shared or 0})
+            self.task.shared_budget = reward_budget.SharedBudget.start(self.task.config)
+            game = PlanGame(balance)
+            session = SimpleNamespace(sample=lambda: tr.Scene('list', energy=game.balance, energy_cap=240),
+                                      guard=lambda: None, turn_probe=None, measure_turn=None)
+
+            def refill(*args):
+                game.balance += args[-2] * tr.energy_refill.GAIN
+
+            with self.subTest(rate=rate, limit=limit, shared=shared), acquire_window_lease() as lease, \
+                    patch.object(tr, 'open_session', return_value=session), \
+                    patch.object(daily_training.training_nav, 'prepare'), \
+                    patch.object(tr.energy_refill, 'refill', side_effect=refill) as use, \
+                    patch.object(tr, 'execute', side_effect=game.execute) as fight, \
+                    patch.object(self.task, 'in_world', return_value=True):
+                result = daily_training.DailyTrainingCount(rate, entries).run(self.task, lease, self.gateway)
+                self.assertEqual([c.args[-2] for c in use.call_args_list], [expected] if expected else [])
+                self.assertGreater(result.verified_actions, 0, result.note)
+                if rate == cp.RATE_AUTO and shared == 90:
+                    self.assertEqual(game.fees, [60, 30])
+                    self.assertEqual(fight.call_args.kwargs['remaining_authorization'], 30)
+
+    def test_target_all_and_unread_balance_at_training_entry(self):
+        targets = (tr.EXERCISE,)
+        self.task.config.update({tr.RATE: tr.SINGLE, tr.RUNS: 3, tr.BUDGET: 90, tr.energy_refill.LIMIT: 3,
+                                 tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE,
+                                 cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config(((tr.EXERCISE, 90),)),
+                                 cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config(targets)})
+        for mode, balance, options, expected in (
+                (cp.MODE_LEGACY, 30, dict(chosen=lambda: tr.EXERCISE), 1),
+                (cp.MODE_LEGACY, 30, dict(direct_only=True), 1),
+                (cp.MODE_ALL, 30, dict(direct_only=True, auto_rate=True, all_plan_targets=targets), 3),
+                (cp.MODE_COUNT, None, dict(direct_only=True, charge_limits=(30, 30, 30)), 0)):
+            self.task.config[cp.TRAIN_MODE_KEY] = mode
+            session = SimpleNamespace(sample=lambda: tr.Scene('list', energy=balance, energy_cap=240),
+                                      guard=lambda: None, turn_probe=None, measure_turn=None)
+            with self.subTest(mode=mode, options=options), patch.object(tr, 'open_session', return_value=session), \
+                    patch.object(tr.energy_refill, 'monotonic', side_effect=range(10)), \
+                    patch.object(tr.energy_refill, 'refill') as use, patch.object(tr, 'run_rounds') as rounds:
+                tr.run_training(self.task, self.native, Mock(), self.gateway.journal, potions=[], **options)
+                rounds.assert_called_once()
+                self.assertEqual([c.args[-2] for c in use.call_args_list], [expected] if expected else [])
+
     def play(self, game=None, *, entries=None, targets=None, balance=150, outcomes=None, rate=cp.SINGLE,
-             skip_target=None, back_page=None, on_back=None):
+             skip_target=None, back_page=None, on_back=None, skip_reason='当前实际精力不足以支付单场，未入场'):
         """skip_target：该副本模拟 prepare 后入场前抛 TrainingSkip；back_page：返回核实的现场页。"""
         from src.daily_flow.modules import training_return
         seen = []
@@ -268,7 +449,9 @@ class DailyPlanExecutorTests(TestCase):
                          'all_plan_targets': all_plan_targets, 'single_last': single_last,
                          'potions': potions})
             if target == skip_target:
-                raise tr.TrainingSkip('当前实际精力不足以支付单场，未入场')
+                if isinstance(skip_reason, tr.TrainingSkip):
+                    raise skip_reason
+                raise tr.TrainingSkip(skip_reason)
             if all_plan_targets is not None:
                 # 与真实 run_training 一样：真正进入历练后按当时精力分配分组。
                 allocations = cp.split_training_runs(tuple(all_plan_targets), game.balance)
@@ -446,6 +629,47 @@ class DailyPlanSkipReturnTests(TestCase):
         self.assertEqual(result.status, ModuleStatus.NOT_RETURNED)
         self.assertFalse(result.returned_home)
         self.assertIn('未确认返回', result.note)
+
+    def test_locked_todo_skips_both_plans_after_checking_return(self):
+        from src.daily_flow.menu import TODO_LOCKED
+        for plan in (dict(targets=('资金筹集',)), dict(entries=(('资金筹集', 30),))):
+            _, game, _, result = self.play(PlanGame(90), **plan, skip_target='资金筹集',
+                                           skip_reason=TODO_LOCKED, back_page='world')
+            self.assertEqual(result.status, ModuleStatus.SKIPPED_NO_WORK)
+            self.assertTrue(result.returned_home)
+            self.assertEqual(result.note, TODO_LOCKED)
+            self.assertEqual(game.fees, [])
+
+    def test_first_page_timeout_is_not_a_completed_run(self):
+        for plan in (dict(targets=('滚石的炮火',)), dict(entries=(('滚石的炮火', 30),))):
+            for page in ('world', 'menu'):
+                _, game, _, result = self.play(PlanGame(223), **plan, skip_target='滚石的炮火',
+                                               skip_reason=tr.TrainingSkip('未确认历练下一步，停止操作', page_timeout=True),
+                                               back_page=page)
+                self.assertEqual(result.status, ModuleStatus.UNCONFIRMED)
+                self.assertEqual((result.returned_home, result.returned_menu), (page == 'world', page == 'menu'))
+                self.assertIn('未确认历练下一步', result.note)
+                self.assertEqual((result.actions, result.verified_actions, game.fees), (0, 0, []))
+
+    def test_first_entrance_timeout_keeps_verified_menu_for_next_module(self):
+        from tests.test_daily_order import Step, config, run
+        for plan in (dict(targets=('滚石的炮火',)), dict(entries=(('滚石的炮火', 30),))):
+            with self.subTest(plan=plan):
+                module, game, _, result = self.play(
+                    PlanGame(122), **plan, skip_target='滚石的炮火', back_page='menu',
+                    skip_reason=tr.TrainingSkip('传送后未找到「滚石的炮火」的入口或开启提示', page_timeout=True))
+                log = []
+                following = Step('roam', 40, log, menu=True)
+                task = SimpleNamespace(config=config(), recover_daily=Mock(return_value=None))
+                with patch.object(module, 'run', return_value=result) as first:
+                    report = run(task, [module, following])
+                self.assertTrue(first.call_args.kwargs['keep_menu'])
+                self.assertEqual(report.overall_status, 'unconfirmed')
+                self.assertTrue(report.modules[0].returned_menu)
+                self.assertEqual(report.modules[0].status, ModuleStatus.UNCONFIRMED)
+                self.assertEqual(log, [('roam', True)])
+                self.assertEqual(game.fees, [])
+                task.recover_daily.assert_not_called()
 
     def test_all_first_group_skip_goes_through_verified_return(self):
         targets = ('资金筹集', '凶手的执意')

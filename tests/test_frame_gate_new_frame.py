@@ -26,7 +26,7 @@ class Executor:
         self._last_frame_time = 0
         self._clock = itertools.count(100)
 
-    def next_frame(self):
+    def next_frame(self, time_out=6):
         frame = self._capture()
         if frame is not None:
             self._frame = frame

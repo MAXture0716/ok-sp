@@ -14,18 +14,21 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
+import os  # 兼容既有测试 patch('src.daily_flow.daily_resume.os.replace')
 from pathlib import Path
-import tempfile
+import re
 from typing import Iterable
 
+from src.atomic_io import atomic_write_bytes
 from src.daily_flow import daily_order
 from src.daily_flow.checkpoint_fields import (
     FORBIDDEN_CHECKPOINT_KEYS, CheckpointError, check_forbidden, clean_text, non_neg_int, optional_non_neg_int,
 )
 from src.daily_flow.contracts import ModuleStatus
+from src.daily_flow.daily_catalog import EXTRA_SCOPES
 from src.daily_flow.failure import safe_note
-from src.daily_flow.journal import ActionJournal, affects, blocks_all_inputs, list_pending_records
+from src.daily_flow.journal import (ActionJournal, added_since_start, affects, blocks_all_inputs,
+                                    list_pending_records)
 from src.daily_flow.journal_parse import LEGACY_ESTATE
 from src.daily_flow.report import DailyReport, final_modules
 from src.daily_flow.resume_budget import BudgetSnapshot, snapshot_shared_budget
@@ -36,13 +39,6 @@ DEFAULT_CHECKPOINT_PATH = Path('configs/daily-resume.json')
 MAX_CHECKPOINT_BYTES = 512 * 1024
 
 ITEM_STATES = ('done', 'not_started', 'partial', 'pending', 'failed')
-STATE_LABELS = {
-    'done': '已确认完成',
-    'not_started': '尚未开始',
-    'partial': '部分完成',
-    'pending': '待核验',
-    'failed': '失败',
-}
 
 # 涉及精力或空闲行程消耗的模块及其资源种类（与 #374 对齐：含历练/周本与咖啡/红藤/速清/狼人）
 SPENDING_MODULES = {
@@ -158,6 +154,7 @@ class DailyCheckpoint:
     stop_reason: str = ''
     schema_version: int = CHECKPOINT_SCHEMA_VERSION
     requires_explicit_start: bool = True
+    initial_digests: tuple[str, ...] = ()
 
     def __post_init__(self):
         if isinstance(self.schema_version, bool) or self.schema_version not in SUPPORTED_SCHEMA_VERSIONS:
@@ -194,6 +191,7 @@ class DailyCheckpoint:
             'items': [i.to_dict() for i in self.items],
             'budget': self.budget.to_dict() if self.budget is not None else None,
             'pending_lock_files': list(self.pending_lock_files),
+            'initial_digests': list(self.initial_digests),
             'stop_reason': self.stop_reason,
             'requires_explicit_start': True,
         }
@@ -215,6 +213,9 @@ class DailyCheckpoint:
         raw_locks = data.get('pending_lock_files', [])
         if not isinstance(raw_locks, list):
             raise CheckpointError('corrupt', 'pending_lock_files 须为列表')
+        digests = data.get('initial_digests', [])
+        if not isinstance(digests, list) or not all(isinstance(d, str) and re.fullmatch('[0-9a-f]{64}', d) for d in digests):
+            raise CheckpointError('corrupt', '开跑前的记录摘要无效')
         return cls(
             schema_version=ver,
             run_id=data.get('run_id'),
@@ -226,6 +227,7 @@ class DailyCheckpoint:
             items=tuple(ResumeItem.from_dict(x) for x in raw_items),
             budget=budget,
             pending_lock_files=tuple(raw_locks),
+            initial_digests=tuple(digests),
             stop_reason=data.get('stop_reason', ''),
         )
 
@@ -328,8 +330,9 @@ def from_daily_report(
         config_digest=config_digest,
         order=ordered,
         items=tuple(items),
-        budget=BudgetSnapshot.from_shared_budget(budget) if budget is not None else None,
+        budget=snapshot_shared_budget(budget) if budget is not None else None,
         pending_lock_files=tuple(sorted(report.locks.keys())),
+        initial_digests=tuple(r.digest for r in (report.initial_locks or {}).values() if r.digest),
         stop_reason=stop_reason or report.overall_status,
     )
 
@@ -356,19 +359,7 @@ class CheckpointStore:
         if len(payload) > MAX_CHECKPOINT_BYTES:
             raise CheckpointError('corrupt', '断点数据超出大小上限')
         with _io_guard('断点文件'):
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix='.resume_', suffix='.tmp', dir=str(self.path.parent))
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, 'wb') as stream:
-                    stream.write(payload)
-                os.replace(tmp_path, self.path)
-            except BaseException:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            atomic_write_bytes(self.path, payload, prefix='.resume_', suffix='.tmp')
         return self.path
 
     def load(self) -> DailyCheckpoint | None:
@@ -408,21 +399,10 @@ def resolve_pending_records(journal: ActionJournal | None, live_records=None) ->
 
 _GLOBAL_PENDING = '存在阻止全部自动输入的待核验记录。请先在游戏中核对，再到「待核验记录」处理。'
 
-_MODULE_JOURNAL_SCOPE = {
-    'weekly': 'weekly',
-    'weekly_review': 'weekly_review',
-    'extra_coffee': 'coffee',
-    'extra_idle': 'coffee',
-    'extra_vine': 'vine',
-    'extra_hotel': 'hotel',
-    'extra_street': 'street',
-    'extra_bounty': 'bounty',
-}
-
 
 def _module_locked_by_pending(module_id: str, records) -> bool:
     """区分记录归属和整轮阻断。不要把其他所有项目都显示成已发生待核操作。"""
-    scope = _MODULE_JOURNAL_SCOPE.get(module_id, module_id)
+    scope = EXTRA_SCOPES.get(module_id, module_id)
     for rec in records:
         kind = getattr(rec, 'kind', rec)
         if blocks_all_inputs(rec):
@@ -582,6 +562,11 @@ def preview_resume(
             can_resume=False, reason_code='global_pending', message=_GLOBAL_PENDING,
             live_pending_files=lock_files, budget=checkpoint.budget, **groups,
         )
+
+    if checkpoint.stop_reason in ('f10', 'manual_f10') and any(
+            added_since_start(record, checkpoint.initial_digests) for record in records):
+        return ResumePreview(False, 'pending_unverified', '无法确认待核验记录在本轮开始前就已存在，请先核对。',
+                             live_pending_files=lock_files, budget=checkpoint.budget, **groups)
 
     if not pending_verified:
         return ResumePreview(

@@ -53,6 +53,10 @@ def _income_flying(image, ready_label):
     return matched < 6 or count - 5*matched > 210
 
 
+_TIMER_RE = re.compile(r'(?<![\d:])(?:(\d{1,2}):([0-5]\d)|(\d{1,2})):([0-5]\d)后可领取(?:收益)?', re.ASCII)
+_RATE_RE = re.compile(r'\+?([1-9]\d{0,2}(?:,\d{3}){1,2}|\d{1,6})/(?:分钟|分)', re.ASCII)
+
+
 def numbers(words, left, top, right, bottom):
     return unique([int(b.name.replace(',', '')) for b in words
                    if left < b.x+b.width/2 < right and top < b.y+b.height/2 < bottom
@@ -106,7 +110,8 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
         # 日常模块的回退识别只看两侧按键，避免在未知画面上扫描列表或正文。
         left = (243, 10, 370, 100) if hud_only else (20, 10, 380, 230)
         right = (1780, 77, 1895, 135) if hud_only else (1700, 0, 1915, 150)
-        if ('H' in names(scan(*left)) or 'estate_hud' in hits) and names(scan(*right)) & {'Esc', 'Alt'}:
+        if ('H' in {v.upper() for v in names(scan(*left))} or 'estate_hud' in hits) and {
+                v.upper() for v in names(scan(*right))} & {'ESC', 'ALT'}:
             return View(HOME)
         return View()
 
@@ -127,7 +132,8 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
                 if '地产' in buttons or 'estate_city' in hits:
                     return View(CITY)
                 return reject(ENTRY_MISSING)
-            if (CITY in buttons or 'estate_menu' in hits) and {'待办事项', '背包'} <= buttons:
+            if ((CITY in buttons or 'estate_menu' in hits) and '背包' in buttons
+                    and buttons & {'待办事项', '城中大事'}):
                 return View(MENU)
             found = home()
             return found if found.page != UNKNOWN else reject(TITLE_MISSING)
@@ -143,19 +149,19 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
         labels = [a.name for a in panel if 94 < a.y+a.height/2 < 131]
         if _income_flying(image, '当前可领取' in labels):
             return reject(DIM)
-        timers = [m.groups() for t in labels if (m := re.fullmatch(r'(\d{1,2}):([0-5]\d)后可领取收益', t))]
+        timers = [int(h)*3600 + int(hm)*60 + int(s) if h else int(m)*60 + int(s)
+                  for t in labels for h, hm, m, s in _TIMER_RE.findall(t)]
         ready = '当前可领取' in labels or 'sp_income_ready' in hits
-        if len(timers) > 1 or (ready and any('后可' in s or ':' in s for s in labels)):
+        has_ready = ready or any('当前可领取' in s for s in labels)
+        if len(timers) > 1 or (has_ready and (timers or any('后可' in s or ':' in s for s in labels))):
             return reject(CONFLICT)
-        cd = int(timers[0][0])*60 + int(timers[0][1]) if timers else None
+        cd = timers[0] if timers else None
         if not ready and cd is None:
             return reject(INCOME_STATE)
         side = scan(22, 246, 482, 512, 1.65)
         plan = scan(810, 10, 1120, 215)
-        if '里程碑' not in names(side) and 'estate_milestone' not in hits:
-            return reject(MILESTONE)
-        if '计划阶段' not in names(plan) and 'estate_plan' not in hits:
-            return reject(PLAN)
+        has_milestone = '里程碑' in names(side) or 'estate_milestone' in hits
+        has_plan = '计划阶段' in names(plan) or 'estate_plan' in hits
 
         def recognize_line(x, y, r, b):
             line = cv2.copyMakeBorder(image[y:b, x:r], 5, 5, 10, 10, cv2.BORDER_REPLICATE)
@@ -190,40 +196,46 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
                     boxes.append(Box(x, 133, r-x, 37, rows[0][1], '0'))
                     value = 0
             amounts.append(value)
-            rates.append(unique([int(m[1]) for a in panel if x < a.x+a.width/2 < r and a.y > 171
-                                 and (m := re.fullmatch(r'\+?(\d{1,6})/分钟', a.name))]))
+            rates.append(unique([int(m[1].replace(',', '')) for a in panel if x < a.x+a.width/2 < r and a.y > 171
+                                 and (m := _RATE_RE.fullmatch(a.name))]))
+        if not has_milestone and not has_plan and (None in rates or all(v is None for v in (*amounts, *balance))):
+            return reject(TITLE_MISSING)
         rewards = EMPTY
         claim = None
-        preview = unique([a for a in side if a.name == '可获得奖励'])
-        if not preview and not any(a.y > 286 for a in side):
-            return reject(MILESTONE)  # 里程碑面板正在重排
-        if preview:
-            x, y = preview.center()
-            rewards = tuple(numbers(side, x, y+26, r, y+66) for x, r in [(183, 296), (319, 453)])
-            # 只检查里程碑预览旁的红点和本行金色高亮。顶部计划阶段有自己的红点。
-            if 350 < y < 460 and 90 < x < 155:
-                patch = image[y-15:y+15, 177:221]
-                dots = cv2.countNonZero(cv2.inRange(patch, (0, 0, 175), (100, 110, 255)))
-                band = image[y+14:y+31, 78:335].astype('int16')
-                gold = ((band[:, :, 2] > 130) & (band[:, :, 2] - band[:, :, 0] > 23)).mean()
-                if dots > 60 and gold > .06 and None not in rewards and any(rewards):
-                    claim = True
-                elif dots < 6 and gold < .03:
-                    claim = False
-        dot = image[51:89, 964:1008]
-        red = int(((dot[:, :, 2] > 190) & (dot[:, :, 1] < 90) & (dot[:, :, 0] < 95)).sum()) > 40
+        if has_milestone:
+            preview = unique([a for a in side if a.name == '可获得奖励'])
+            if not preview and not any(a.y > 286 for a in side):
+                return reject(MILESTONE)  # 里程碑面板正在重排
+            if preview:
+                x, y = preview.center()
+                rewards = tuple(numbers(side, x, y+26, r, y+66) for x, r in [(183, 296), (319, 453)])
+                # 只检查里程碑预览旁的红点和本行金色高亮。顶部计划阶段有自己的红点。
+                if 350 < y < 460 and 90 < x < 155:
+                    patch = image[y-15:y+15, 177:221]
+                    dots = cv2.countNonZero(cv2.inRange(patch, (0, 0, 175), (100, 110, 255)))
+                    band = image[y+14:y+31, 78:335].astype('int16')
+                    gold = ((band[:, :, 2] > 130) & (band[:, :, 2] - band[:, :, 0] > 23)).mean()
+                    if dots > 60 and gold > .06 and None not in rewards and any(rewards):
+                        claim = True
+                    elif dots < 6 and gold < .03:
+                        claim = False
         if cd is not None and None in rates:
             return reject(RATE)  # 飞行图标仍可能遮挡速率
-        stage = numbers(plan, 918, 40, 1000, 120)
-        if stage is None:
-            stage = numbers(scan(918, 40, 1000, 120, 3, True), 918, 40, 1000, 120)
-        if stage is None and recognize and bright(930, 45, 990, 115) > 20:
-            rows = recognize_line(930, 45, 990, 115)
-            if len(rows) == 1 and rows[0][1] >= .93:
-                text = ''.join(normalize('NFKC', rows[0][0]).split())
-                if re.fullmatch(r'\d{1,2}', text):
-                    boxes.append(Box(930, 45, 60, 70, rows[0][1], text))
-                    stage = int(text)
+        red = False
+        stage = None
+        if has_plan:
+            dot = image[51:89, 964:1008]
+            red = int(((dot[:, :, 2] > 190) & (dot[:, :, 1] < 90) & (dot[:, :, 0] < 95)).sum()) > 40
+            stage = numbers(plan, 918, 40, 1000, 120)
+            if stage is None:
+                stage = numbers(scan(918, 40, 1000, 120, 3, True), 918, 40, 1000, 120)
+            if stage is None and recognize and bright(930, 45, 990, 115) > 20:
+                rows = recognize_line(930, 45, 990, 115)
+                if len(rows) == 1 and rows[0][1] >= .93:
+                    text = ''.join(normalize('NFKC', rows[0][0]).split())
+                    if re.fullmatch(r'\d{1,2}', text):
+                        boxes.append(Box(930, 45, 60, 70, rows[0][1], text))
+                        stage = int(text)
         return View(ESTATE, tuple(amounts), tuple(rates), balance, ready, cd, rewards,
                     stage, red, claim)
 

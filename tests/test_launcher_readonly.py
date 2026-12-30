@@ -33,7 +33,9 @@ class LauncherReadonlyTests(unittest.TestCase):
     def test_host_reexports_and_readonly_calls_share_the_same_module(self):
         from src import child_session_agent, game_start, launcher_check
         self.assertEqual(reader.LAUNCHER_TITLE, "\u767d\u94f6\u4e4b\u57ce")
-        self.assertEqual(reader.LAUNCHER_EXES, {"silverpalacelaunchercn.exe", "launcher.exe"})
+        self.assertEqual(reader.LAUNCHER_EXES, {"silverpalacelaunchercn.exe", "silverpalacelauncherglobal.exe",
+                                                "launcher.exe"})
+        self.assertIs(game_start._global_install, reader.global_install)
         for consumer in (child_session_agent, game_start, launcher_check):
             self.assertIs(consumer.LAUNCHER_EXES, reader.LAUNCHER_EXES)
             self.assertEqual(consumer.LAUNCHER_TITLE, reader.LAUNCHER_TITLE)

@@ -1,24 +1,39 @@
 """主窗口的外框：题头、左边的导航、整窗的底、换颜色，还有各页里框架自带控件的样子。"""
 from functools import lru_cache
 from math import hypot
-from time import time
+from time import monotonic, time
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QAbstractButton, QAbstractScrollArea, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from ok.ui.qt.kit import theme
+from src import wgc_compat
+from src.config import child_selected
 from src.look import glass, popups, style
-from src.look.controls import (CENTER, VEIL, Ink, Menu, behind, blend, draw_switch, font, frosted, gradient,
-                               soft_shadow, solid, symbol, tile, tone)
+from src.look.controls import (CENTER, VEIL, Drawn, Ink, Menu, behind, blend, draw_switch, font, frosted,
+                               gradient, soft_shadow, solid, symbol, tile, tone)
 from src.look.motion import LEAD, LIGHT, OUT, PAGE, POP, SLIDE, TRAIL, Spring, animations, clock, cut, mix
 from src.look.patching import restore
 
-NAV = (('任务', 'grid'), ('日志', 'log'), ('待核验', 'shield'), ('打轴', 'bars'), ('抽卡', 'star'), ('路线', 'pin'),
-       ('工坊', 'box'), ('设置', 'gear'), ('更多', 'dots'))
-FOOT = '设置', '更多'
-LIST = 270
+NAV = ('日常', 'check'), ('辅助', 'bolt'), ('打轴', 'bars'), ('路线', 'route'), ('抽卡', 'star'), ('工坊', 'box'), ('手机远程', 'phone'), ('设置', 'gear')
+ICONS = {'任务': 'check', **dict(NAV)}
+FOOT = '设置',
+# 「设置」里的几页在它左边排成一列。待核验有记录时才出现；查问题用的「诊断」从日志页进，进去了才多出这一行
+GROUP = '设置', '通知', '日志', '待核验', '关于'
+DEEP = '诊断',
+HOME = {'插件': '工坊', '路线编辑': '路线'}         # 跟着用得到它的那一格
+SHOWN = {'设置': '常规'}
+SIDE = 28       # 各页卡片离右边多远，给影子留的
 SMOOTH = QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform
+
+
+def page_name(title):
+    """导航里的标题 → 这里用的短名字。"""
+    if title == 'Notification':
+        return '通知'
+    # HOME 在前：「路线编辑」不能认成「路线」那一格
+    return next((n for n in (*HOME, *dict(NAV), *GROUP, *DEEP) if title.startswith((n, '创意' + n))), title)
 
 
 def watch(widget, callback):
@@ -41,28 +56,13 @@ class Ground:
     def __init__(self, win):
         self.win = win
         self.sky = self.made = self.picture = self.key = None
-        self.wide = Spring(1, PAGE, heard=[self.follow])
         self.wait = QTimer(win, singleShot=True, interval=120)
         self.wait.timeout.connect(win.update)
 
-    def turn(self):
-        """任务页只有左边清单是玻璃，其他页是一整块。"""
-        wide = not hasattr(self.win.stack.currentWidget(), 'desk')
-        self.wide.aim(wide) if self.win.isVisible() else self.wide.jump(wide)
-
-    def follow(self):
-        """玻璃伸缩时只重画它和它的影子，停稳了再整窗画一次。"""
-        win = self.win
-        if self.wide.x != self.wide.to:
-            win.update(QRect(win.stack.mapTo(win, QPoint()), win.stack.size()).adjusted(0, -18, 20, 20))
-        else:
-            win.update()
-
     def plates(self):
+        """只有竖栏垫一块玻璃。各页的卡片直接放在底上，不再先垫一整块。"""
         win = self.win
-        page = QRectF(win.stack.mapTo(win, QPoint()), win.stack.size())
-        page.setWidth(mix(LIST, page.width(), self.wide.x))
-        return QRectF(win.dock.mapTo(win, QPoint()), win.dock.size()), page
+        return [QRectF(win.dock.mapTo(win, QPoint()), win.dock.size())]
 
     def draw(self, p):
         """在窗口坐标里画出整张底，毛玻璃也用它。"""
@@ -97,6 +97,43 @@ class Ground:
 
 # ---- 左边的导航 ----
 
+def dock_label(p, text, icon, color, height, dpr, weight=400):
+    """紧凑布局仍留一行字，实在放不下时才只画图标。"""
+    if height < 38:
+        return symbol(p, icon, color, min(21, height - 2), 0, 0, dpr)
+    compact = height < 46
+    symbol(p, icon, color, 17 if compact else 21, 0, -8 if compact else -10.5, dpr)
+    p.setFont(font(11 if compact else 11.5, weight))
+    p.setPen(color)
+    p.drawText(QRectF(-33, 1 if compact else 4, 66, 18), CENTER, text)
+
+
+class AppreciationButton(Drawn, QAbstractButton):
+    """赞赏是按钮。用方向键切换页面时不会打开弹窗。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setText('赞赏')
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setToolTip('微信赞赏')
+        self.setCursor(Qt.PointingHandCursor)
+        self.clicked.connect(self.open_dialog)
+        theme.changed.connect(self.update)
+
+    def open_dialog(self):
+        from src.appreciation import show_appreciation
+        show_appreciation(self)
+
+    def paintEvent(self, _):
+        with self.start() as p:
+            self.ring(p, self.rect(), 20)
+            p.translate(QRectF(self.rect()).center())
+            color = tone('text' if self.underMouse() else 'text_secondary')
+            if self.isDown():
+                p.scale(.93, .93)
+            dock_label(p, self.text(), 'heart', color, self.height(), self.devicePixelRatioF())
+
+
 class Dock(QWidget):
     """选中的亮块用两根弹簧，走在前面的一边快、后面的一边慢；字和图标在亮块底下是一种颜色，外面是另一种。"""
 
@@ -107,46 +144,64 @@ class Dock(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.TabFocus)
         self.setAccessibleName('导航')
-        self.names, self.keys, self.rest, self.marked = [], {}, {}, set()
+        self.appreciation = AppreciationButton(self)
+        self.names, self.keys, self.pages, self.marked = [], {}, {}, set()
         self.now = self.under = self.held = self.menu = self.going = None
         here = [self.update]
         self.top, self.bottom = Spring(0, LEAD, .05, here), Spring(0, LEAD, .05, here)
-        self.hover = {name: Spring(0, LIGHT, .004, here) for name, _ in NAV}
-        self.size_ = {name: Spring(1, POP, .0005, here) for name, _ in NAV}
+        self.hover = {name: Spring(0, LIGHT, .004, here) for name in ICONS}
+        self.size_ = {name: Spring(1, POP, .0005, here) for name in ICONS}
         self.ink = Ink(self)
         theme.changed.connect(self.update)
 
-    def spots(self):
-        """每一项占哪一块。窗口矮时一起压小。"""
-        n, foot = max(1, len(self.names)), [x for x in self.names if x in FOOT]
+    def layout_spots(self):
+        """给底部赞赏按钮留出一格。窗口矮时和页面入口一起压小。"""
+        n, foot = len(self.names) + 1, [x for x in self.names if x in FOOT]
         h = max(20., min(66., (self.height() - 16 - 4 * (n - 1)) / n))
+        bottom = self.height() - 8 - len(foot) * (h + 4)
         spots, y = {}, 8.
         for name in self.names:
             if foot and name == foot[0]:
-                y = self.height() - 8 - len(foot) * (h + 4) + 4
+                y = bottom + 4
             spots[name] = QRectF(9, y, 66, h)
             y += h + 4
-        return spots
+        return spots, QRectF(9, bottom - h, 66, h)
+
+    def spots(self):
+        return self.layout_spots()[0]
+
+    def desk(self):
+        return next((page.desk for page in self.win._pages.values() if hasattr(page, 'desk')), None)
 
     def sync(self):
-        """照框架的导航重新对一遍有哪些页、现在在哪一页。没对应上的放进「更多」。"""
-        nav = self.win.navigation
-        self.keys, self.rest = {}, {}
-        for key in nav.keys():
-            title = nav.item(key).text()
-            title = '通知' if title == 'Notification' else title
-            name = next((n for n, _ in NAV[:-1] if title.startswith((n, '创意' + n)) and n not in self.keys), None)
-            if name:
-                self.keys[name] = key
-            else:
-                self.rest[key] = title
-        self.names = [n for n, _ in NAV if n in self.keys or n == '更多' and self.rest]
-        now = nav.current_key()
-        self.now = next((n for n, key in self.keys.items() if key == now), '更多' if now in self.rest else None)
+        """照框架的导航重新对一遍有哪些页、现在在哪一页。"""
+        nav, desk = self.win.navigation, self.desk()
+        self.pages = {page_name(nav.item(key).text()): key for key in nav.keys()}
+        self.keys = {name: self.pages[name] for name, _ in NAV if name in self.pages}
+        home = '日常'
+        if desk is not None:
+            if getattr(desk, 'daily_task', True) is None:
+                home = '任务'
+            self.keys.update(dict.fromkeys((home, '路线'), desk.page.objectName()))
+            if home == '日常' or desk.page.trigger_tasks:
+                self.keys['辅助'] = desk.page.objectName()
+        elif '任务' in self.pages:
+            # 新任务页没接上时，仍能从竖栏回到框架保留的原版任务页。
+            self.keys['日常'] = self.pages['任务']
+        self.names = [name for name in ICONS if name in self.keys]
+        name = next((n for n, key in self.pages.items() if key == nav.current_key()), None)
+        self.now = self.place(name) if name != '任务' else (desk and desk.origin) or home
         self.follow()
 
+    @staticmethod
+    def place(name):
+        """一页亮在竖栏的哪一格。"""
+        return name if name in dict(NAV) else HOME.get(name, '设置')
+
     def follow(self, animate=True):
-        spot = self.spots().get(self.now)
+        spots, button = self.layout_spots()
+        self.appreciation.setGeometry(button.toRect())
+        spot = spots.get(self.now)
         if spot is None:
             return self.update()
         if not animate or not self.isVisible() or self.bottom.to == 0:
@@ -171,7 +226,6 @@ class Dock(QWidget):
                     self.hover[which].aim(which == name)
             self.under = name
             self.setCursor(Qt.PointingHandCursor if name else Qt.ArrowCursor)
-            self.setToolTip('、'.join(self.rest.values()) if name == '更多' else '')
 
     def mouseMoveEvent(self, event):
         self.point(self.at(event.position()))
@@ -199,26 +253,19 @@ class Dock(QWidget):
         if step and self.now in self.names:
             name = self.names[(self.names.index(self.now) + step) % len(self.names)]
             self.pick(name)
-        elif event.key() in (Qt.Key_Return, Qt.Key_Space) and self.now == '更多':
-            self.pick('更多')
         else:
             super().keyPressEvent(event)
 
     def pick(self, name):
-        opened = self.menu is not None and self.menu.opened
-        if opened:
-            self.menu.close()
-        if name != '更多':
+        desk = self.desk()
+        if desk is None or self.keys[name] != desk.page.objectName():
             return self.go(name, self.keys[name])
-        if opened:
-            return
-        keys = list(self.rest)
-        now = self.win.navigation.current_key()
-        self.menu = Menu(self, [(self.rest[key] + (' ·有更新' if key in self.marked else ''), None) for key in keys],
-                         keys.index(now) if now in keys else -1,
-                         lambda i: self.go('更多', keys[i]), side=True)
-        self.menu.destroyed.connect(self.forget)
-        self.menu.popup()
+        away = self.win.stack.currentWidget() is not desk.page
+        self.now = name
+        self.follow()
+        desk.visit(name)
+        if away:
+            self.go(name, desk.page.objectName())
 
     def go(self, name, key):
         """亮块马上走；换页要给两页拍照，跟在后面一小段一小段做。路上再点就改去新点的那一页。"""
@@ -254,9 +301,16 @@ class Dock(QWidget):
 
     def way(self, before, after):
         """从一页到另一页是往下走（1）还是往上走（-1）。"""
-        a, b = (next((n for n, key in self.keys.items() if page and key == page.objectName()), '更多')
-                for page in (before, after))
-        return 1 if a not in self.names or b not in self.names or self.names.index(b) >= self.names.index(a) else -1
+        order = list(self.pages.values())
+        line = sorted((key for key in order), key=lambda key: self.rank(key))
+        a, b = (line.index(page.objectName()) if page and page.objectName() in line else 0 for page in (before, after))
+        return 1 if b >= a else -1
+
+    def rank(self, key):
+        name = next(n for n, k in self.pages.items() if k == key)
+        spot = '日常' if name == '任务' else self.place(name)
+        inner = GROUP + DEEP
+        return [n for n, _ in NAV].index(spot), inner.index(name) if name in inner else 9
 
     def forget(self, *_):
         self.menu = None
@@ -270,13 +324,8 @@ class Dock(QWidget):
         p.save()
         p.translate(spot.center())
         p.scale(size, size)
-        low = spot.height() < 46
-        symbol(p, dict(NAV)[name], color, 21, 0, 0 if low else -10.5, dpr)
-        if not low:
-            p.setFont(font(11.5, weight))
-            p.setPen(color)
-            p.drawText(QRectF(-33, 4, 66, 18), CENTER, name)
-        if any(key in self.marked for key in (self.rest if name == '更多' else [self.keys.get(name)])):
+        dock_label(p, name, ICONS[name], color, spot.height(), dpr, weight)
+        if any(key in self.marked for n, key in self.pages.items() if n != '任务' and self.place(n) == name):
             solid(p, QRectF(9, -23, 7, 7), 3.5, tone('live'))
         p.restore()
 
@@ -620,6 +669,7 @@ def portrait(win):
 
 def header(win):
     """品牌、版本、连接状态、正在运行、启动、外观、窗口按钮，都放进一行题头。"""
+    from ok.core.events import communicate
     bar, title = win.run_bar, win.title_bar
     row = title.layout()
     title.setFixedHeight(64)
@@ -641,6 +691,17 @@ def header(win):
     line.setContentsMargins(8, 0, 0, 0)
     line.setSpacing(9)
     pill, live, launch = bar.connection_pill, bar.cancel_task_button, bar.executor_button
+    pill.shown, pill.pending, pill.changed = ('正在连接', ''), None, monotonic()
+    bar.popover.connection_pill = pill
+    bar.connection_error = None
+
+    def notice(message, title=None, error=False, *_):
+        if error and '游戏权限高于助手' in message:
+            remember_error(bar, message)
+            bar.refresh()
+
+    communicate.notification.connect(notice)
+    bar.destroyed.connect(lambda: communicate.notification.disconnect(notice))
     pill.setFixedHeight(34)
     pill.layout().setSpacing(9)
     pill.layout().setContentsMargins(15, 0, 13, 0)
@@ -713,22 +774,110 @@ def header(win):
     bar.refresh()
 
 
+def remember_error(bar, error):
+    """只保留已知原因。换窗、刷新设备或重新启动后作废。"""
+    from ok import og
+    bar.connection_error = None
+    for part, reason in (('需要 Windows 10 2004', wgc_compat.TOO_OLD_LABEL), ('系统太旧', wgc_compat.TOO_OLD_LABEL),
+                         ('游戏权限高于助手', '请以管理员运行助手'), ('多个游戏窗口', '请只留一个游戏窗口'),
+                         ('未取得画面', '截不到画面，请刷新'), ('截图失败', '截不到画面，请刷新'),
+                         ('未找到游戏窗口', '没找到游戏窗口'), ('另一个助手', '请只开一个助手'),
+                         ('启动器', '请检查启动器'), ('启动入口', '请检查启动器')):
+        if part in (error or ''):
+            dm = og.device_manager
+            bar.connection_error = (getattr(dm.hwnd_window, 'hwnd', 0), dm.get_preferred_device(), reason)
+            break
+
+
+def starting(original):
+    def receive(bar, done, error, seconds_left):
+        remember_error(bar, error)
+        return original(bar, done, error, seconds_left)
+    return receive
+
+
+def connection(bar, manager, device, executor):
+    """窗口变化也会把 connected 写成真。只核对已有的截图连接，不在界面线程取帧。"""
+    window = getattr(manager, 'hwnd_window', None)
+    hwnd = getattr(window, 'hwnd', 0)
+    if bar._state.starting:
+        return '正在连接', ''
+    if bar.connection_error:
+        previous, record, reason = bar.connection_error
+        if previous == hwnd and record is device:
+            return reason, ''
+        bar.connection_error = None
+    if child_selected(manager):
+        # 子会话的 exists 会向另一端发请求，只读最近一次查询结果，避免用到宿主窗口。
+        info = getattr(window, '_info', {})
+        if info.get('exists') and manager.capture_method:
+            return '游戏已连接', f"{info.get('width')}×{info.get('height')}" if info.get('width') else ''
+        return '请检查子会话', ''
+    too_old = bool(wgc_compat.too_old_reason())
+    if hwnd and window.exists:
+        capture = manager.capture_method
+        if (window.pos_valid and device and device.get('connected') and capture and capture.hwnd_window is window
+                and getattr(capture, 'capture_hwnd', 0) in (0, hwnd) and capture.connected()):
+            return '游戏已连接', str(device.get('resolution') or '').replace('x', '×')
+        if too_old:
+            return wgc_compat.TOO_OLD_LABEL, ''
+        if not window.pos_valid:
+            return '请还原游戏窗口', ''
+        if manager.handler.executing == manager.do_refresh:
+            return '正在连接', ''
+    if too_old:
+        return wgc_compat.TOO_OLD_LABEL, ''
+    # OK 先结束控制器的等待，启用的启动任务等过首帧才接着报告进度。
+    if not executor.paused and any(t.enable_after_start and t.enabled for t in executor.onetime_tasks):
+        return '正在连接', ''
+    return ('截不到画面，请刷新' if hwnd and window.exists else '没找到游戏窗口'), ''
+
+
+def show_connection(pill, result, now):
+    """连续两秒相同才显示结果。等待期间沿用同一个文字、圆点和尺寸。"""
+    if pill.pending != result:
+        pill.pending, pill.since = result, now
+    if result != pill.shown and now - pill.changed >= 2:
+        if result[0] == '正在连接' or now - pill.since >= 2:
+            pill.shown, pill.changed = result, now
+        elif pill.shown[0] == '游戏已连接' and result[0] != '游戏已连接':
+            pill.shown, pill.changed = ('正在连接', ''), now
+    name, size = pill.shown
+    pill.connected = name == '游戏已连接'
+    pill.name_label.setText(name)
+    pill.resolution_label.setText(size)
+    pill.resolution_label.setVisible(bool(size))
+    pill.setToolTip({'截不到画面，请刷新': '请还原游戏窗口，点这里打开连接面板，再点刷新。',
+                     '请以管理员运行助手': '游戏权限高于助手。请退出助手后以管理员身份运行。',
+                     '没找到游戏窗口': '请打开游戏并保持窗口可见。若游戏已打开，请用连接自检检查窗口和权限。',
+                     wgc_compat.TOO_OLD_LABEL: (
+                         wgc_compat.too_old_reason() or f'需要 Windows 10 2004（{wgc_compat.MIN_BUILD}）或更新的版本'
+                     )}.get(name, ''))
+    return pill.pending != pill.shown or name == '正在连接'
+
+
+def panel_status(panel):
+    if pill := getattr(panel, 'connection_pill', None):
+        panel.status_pill.setText(pill.shown[0])
+        panel.status_pill.set_tone('success' if pill.connected else 'neutral')
+
+
 def status(bar):
-    """框架刷新运行条之后，换成题头里的说法。没有任务时不留计时器。"""
+    """框架刷新运行条之后，换成题头里的说法。空闲且连接状态稳定后停表。"""
     from ok import og
     from ok.ui.qt.shell.run_bar import format_elapsed
     from ok.ui.qt.tasks.tasks_page import display_name
+    from src.start_queue import live_on
 
     if not hasattr(bar, 'live'):
         return
     state, pill, button = bar._state, bar.connection_pill, bar.executor_button
-    device = (og.device_manager and og.device_manager.get_preferred_device()) or {}
-    pill.connected = bool(device.get('connected'))
-    pill.name_label.setText('正在连接' if state.starting else '游戏已连接' if pill.connected else '游戏未打开')
+    device = og.device_manager and og.device_manager.get_preferred_device()
+    result = connection(bar, og.device_manager, device, og.executor)
+    pending = show_connection(pill, result, monotonic())
+    panel_status(bar.popover)
     pill.capture_chip.hide()
     pill.interaction_chip.hide()
-    pill.resolution_label.setText(str(device.get('resolution') or '').replace('x', '×'))
-    pill.resolution_label.setVisible(bool(pill.connected and device.get('resolution')))
     bar.ring.hide()
     task = state.task
     if not task and state.button == 'pause' and not state.message and og.executor.active_trigger_task_count():
@@ -737,9 +886,16 @@ def status(bar):
     button.set_variant('secondary')
     button.set_icon(None)
     button.set_hint('')
-    button.setText(state.button_text.replace('启动 ', '启动'))
-    button.setVisible(task is None)
+    if state.button == 'start' and og.config.get('game_name'):
+        button.setText('启动' + og.config['gui_title' if pill.connected else 'game_name'])
+    else:
+        button.setText(state.button_text.replace('启动 ', '启动'))
+    # 连上了游戏、又没有开着的实时辅助，点它什么也不会发生，先收起来。
+    idle = state.button in ('start', 'pause') and pill.connected and not live_on(og.executor)
+    button.setVisible(task is None and not idle)
     bar.message_label.setToolTip(state.message)
+    if result[0] == '正在连接':
+        bar.message_label.hide()
     if task:
         bar.task_label.setText(display_name(task))
         bar.elapsed_label.setText(format_elapsed(time() - task.start_time) if task.start_time else '00:00')
@@ -749,7 +905,10 @@ def status(bar):
         bar.grow.aim(bool(task)) if bar.isVisible() else bar.grow.jump(bool(task))
     else:
         bar.live.setVisible(bool(task) or bar.grow.x > .02)
-    if (task or state.starting) and bar.isVisible() and not bar.window().isMinimized():
+    # 框架刷新时先显示图标和标签，整排立刻被撑宽；上面藏掉以后要等下一轮才收回。这里一次排好，不让它闪一下。
+    for box in (pill, button, bar):
+        box.layout().activate()
+    if (task or pending) and bar.isVisible() and not bar.window().isMinimized():
         if not bar.timer.isActive():
             bar.timer.start()
     else:
@@ -818,10 +977,7 @@ def dress(win):
             return True
 
     win.look_eye = watch(win, paint)
-    ground.connection = win.stack.currentChanged.connect(ground.turn)
-    restore(win, lambda: win.stack.currentChanged.disconnect(ground.connection))
     turned(win)
-    ground.turn()
     trial = QPixmap(8, 8)  # 先画一遍，画不出来就当作没接上
     with QPainter(trial) as p:
         ground.draw(p)
@@ -851,9 +1007,6 @@ def stop_turns(win):
     if hasattr(win, 'ground'):
         ground = win.ground
         ground.wait.stop()
-        clock.moving.pop(ground.wide, None)
-        if hasattr(ground, 'connection'):
-            stack.currentChanged.disconnect(ground.connection)
 
 
 def undress(win):
@@ -867,6 +1020,8 @@ def undress(win):
             layer.stop()
     if hasattr(win, 'look_eye'):
         win.removeEventFilter(win.look_eye)
+    if hasattr(win, 'side'):
+        win.__dict__.pop('side').leave()
     stop_turns(win)
     for name in ('look_paint', 'ground', 'cover', 'capsules'):
         win.__dict__.pop(name, None)
@@ -904,6 +1059,25 @@ def undress(win):
         widget.deleteLater()
 
 
+def headline(page):
+    """各页的大标题和日常页一样大、在同一个地方，换页时不跳。"""
+    from ok.ui.qt.kit.theme import set_style_property
+    page = page.page() if hasattr(page, 'is_built') and page.is_built() else page
+    title = next((x for x in page.findChildren(QLabel) if x.property('role') == 'display' and x.isVisibleTo(page)), None)
+    if title is None or title.property('big'):
+        return
+    box = title.parentWidget().layout()
+    before = box.contentsMargins()
+    set_style_property(title, 'big', True)
+    box.setContentsMargins(26 if before.left() in (28, 30) else before.left(), 10, before.right(), before.bottom())
+
+    def undo():
+        set_style_property(title, 'big', None)
+        box.setContentsMargins(before)
+
+    restore(title, undo)
+
+
 def turned(win):
     """页面增减、换页之后，导航跟上，滚动条提示补上。"""
     if not hasattr(win, 'dock'):
@@ -916,16 +1090,19 @@ def turned(win):
         win.ahead.sync()
     page = win.stack.currentWidget()
     if page is not None and not hasattr(page, 'desk'):
+        if win.dock.now != '设置':
+            headline(page)
         for area in page.findChildren(QAbstractScrollArea):
             if not area.property('scrollHint'):
                 scroll_hint(area)
 
 
-def scroll_hint(area):
+def scroll_hint(area, bars=None):
     """滚动条只在鼠标移上来或正在滚动时出现。"""
     from ok.ui.qt.kit.theme import set_style_property
     timer = QTimer(area, singleShot=True, interval=650)
-    bars = area.verticalScrollBar(), area.horizontalScrollBar()
+    if bars is None:
+        bars = area.verticalScrollBar(), area.horizontalScrollBar()
     before = [bar.property('active') for bar in bars]
     area.setProperty('scrollHint', True)
 
@@ -976,7 +1153,8 @@ def last(stack):
     """换页之前最后的样子。还在换就用换到一半的画面。"""
     flow, page = getattr(stack, 'flow', None), stack.currentWidget()
     if flow is not None:
-        return flow.grab()
+        whole, stack.low = flow.grab(), QPoint()     # 整块拍的，从左上角贴回去
+        return whole
     return (yield from shots(page)) if page else None
 
 
@@ -996,6 +1174,8 @@ class Flow(QWidget):
         super().__init__(stack)
         self.page = stack.currentWidget()
         self.stack, self.old, self.way, self.new = stack, old, way, None
+        stack.layout().activate()
+        self.was, stack.low = getattr(stack, 'low', QPoint()), self.page.pos()
         self.s, self.gone = Spring(0, PAGE, .002, [self.step]), Spring(1, OUT, .01, [self.update])
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WA_OpaquePaintEvent)
@@ -1034,10 +1214,10 @@ class Flow(QWidget):
             p.restore()
             if self.old is not None and self.gone.x > .01:
                 p.setOpacity(cut(self.gone.x))
-                p.drawPixmap(QPointF(0, -10 * self.way * (1 - self.gone.x)), self.old)
+                p.drawPixmap(QPointF(self.was) - QPointF(0, 10 * self.way * (1 - self.gone.x)), self.old)
             if self.new is not None:
                 p.setOpacity(cut(x * 1.25))
-                p.drawPixmap(QPointF(0, 18 * self.way * (1 - x)), self.new)
+                p.drawPixmap(QPointF(self.stack.low) + QPointF(0, 18 * self.way * (1 - x)), self.new)
 
 
 def main_stack(stack):
@@ -1256,10 +1436,32 @@ def placeholder(parent, name, text):
 
 
 def logs(page):
-    margins, width = page.layout().contentsMargins(), page.level_combo.width()
-    page.layout().setContentsMargins(28, 22, 28, 22)
-    page.level_combo.setFixedWidth(124)
+    """只留「导出日志」和「诊断」。级别、过滤、暂停、清空一般人用不上，要细看就把文件导出来。"""
+    margins = page.layout().contentsMargins()
+    page.layout().setContentsMargins(28, 22, SIDE, 22)
+    gone = [w for w in (page.level_combo, page.filter_edit, page.pause_button, page.clear_button, page.status_label)
+            if not w.isHidden()]
+    for widget in gone:
+        widget.hide()
     empty = placeholder(page.view.viewport(), 'log', '运行助手后，日志会显示在这里。')
+    from src.look.plates import box
+    box(page.view)
+    from ok.ui.qt.kit import Button
+    row = next(line for line in (page.layout().itemAt(i).layout() for i in range(page.layout().count()))
+               if line is not None and line.indexOf(page.level_combo) >= 0)
+    before = page.export_button.variant
+    page.export_button.set_variant('primary')
+    check = Button('诊断')
+    check.setToolTip('截图、识别文字，查问题时用')
+    check.clicked.connect(lambda: page.window().dock.go('设置', page.window().dock.pages['诊断']))
+    row.addWidget(check)
+    words = QLabel('出了问题，点「导出日志」，把存好的文件发到群里。')
+    words.setProperty('role', 'secondary')
+    row.insertWidget(row.indexOf(page.level_combo), words, 1)
+    gap = row.itemAt(1).spacerItem()        # 藏起来的大标题后面那一截空
+    far = gap.sizeHint().width() if gap else 0
+    if gap:
+        gap.changeSize(0, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
 
     def refresh():
         for widget in empty:
@@ -1267,8 +1469,16 @@ def logs(page):
 
     def undo():
         page.view.textChanged.disconnect(refresh)
+        for widget in (check, words):
+            row.removeWidget(widget)
+            widget.hide()
+            widget.deleteLater()
+        for widget in gone:
+            widget.show()
+        page.export_button.set_variant(before)
         page.layout().setContentsMargins(margins)
-        page.level_combo.setFixedWidth(width)
+        if gap:
+            gap.changeSize(far, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
         for widget in empty:
             widget.hide()
             widget.deleteLater()
@@ -1280,9 +1490,22 @@ def logs(page):
 
 def diagnosis(page):
     view = page.view
-    width, text = view.minimumWidth(), view.placeholder
+    width, text, margins = view.minimumWidth(), view.placeholder, page.layout().contentsMargins()
+    page.layout().setContentsMargins(margins.left(), margins.top(), SIDE, margins.bottom())
+    shots, wide = page.shot_list.parentWidget(), page.shot_list.parentWidget().minimumWidth()
+
+    def fit(_=None, event=None):
+        """窗口窄时「最近」跟着收窄，不会伸到窗口外面。"""
+        if event is None or event.type() == QEvent.Resize:
+            shots.setFixedWidth(round(cut(page.width() * .36, 200, wide)))
+
+    eye = watch(page, fit)
+    fit()
 
     def undo():
+        page.removeEventFilter(eye)
+        shots.setFixedWidth(wide)
+        page.layout().setContentsMargins(margins)
         view.setMinimumWidth(width)
         view.placeholder = text
         for widget in page.empty:
@@ -1314,8 +1537,19 @@ def notification(page):
         page.section.title_label.setText('通知')
 
 
+def rename(label, text):
+    """换框架的一行字，还原时换回去。"""
+    before = label.text()
+    label.setText(text)
+    restore(label, lambda: label.setText(before))
+
+
 def appearance(page):
     """「窗口材质」在新界面里不起作用，这一行改成选底色。"""
+    rename(page.appearance_section.findChild(QLabel), '外观')
+    first = page.theme_tabs.parentWidget()
+    rename(first.title_label, '主题')
+    rename(first.description_label, '浅色、深色，或者跟着系统变')
     from ok.ui.qt.kit import TabStrip
     from ok.ui.qt.kit.cards import SettingRow
     old = getattr(page, 'backdrop_tabs', None)
@@ -1417,8 +1651,10 @@ def patches():
     from ok.ui.qt.settings.GlobalConfigTab import GlobalConfigTab
     from ok.ui.qt.settings.settings_page import SettingsPage
     from ok.ui.qt.shell.log_page import LogPage
+    from ok.ui.qt.shell.connection import ConnectionPopover
     from ok.ui.qt.shell.run_bar import RunBar
     change = [
+        (RunBar, '_on_starting', starting),
         (ContentLayer, 'paintEvent', lambda _: lambda layer, event: None),
         (WindowButton, 'paintEvent', lambda _: window_button),
         (AnimatedStackedWidget, 'setCurrentIndex', set_index),
@@ -1433,6 +1669,7 @@ def patches():
         (ComboBox, 'showPopup', popup),
         (ScreenshotView, 'paintEvent', screenshot)]
     after = [
+        (ConnectionPopover, '_refresh_device_state', panel_status),
         (RunBar, 'refresh', status), (TabStrip, '__init__', segments), (Button, '__init__', button_ink),
         (LogPage, '__init__', logs), (DiagnosisPage, '__init__', diagnosis), (DiagnosisPage, 'refresh', diagnosis_pick),
         (GlobalConfigTab, '__init__', notification), (SettingsPage, '_add_appearance', appearance),

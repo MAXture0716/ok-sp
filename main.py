@@ -32,14 +32,23 @@ def create_app(config, close=None):
     config['global_configs'] = [look.option(), ConfigOption(
         '高级', default={'红藤重新识别次数': 3, '红藤重试次数': 3, '红藤重试间隔（秒）': 2, '日志小窗': False,
                        '分辨率不对时自动改': True, 'F10 快捷开关常驻战斗': False, '失焦自动抢回焦点': False,
-                       '游戏关闭后关闭启动器': False},
+                       '后台点击时短暂保护鼠标': False,
+                       'WindowPos 鼠标增量跟随': False,
+                       '前台点击使用 PostMessage（实验）': False,
+                       '游戏关闭后关闭启动器': False,
+                       '启动助手后自动运行一键日常': False, '一键日常完成后关闭游戏和助手': False},
         config_description={
+            'WindowPos 鼠标增量跟随': '测试中 · 仅 WindowPos。点击时暂存移动最多 0.2 秒，松开后合并重放，可能短暂停顿或损失位移。按键和滚轮放行。',
+            '后台点击时短暂保护鼠标': '仅后台 PostMessage 生效。每次最多拦截鼠标 0.2 秒，期间点击可能丢失。',
+            '前台点击使用 PostMessage（实验）': '默认关闭。普通桌面任务仍移动真实光标并检查前台和遮挡，仅用窗口消息点击目标。请在任务开始前设置，不影响后台战斗和子会话。',
             '分辨率不对时自动改': '点开始时不是 16:9 就改成标准尺寸。关掉后只说明，不动窗口。',
             'F10 快捷开关常驻战斗': '默认关闭。开启后无前台任务时按 F10 一键开关常驻自动战斗。',
             '失焦自动抢回焦点': '默认关闭。实验功能：弹窗短暂抢焦或遮挡时尝试拉回前台，并仍按现有恢复流程松键及重新识别画面；手动键鼠、光标偏移和 F10 仍立即停止。',
             '游戏关闭后关闭启动器': '默认关闭。开启后，检测到游戏关闭时直接强制结束白银之城官方启动器进程（含同目录辅助进程）。',
+            '启动助手后自动运行一键日常': '下次普通启动助手时自动启动游戏，按一键日常当前勾选执行一轮。指定其他任务时不生效。',
+            '一键日常完成后关闭游戏和助手': '包括手动开始的一键日常。完整完成后退出，停止、超时、其他任务排队或结果待核验时保留现场。开启“游戏关闭后关闭启动器”可一并关闭启动器。',
         },
-        description='日志小窗：任务进度实时显示在游戏左侧，鼠标可穿透，也可按 F8 开关；开着时长按 F10 开启或结束任务。重新识别只读取新画面。补点限于红藤挑战入口和选牌。出牌、弃牌和领奖不重复提交。',
+        description='日志小窗：任务进度实时显示在游戏左侧，鼠标可穿透，也可按 F8 开关；开着时长按 F10 开始，按 F10 停止。重新识别只读取新画面。补点限于红藤挑战入口和选牌。出牌、弃牌和领奖不重复提交。',
         config_type={'红藤重试次数': {'min': 1, 'max': 5},
                      '红藤重新识别次数': {'min': 1, 'max': 5},
                      '红藤重试间隔（秒）': {'min': 1, 'max': 5}},
@@ -52,10 +61,14 @@ def create_app(config, close=None):
     else:
         from src.startup import create
         app = create(OK, config, close)
+    apply_daily_startup(app, config)
     if config.get('oksp_start_from_ui') and app.should_init_task_manager_headless():
         # 无界面模式不会触发 Preview.on_show_main_window。
         from src.windows import install_game_start
         install_game_start(app.headless_app)
+    elif config.get('oksp_start_from_ui') and not config.get('child_session'):
+        from src.daily_timer_start import listen
+        listen(app)
     # 尺寸不对时改不改由「分辨率不对时自动改」决定，受支持的尺寸从不改动，框架的这个开关不再起作用，不显示。
     app.global_config.config_options[basic_options.name].config_type['Auto Resize Game Window'] = {'hidden': True}
     if first:
@@ -70,6 +83,14 @@ def create_app(config, close=None):
         prepare_device_manager(app.device_manager)
         activate_initial_capture(app.device_manager)
     return app
+
+
+def apply_daily_startup(app, config):
+    if (config.get('oksp_start_from_ui') and not config.get('child_session')
+            and not app.args.get('task') and not app.args.get('headless')
+            and any(name == 'DailyUnifiedTask' for _, name in config.get('onetime_tasks', ()))
+            and app.global_config.get_config('高级').get('启动助手后自动运行一键日常') is True):
+        app.args['task'] = 'DailyUnifiedTask'
 
 
 def register_tasks(config, *, combat=False, activities=False):
@@ -153,6 +174,14 @@ def _consume_flag(argv, flag):
 
 def main(close=None):
     os.chdir(Path(__file__).resolve().parent)
+    from src.daily_timer import FLAG
+    timed = FLAG in sys.argv
+    if timed:
+        from src import daily_timer_start
+        trigger = daily_timer_start.prepare(sys.argv[1:])
+        if not trigger:
+            return
+        sys.argv.remove(FLAG)
     import pyappify
     if pyappify.is_package_install():
         pyappify.install_portable_launcher()
@@ -178,7 +207,7 @@ def main(close=None):
         config = config_from_env()
     else:
         task = resolve_task_args(argv, combat=combat, activities=activities)
-        if task and not child_session and sys.platform == 'win32':
+        if task and not timed and not child_session and sys.platform == 'win32':
             ensure_task_admin(task_args)
         if child_session:
             from src.windows import connect_child_session
@@ -193,7 +222,17 @@ def main(close=None):
                 launcher, = registry.entries(registry.LAUNCH)
                 tasks.insert(len(tasks) if combat or activities else 0, list(launcher))
     if config:
-        create_app(config, close).start()
+        if timed:
+            config['oksp_timer_trigger'] = trigger
+        app = create_app(config, close)
+        if timed:
+            problem = daily_timer_start.closed_reason(app)
+            if problem:
+                daily_timer_start.record(problem)
+            if problem or not daily_timer_start.request_start(app, cold=True):
+                app.quit()
+                return
+        app.start()
 
 
 def launch():
@@ -208,6 +247,7 @@ def launch():
 
 
 if __name__ == '__main__':
+    timed_start = '--daily-timer' in sys.argv
     try:
         launch()
     except Exception as exc:
@@ -215,6 +255,9 @@ if __name__ == '__main__':
         import traceback
         Path('logs').mkdir(exist_ok=True)
         Path('logs/startup.log').write_text(traceback.format_exc(), encoding='utf-8')
-        if '-h' not in sys.argv and '--headless' not in sys.argv:
+        if timed_start:
+            from src.daily_timer_start import record
+            record('助手启动失败，请查看 logs/startup.log。')
+        elif '-h' not in sys.argv and '--headless' not in sys.argv:
             ctypes.windll.user32.MessageBoxW(0, f'{exc}\n详情见 logs/startup.log', 'ok-sp 启动失败', 16)
         raise

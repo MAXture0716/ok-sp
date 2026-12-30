@@ -1,14 +1,14 @@
 """侦探行令入口和各阶段的停止说明。"""
 from src.daily_flow.modules.detective_reader import (
-    NEEDS, WEEKLY_TIP, marker, read_pass, weekly_refused, _xp_increased, verified,
+    NEEDS, marker, read_pass, weekly_refused, verified,
 )
 from src.daily_flow.modules.reward_types import (
     Snapshot, Target, HOME, MENU, OVERLAY, ESC, TRACK, TASKS, FlowError, PRESEND_REJECTED,
 )
 from src.daily_flow.journal import PendingOperationError
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT
-from src.daily_flow.modules.reward_cycle import RewardModule
-from src.daily_flow.modules.pass_xp import WEEKLY_LIMIT, read_pass_xp
+from src.daily_flow.modules.free_rewards import FreeReward
+from src.daily_flow.modules.pass_xp import WEEKLY_LIMIT
 
 PAGE_LABELS = {HOME: '主界面', MENU: '主菜单', TRACK: '行录页', TASKS: '纪事页', OVERLAY: '奖励弹层'}
 TABS = {'pass_tasks_tab': TASKS, 'pass_track_tab': TRACK}
@@ -51,7 +51,7 @@ def stop_reason(error):
         return '存在待核验记录，禁止新的输入'
     if type(error) is RuntimeError and str(error) == PRESEND_REJECTED:
         return '提交前复读与已确认页面不一致，未发送'
-    if type(error) is RuntimeError and str(error) in STALE_FRAME:
+    if isinstance(error, RuntimeError) and str(error) in STALE_FRAME:
         return '未取得独立新帧（重复或过期画面）'
     if isinstance(error, OSError):
         return f'输入或存储异常（{name}）'
@@ -80,7 +80,7 @@ def stage_note(progress, error, pending, verified):
             f'{checks}；{claim}')
 
 
-class DetectiveModule(RewardModule):
+class DetectiveModule(FreeReward):
     module_id, title, config_key, order = 'detective', '侦探行令', '侦探行令', 50
     mode, page = 'detective', TRACK
     staged, jitter_retries = True, 2
@@ -88,3 +88,51 @@ class DetectiveModule(RewardModule):
     resume_pages = frozenset({TRACK, TASKS})
     stage_of = staticmethod(stage_of)
     stage_note = staticmethod(stage_note)
+    review_key = 'pass_track_claim'
+    review_moves = {'pass_track_tab', 'pass_tasks_tab'}
+
+    def before_claim(self, before):
+        if len(before.payload) != 7 or before.payload[0] != 'ready' or before.payload[-1] != 'active_bulk':
+            return
+        level, xp, weekly = before.payload[1:4]
+        # read_pass 只在「当日纪事」模板匹配时交付纪事页和一键收取目标。
+        if before.page == TASKS and weekly != WEEKLY_LIMIT:
+            return f'当日纪事，一键收取可用，本周经验 {weekly if weekly is not None else "未读清"}'
+        if before.page == TRACK and before.payload[4] and None not in (level, xp, weekly):
+            return f'行录 {level} 级，经验 {xp}，本周 {weekly}'
+
+    def valid_before(self, match):
+        if match['tab'] == '当日纪事':
+            return match['weekly'] == '未读清' or int(match['weekly']) < WEEKLY_LIMIT
+        return int(match['weekly']) <= WEEKLY_LIMIT
+
+    def open_review(self, current, goto, match):
+        if current.target('pass_entry'):
+            current = goto(current, 'pass_entry', self.resume_pages)
+            wanted = TASKS if match['tab'] == '当日纪事' else TRACK
+            if current.page != wanted:
+                current = goto(current, wanted + '_tab', {wanted})
+        return current
+
+    def review_reason(self, view, match):
+        if match['tab'] == '当日纪事':
+            if view.page != TASKS or len(view.payload) != 7:
+                return
+            state, _, _, weekly, _, _, proof = view.payload
+            # 周经验倒退或已到上限时，不能只看按钮。
+            if weekly == WEEKLY_LIMIT:
+                return
+            if weekly is not None and match['weekly'] != '未读清' and weekly < int(match['weekly']):
+                return
+            if state == 'ready' and proof == 'active_bulk' and view.target('pass_tasks_claim'):
+                return '当日纪事仍可领取，按上次没有领到处理'
+            if (state == 'done' and proof == 'inactive_bulk'
+                    and not any(t.key == 'pass_tasks_claim' for t in view.targets)):
+                return '当日纪事已领取，一键收取已不可用'
+            return
+        # 行录只认同一等级、经验没有变化的页面。
+        if view.page != TRACK or view.payload[1:4] != tuple(int(match[k]) for k in ('level', 'xp', 'weekly')):
+            return
+        if (view.payload[0] == 'done' and view.payload[4] is False and view.payload[-1] == 'inactive_bulk'
+                and not view.target(self.review_key)):
+            return '行录红点已消失，一键收取已变灰，按已领取处理'

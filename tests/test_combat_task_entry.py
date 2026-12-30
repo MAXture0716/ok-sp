@@ -30,6 +30,8 @@ def load_entry():
         'ok.ui.qt.kit': SimpleNamespace(icon=lambda name: name),
         'ok.task.exceptions': SimpleNamespace(TaskDisabledException=TaskDisabledException),
     }
+    # patch.dict 结束时会移走这期间新导入的模块，而 numpy 不能在同一进程里再加载一次，所以先导入好。
+    import src.daily_flow.modules.combat  # noqa: F401
     with patch.dict('sys.modules', doubles) as modules:
         modules.pop('src.tasks.BaseSPTask', None)
         spec.loader.exec_module(module)
@@ -98,7 +100,7 @@ class CombatEntryTests(unittest.TestCase):
         lease.__exit__ = Mock(return_value=False)
         with (patch.object(module, 'acquire_window_lease', return_value=lease),
               patch.object(module.battle_mode, 'ensure_simple'),
-              patch.object(module, 'ActionJournal', return_value=SimpleNamespace(assert_clear=Mock())), patch.object(module, 'run_combat', side_effect=run),
+              patch.object(module, 'ActionJournal', return_value=SimpleNamespace(assert_clear=Mock())), patch.object(module, 'run_combat', autospec=True, side_effect=run),
               self.assertRaises(TaskDisabledException)):
             task.run()
         self.assertEqual([], native.hwnd_window.visible_monitors)

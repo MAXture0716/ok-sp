@@ -22,10 +22,12 @@ AREAS = {
     'achievement_entry': (1420, 398, 1514, 510),
     'training_tab': (547, 200, 775, 276),
     'settings_menu': (1519, 281, 1600, 359),
-    'settings_settings': (1194, 31, 1256, 96),
+    'settings_settings': (544, 51, 1237, 76),
     'settings_classic': (1544, 510, 1715, 587),
     'settings_fold': (1544, 510, 1715, 587),
     'settings_pick_simple': (1550, 680, 1715, 737),
+    'settings_fixed': (1790, 181, 1860, 255),
+    'settings_pick_view': (1544, 270, 1715, 340),
     'settings_simple': (1793, 15, 1896, 111),
     'roam_entry': (501, 445, 619, 515),
     'roam_tab': (279, 201, 484, 277),
@@ -36,6 +38,7 @@ AREAS = {
     'pass_track_tab': (760, 25, 836, 102),
     'pass_track_claim': (1314, 950, 1498, 1025),
     'pass_tasks_claim': (1314, 950, 1498, 1025),
+    'pass_reward_confirm': (1040, 960, 1215, 995),
 }
 FULL = ('events_entry', 'sign_entry', 'calendar_entry', 'mail_entry', 'signin_claim',
         'mail_claim', 'reward_close_overlay', 'calendar_claim', 'mail_all')

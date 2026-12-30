@@ -12,13 +12,14 @@ def level_point(level):
     return 210, 145 + 81*(level-1)
 
 
-def _read_row(frame, hit, y):
+def _read_row(frame, hit, y, named=None):
     def mark(name, left, right, margin, threshold):
         return hit('training_level_'+name, left, y-margin, right, y+margin, threshold=threshold)
 
     tier = mark('tier', 184, 271, 22, .80)
     inverse = not tier and mark('tier_inverse', 184, 271, 22, .87)
-    if not (tier or inverse) or abs((tier or inverse)[1]-y) > 5:
+    place = tier or inverse
+    if place and abs(place[1]-y) > 5:
         return None
     selected = mark('selected', 12, 68, 36, .86)
     row = mark('row', 21, 64, 36, .87)
@@ -31,6 +32,9 @@ def _read_row(frame, hit, y):
             return None
         selected = edge
     if bool(row) == bool(selected) or abs((row or selected)[1]-y) > 4:
+        return None
+    # 选中行是白字压白底。副本名较长时「阶」落在纹理上，实机只有 0.788 分。这时要把整行读成「副本名·几阶」才算。
+    if not place and not (selected and named and named()):
         return None
     lock = mark('lock', 306, 355, 24, .86)
     # 忽略右上角「新」。同时验证左侧序号、名称亮字、行底色以及右侧锁孔区域。
@@ -66,22 +70,49 @@ def _read_row(frame, hit, y):
     return 'unlocked'
 
 
-def read_levels(frame, hit):
+def _row_conflict(frame, hit, y, must_be_unlocked):
+    """检查未读清的单个非边界行是否存在高亮或解锁方向冲突，防止跳过损坏帧。"""
+    def mark(name, left, right, margin, threshold):
+        return hit('training_level_'+name, left, y-margin, right, y+margin, threshold=threshold)
+
+    fill = frame[y-15:y+19, 263:296, :3].min(axis=2)
+    if (mark('selected', 12, 68, 36, .86) or mark('lock_selected', 306, 355, 24, .90)
+            or (fill > 132).mean() >= .50
+            or (mark('edge', 12, 52, 36, .88) and not mark('row', 21, 64, 36, .87))):
+        return True
+    if must_be_unlocked:
+        return bool(mark('lock', 306, 355, 24, .86) or mark('tier_inverse', 184, 271, 22, .87))
+    name = frame[y-15:y+14, 102:181, :3].min(axis=2)
+    roman = frame[y-18:y+18, 52:76, :3].min(axis=2)
+    badge = frame[y-12:y+17, 317:342, :3].min(axis=2)
+    return bool(
+        not mark('lock', 306, 355, 24, .86) and 8 <= fill.mean() <= 42
+        and (name > 80).sum() >= 220 and (roman > 76).sum() >= 28
+        and 8 <= badge.mean() <= 42 and (badge > 50).sum() <= 25)
+
+
+def read_levels(frame, hit, named=None):
+    """named(第几档) 读那一行的字，和副本名、阶数完全一致才返回真。只在选中行的「阶」没认出时才读。"""
     if frame is None or len(frame.shape) != 3 or frame.shape[:2] != (1080, 1920) or frame.shape[2] < 3:
         return None
-    selected, first_locked = None, 7
+    states, missing = [], []
     for level in range(1, 7):
-        state = _read_row(frame, hit, level_point(level)[1])
+        state = _read_row(frame, hit, level_point(level)[1], named and (lambda level=level: named(level)))
+        states.append(state)
         if state is None:
-            return None
-        if state in ('selected', 'selected_locked'):
-            if selected is not None:
+            missing.append(level)
+            if len(missing) > 1:
                 return None
-            selected = level
-        if state in ('locked', 'selected_locked'):
-            first_locked = min(first_locked, level)
-        elif first_locked <= level:
-            return None  # 锁档下方出现可用行，证据冲突。
-    if selected is None or first_locked == 1:
+    selected_rows = [level for level, state in enumerate(states, 1) if state in ('selected', 'selected_locked')]
+    if len(selected_rows) != 1:
         return None
-    return selected, first_locked-1
+    max_unlocked = max((level for level, state in enumerate(states, 1)
+                        if state in ('unlocked', 'selected')), default=0)
+    min_locked = min((level for level, state in enumerate(states, 1)
+                      if state in ('locked', 'selected_locked')), default=7)
+    # 必须连续解锁，且最高可用档与首个锁档（若存在）都已实读确认；不靠推断边界。
+    if max_unlocked == 0 or min_locked - max_unlocked != 1:
+        return None
+    if missing and _row_conflict(frame, hit, level_point(missing[0])[1], missing[0] < max_unlocked):
+        return None
+    return selected_rows[0], max_unlocked

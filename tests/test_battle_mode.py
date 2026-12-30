@@ -5,6 +5,15 @@ from src.daily_flow.battle_mode import classify, switch_mode
 
 
 class BattleModeTest(unittest.TestCase):
+    def test_tab_one_row_higher_on_horseback(self):
+        seen = {'hud_h', 'hud_esc'}
+        def hit(name, x, y, r, b, threshold):
+            if name in seen or name == 'hud_tab' and y <= 984 and b >= 1008:
+                return (1842, 996)
+        self.assertEqual(classify(hit), ('world', None))
+        seen.remove('hud_h')
+        self.assertIsNone(classify(hit))
+
     def test_dropdown_requires_current_and_both_confirmations(self):
         seen = {'title','battle_title','mode_row','classic_current','classic_selected',
                 'simple_option','checked_upper','empty_lower','close'}
@@ -46,6 +55,18 @@ class BattleModeTest(unittest.TestCase):
             self.assertIsNone(classify(hit, simple=lambda: True), key)
             seen.add(key)
 
+    def test_extra_e_key_only_replaces_a_missed_key(self):
+        seen = {'settings_simple_hud', 'combat_shift'}
+        hit = lambda name, *args: name in seen
+        self.assertIsNone(classify(hit))
+        self.assertEqual(classify(hit, e_key=lambda: True), ('in_combat', None))
+        for missing in tuple(seen):
+            seen.remove(missing)
+            self.assertIsNone(classify(hit, e_key=lambda: True), missing)
+            seen.add(missing)
+        seen.add('combat_e_key')
+        self.assertEqual(classify(hit, e_key=self.fail), ('in_combat', None))
+
     def simulate(self,path,**options):
         actions = []
         screens = iter((p,None) for p in path)
@@ -76,3 +97,70 @@ class BattleModeTest(unittest.TestCase):
         with patch('src.daily_flow.battle_mode.monotonic',side_effect=lambda:now[0]), self.assertRaises(RuntimeError):
             switch_mode(lambda:next(screens,None),send,lambda t:now.__setitem__(0,now[0]+t))
         send.assert_called_once_with('pick_simple',(1630,708))
+
+    def test_restore_requires_selected_simple_and_unique_classic(self):
+        seen = {'title', 'battle_title', 'mode_row', 'simple', 'classic_selected',
+                'simple_option', 'checked', 'empty', 'close'}
+
+        def hit(name, *args):
+            return (1630, 630) if name.removeprefix('settings_') in seen else None
+
+        self.assertEqual(classify(hit, restore=True), ('pick_classic', (1630, 630)))
+        for key in sorted(seen):
+            seen.remove(key)
+            self.assertIsNone(classify(hit, restore=True))
+            seen.add(key)
+
+    def test_restore_only_after_confirmed_change(self):
+        changed = Mock()
+        self.simulate(['menu', 'simple', 'menu'], changed_to_simple=changed)
+        changed.assert_not_called()
+        self.simulate(['classic', 'pick_simple', 'simple', 'menu'], changed_to_simple=changed)
+        changed.assert_called_once_with()
+        path = ['world', 'menu', 'settings', 'open_simple', 'pick_classic', 'close_classic', 'menu', 'world']
+        self.assertEqual(self.simulate(path, restore=True), path[:-1])
+        for page in ('in_combat', 'open_simple', 'settings'):
+            with self.assertRaises(RuntimeError):
+                self.simulate([page], restore=True)
+
+    def test_restore_waits_and_looks_again_before_leaving_the_menu(self):
+        """从设置返回时，菜单比按键恢复早出现：等一等再看一眼，还是菜单才按 Esc。"""
+        path = ['world', 'menu', 'settings', 'open_simple', 'pick_classic', 'close_classic', 'menu', 'world']
+        for later in ('menu', 'in_combat'):
+            with self.subTest(later=later):
+                actions, waits, screens = [], [], iter((name, None) for name in path)
+                current = next(screens)
+
+                def send(key, _):
+                    nonlocal current
+                    actions.append(key)
+                    current = next(screens)
+
+                def sleep(seconds):
+                    nonlocal current
+                    if actions[-1:] == ['close_classic'] and seconds >= .5:
+                        waits.append(seconds)
+                        current = later, None
+
+                if later == 'menu':
+                    self.assertEqual(switch_mode(lambda: current, send, sleep, restore=True), '已确认经典模式')
+                else:
+                    with self.assertRaises(RuntimeError):
+                        switch_mode(lambda: current, send, sleep, restore=True)
+                self.assertEqual((actions, waits), (path[:-1] if later == 'menu' else path[:-2], [.55]))
+
+    def test_no_attempt_after_takeover_or_window_change(self):
+        from src.daily_flow import battle_mode as mode
+        from src.daily_flow.window_retry import INTERRUPTIONS
+        for identity, stop, motion in ((8, None, False), (7, 'F10', False), (7, None, True)):
+            task = Mock(_restore_mode=7, config={mode.RESTORE: True}, paused=False)
+            task.executor.exit_event = None
+            task.executor.paused = False
+            with (patch.object(INTERRUPTIONS, 'hard_stop', stop),
+                  patch('src.daily_flow.player_input.PlayerInput') as listener,
+                  patch.object(mode, 'ensure_simple') as switch):
+                listener.return_value.__enter__.return_value.any_input = motion
+                mode.put_back(task, Mock(identity=identity, is_child_session=False), Mock(), Mock())
+                mode.put_back(task)
+                switch.assert_not_called()
+                task.info_set.assert_called_once_with('操作模式', mode.REMINDER)

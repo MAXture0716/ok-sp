@@ -78,6 +78,7 @@ class HostInput:
 @unittest.skipUnless(HAS_OK, '需要 ok-script')
 class SwitchCase(unittest.TestCase):
     def setUp(self):
+        from ok.core.events import communicate
         self.addCleanup(rt.INTERRUPTIONS.clear)
         self.events = []  # 宿主截图的创建，用来核对先后
         self.host_result = lambda: HostCapture()
@@ -86,12 +87,14 @@ class SwitchCase(unittest.TestCase):
                                   app=SimpleNamespace(start_controller=SimpleNamespace(starting=False)))
         self.signals = SimpleNamespace(adb_devices=Mock(), overlay_source_changed=Mock())
         self.alert = Mock()
+        self.enterContext(patch.object(rt, 'time', SimpleNamespace(**vars(rt.time))))
         for mocker in (patch('ok.og', self.og), patch.object(rt, '_f10_pressed', return_value=False),
                        patch.object(rt.time, 'sleep'),
                        patch.object(dm_module, 'ChildSessionInteraction', rt.ChildSessionAdapter),
                        patch.object(dm_module, 'update_capture_method', side_effect=self.host_capture),
                        patch.object(dm_module, 'communicate', self.signals),
-                       patch('ok.core.events.communicate', self.signals),
+                       patch.object(communicate, 'adb_devices', self.signals.adb_devices),
+                       patch.object(communicate, 'overlay_source_changed', self.signals.overlay_source_changed),
                        patch('ok.core.notifications.alert_error', self.alert)):
             mocker.start()
             self.addCleanup(mocker.stop)
@@ -676,10 +679,14 @@ class ExecutorLoopTests(SwitchCase):
     """真实的 OK 执行器循环：常驻的模糊保持（FramePumpTask）、实时辅助和普通任务。"""
 
     def setUp(self):
-        super().setUp()
+        from ok.core import events
+        from ok.task import task
         from src.tasks import AssistTask
         from src.tasks.FramePumpTask import FramePumpTask
         import numpy as np
+        # 先加载任务，避免首次导入时保存切换测试的错误提示和信号替身。
+        super().setUp()
+        self.assertIs(task.communicate, events.communicate)
         signals = Mock()
         real_sleep = threading.Event().wait
         rt.time.sleep.side_effect = lambda seconds: real_sleep(min(seconds, .01))

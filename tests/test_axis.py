@@ -23,6 +23,49 @@ def kinds(steps):
 
 
 class TextTests(unittest.TestCase):
+    def test_new_names_display_but_old_names_are_saved(self):
+        old = '名称: 练习\n队伍: 灰姑娘\n[循环]\n+灰姑娘 奇袭{满环}, 长按技能 1.5秒?+长按普攻 2秒{蓄力}\n'
+        new = '+灰姑娘 奇袭技{满环}, 技能长按 1.5秒?+蓄力 2秒{蓄力}'
+        found = axis.parse(old)
+        self.assertEqual(axis.parse('名称: 练习\n队伍: 灰姑娘\n'+new), found)
+        self.assertEqual(axis.dump(found), old)
+        self.assertEqual([axis.describe(step, found.team) for step in found.loop],
+                         ['用奇袭技换上灰姑娘', '技能长按 1.5秒', '蓄力 2秒'])
+        for name in ('重击', '长按A', '长按普攻'):
+            self.assertEqual(axis.parse('队伍: 灰姑娘\n1 长按E, '+name).steps,
+                             axis.parse('队伍: 灰姑娘\n1 技能长按, 蓄力').steps)
+        for name in ('奇袭', '奇袭技', '化解'):
+            with self.assertRaisesRegex(axis.AxisError, '不认识的动作'):
+                axis.parse('队伍: 灰姑娘\n1 普攻, '+name)
+
+    def test_opening_can_end_after_a_joined_step(self):
+        text = '名称: 起手\n队伍: 灰姑娘\n[启动]\n灰姑娘 技能+长按普攻 1秒\n'
+        found = axis.parse(text+'[循环]\n')
+        self.assertEqual(axis.dump(found), text)
+        self.assertEqual(found.group(2), (1, 2))
+        self.assertEqual(set(axis_overlay.places(found, 1, 90)), {0, 1, 2})
+        self.assertIsNone(found.at(3))
+        self.assertIsNone(found.entry(3))
+        with self.assertRaisesRegex(axis.AxisError, '启动和循环都没有步骤'):
+            axis.parse('队伍: 灰姑娘\n[启动]\n[循环]')
+
+    def test_hold_and_release_are_paired_in_the_same_section(self):
+        team = '队伍: 灰姑娘, 汀思黎\n'
+        text = '1 按住普攻{别松手}\n2 奇袭, 等待 0.07秒\n1 松开普攻'
+        found = axis.parse(team+text)
+        self.assertEqual(axis.parse(axis.dump(found)), found)
+        self.assertEqual(axis.number(.05), '0.05')
+        self.assertEqual(axis.how(found.at(3), holding=True), '继续按住左键 0.07 秒')
+        self.assertEqual([found.holding(n) for n in range(7)], [False, False, True, True, True, True, False])
+        for line, error in (('1 松开普攻, 普攻', '先按住'), ('1 普攻, 按住普攻', '结束前'),
+                            ('[启动]\n1 按住普攻\n[循环]\n1 松开普攻, 普攻', '启动'),
+                            ('1 按住普攻, 等待 0.1秒, 按住普攻, 松开普攻', '只能'),
+                            ('1 按住普攻, 技能, 松开普攻', '只能')):
+            with self.subTest(line=line), self.assertRaisesRegex(axis.AxisError, error):
+                axis.parse(team+line)
+        with self.assertRaisesRegex(axis.AxisError, '两位'):
+            axis.parse(team+'1 等待 0.001秒', draft=True)
+
     def test_reads_and_writes_the_same(self):
         found = axis.parse(TEXT)
         self.assertEqual(found.team, ('灰姑娘', '汀思黎', '库拉蒂'))
@@ -30,6 +73,32 @@ class TextTests(unittest.TestCase):
         self.assertEqual(kinds(found.loop), [('switch', 1), ('skill', False), ('attack', 3.),
                                              ('switch', 2), ('ultimate', False), ('attack', 1.5)])
         self.assertEqual(axis.parse(axis.dump(found)), found)
+
+    def test_notes_belong_to_one_cell_and_survive_saving(self):
+        self.assertEqual(axis.dump(axis.parse(TEXT)), TEXT)
+        text = ('名称: 练习\n队伍: 灰姑娘, 汀思黎\n[循环]\n'
+                '灰姑娘 切人{开场}, 长按技能 1.5秒?{等黄圈再按}+处决?{等?？+＋,，、;；2秒: Q}\n'
+                '+汀思黎 奇袭{等满环}+普攻 3秒{' + '等'*20 + '}\n')
+        found = axis.parse(text)
+        self.assertEqual([s.note for s in found.steps], ['开场', '等黄圈再按', '等?？+＋,，、;；2秒: Q', '等满环', '等'*20])
+        self.assertEqual(kinds(found.steps), [('switch', 1), ('hold_skill', 1.5), ('finish', True),
+                                              ('ambush', 2), ('attack', 3.)])
+        self.assertTrue(found.at(1).optional)
+        self.assertEqual(found.group(4), (1, 4))
+        self.assertEqual(found.slot(4), 2)
+        self.assertEqual(axis.dump(found), text)
+        store = axis.Store(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertEqual(store.load(store.save(found)), found)
+
+    def test_invalid_notes_never_drop_the_next_step(self):
+        for note in ('字'*21, '换\n行', '多{层}', '没}了', '忽略#后面', '制\t表'):
+            with self.subTest(note=note):
+                with self.assertRaisesRegex(axis.AxisError, '第 2 行：备注'):
+                    axis.parse('队伍: 灰姑娘\n1 技能{'+note+'}, 绝技', draft=True)
+                with self.assertRaisesRegex(axis.AxisError, '备注'):
+                    axis.dump(axis.Axis(loop=(axis.Step('skill', note=note),)))
+        old = axis.parse('队伍: 奇袭, 新{人}\n奇袭 技能 # {注释}\n新{人} 绝技')
+        self.assertEqual(axis.parse(axis.dump(old)), old)
 
     def test_everyday_spellings(self):
         found = axis.parse('队伍：厄什栗、tinsley\n厄什栗：E，Q？，平A 2s；闪避、等待0.5\n2 长按技能 2秒，重击')
@@ -85,12 +154,70 @@ class TextTests(unittest.TestCase):
 
 
 class FollowTests(unittest.TestCase):
+    def test_only_the_players_release_advances_the_release_tile(self):
+        follow = Follow(axis.parse('队伍: 灰姑娘, 汀思黎\n1 按住普攻\n2 奇袭, 松开普攻, 等待 1秒'))
+        follow.look(1, 0.)
+        follow.press('lmb', .1)
+        self.assertEqual(follow.step.kind, 'ambush')
+        follow.press('2', .3)
+        follow.look(2, .5)
+        follow.press('lmb', .6)
+        self.assertEqual(follow.step.kind, 'release')
+        self.assertIn('松开左键', axis.how(follow.step))
+        follow.release('lmb', .7)
+        self.assertEqual(follow.step.kind, 'wait')
+
+    def test_a_wait_that_is_over_ends_at_the_key_not_at_the_next_frame(self):
+        """等 0.07 秒，0.071 秒就松手，下一张画面还没来：这一下算松开那格。早一点松也不卡在那格。"""
+        text = '队伍: 灰姑娘\n1 按住普攻, 等待 0.07秒, 松开普攻, 等待 1秒, 按住普攻, 等待 0.07秒, 松开普攻'
+        for late, ticks in ((.071, 0), (.071, 1), (.05, 1), (.3, 0)):
+            with self.subTest(late=late, ticks=ticks):
+                follow = Follow(axis.parse(text))
+                follow.look(1, 0.)
+                follow.press('lmb', .1)
+                self.assertEqual(follow.step.kind, 'wait')
+                follow.release('lmb', .1+late)
+                if ticks:
+                    follow.tick(.2)
+                self.assertEqual((follow.track.n, follow.step.seconds), (4, 1.))
+                follow.press('lmb', 1.42)       # 一秒过了就按住，也不用等画面
+                self.assertEqual((follow.track.n, follow.step.kind), (6, 'wait'))
+                self.assertIsNone(follow.slip)
+        follow = Follow(axis.parse(text))
+        follow.look(1, 0.)
+        follow.press('lmb', .1)
+        follow.tick(.5)
+        self.assertEqual(follow.step.kind, 'release')       # 还按着，就等他松
+
     def setUp(self):
         self.follow = Follow(axis.parse(TEXT))
 
     def at(self):
         step = self.follow.step
         return step.kind, step.slot
+
+    def test_f_and_ambush_follow_the_player(self):
+        follow = Follow(axis.parse('队伍: 灰姑娘, 汀思黎\n1 处决\n2 奇袭, 绝技'))
+        follow.look(1, 0)
+        follow.look(1, .1, finish=False)
+        follow.press('f', .2)
+        self.assertEqual((follow.step.kind, follow.step.key), ('ambush', '2'))
+        follow.press('2', .5)
+        self.assertEqual((follow.step.kind, follow.slip), ('ultimate', None))
+        follow.look(1, .6)
+        follow.look(1, 1.2)
+        self.assertEqual(follow.step.kind, 'ambush')  # 没切成
+        self.follow.press('f', 0)
+        self.assertIsNone(self.follow.slip)  # 老轴不把 F 算作按错
+
+    def test_optional_finish_skips_only_without_the_prompt(self):
+        follow = Follow(axis.parse('队伍: 灰姑娘\n1 处决?, 技能'))
+        for t in (0, .1, .6):
+            follow.look(1, t, finish=True)
+        self.assertEqual(follow.step.kind, 'finish')
+        for t in (.7, 1.2):
+            follow.look(1, t, finish=False)
+        self.assertEqual(follow.step.kind, 'skill')
 
     def test_right_keys_move_the_arrow(self):
         self.assertEqual(self.at(), ('switch', 3))
@@ -243,11 +370,21 @@ class Game:
 
 
 class PlayTests(unittest.TestCase):
+    def test_missing_finish_waits_or_skips_and_ambush_uses_slot(self):
+        for mark, limit in (('?', RECOVER), ('', LIT_WAIT)):
+            play = Play(axis.parse(f'队伍: 灰姑娘, 汀思黎\n1 处决{mark}\n2 奇袭, 普攻 3秒'))
+            moves = [play.next(Seen(1, skill=True, ultimate=True, finish=False), n/10)
+                     for n in range(round(limit*10)+3)]
+            self.assertNotIn('f', moves)
+            self.assertAlmostEqual(moves.index('2')/10, limit, delta=.11)
+            self.assertEqual(play.next(Seen(2), limit+.4), 'attack')
+            self.assertEqual(bool(play.notes), not mark)
+
     def test_plays_in_order(self):
         game, play = Game(), Play(axis.parse(TEXT))
         game.run(play, 13)
         self.assertEqual([k for _, k in game.keys], ['3', 'e', 'q', '1', 'e', '2', 'q', '1', 'e'])
-        self.assertEqual(play.track.n, len(play.axis.steps)+1)
+        self.assertEqual(play.track.n, len(play.axis.steps)+2)  # 技能按满 0.3 秒就接普攻
 
     def test_attack_time_counts_only_while_fighting(self):
         play = Play(axis.parse('队伍: 灰姑娘\n灰姑娘 普攻 3秒, 闪避'))
@@ -320,6 +457,28 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(moves[2:22], ['hold_skill']*20)
         self.assertEqual(set(moves[23:]), {'attack'})
 
+    def test_a_hold_cut_by_an_outage_is_not_added_up(self):
+        """按到 0.8 秒断线松了键。还亮着就从头按满；已经暗了不再按，也不等满十二秒。"""
+        def cut(text, seen, first=1.):
+            play = Play(axis.parse(f'队伍: 灰姑娘\n灰姑娘 {text}, 普攻 9秒'))
+            for n in range(round(first*10)):
+                play.next(Seen(1, True), n/10)
+            play.reconnected()  # 任务时钟不含断线时间，下一眼紧接着上一眼
+            return play, [play.next(seen, first+n/10) for n in range(40)]
+
+        play, moves = cut('长按技能 2秒', Seen(1, True))
+        self.assertEqual(moves[:20], ['hold_skill']*20)
+        self.assertEqual((set(moves[21:]), play.notes), ({'attack'}, []))
+        play, moves = cut('长按技能 2秒', Seen(1, False, True))
+        self.assertEqual(set(moves), {'attack'})
+        self.assertEqual(play.track.step.kind, 'attack')
+        self.assertIn('断线时没按满', play.notes[0])
+        moves = cut('长按普攻 2秒', Seen(1))[1]
+        self.assertEqual((moves[:19], set(moves[21:])), (['charge']*19, {'attack'}))
+        # 已经按满的长按、按过一次的技能都不重来
+        self.assertNotIn('hold_skill', cut('长按技能 1秒', Seen(1, True), 1.3)[1])
+        self.assertNotIn('e', cut('技能', Seen(1, False, True), .3)[1])
+
     def test_heavy_attack_is_told_apart_from_normal_attacks(self):
         play = Play(axis.parse('队伍: 灰姑娘\n灰姑娘 普攻 1秒, 长按普攻 1.2秒, 普攻 5秒'))
         moves = [play.next(Seen(1), n/10) for n in range(40)]
@@ -357,11 +516,14 @@ class PlayTests(unittest.TestCase):
         moves = [play.next(Seen(1 if n < 10 else 2), n/10) for n in range(10+int(STRAY*10)+2)]
         self.assertEqual(moves.index('1'), 9+round(STRAY*10))
 
-    def test_unreadable_wheel_does_not_block(self):
+    def test_unreadable_wheel_does_not_confirm_the_switch(self):
         play = Play(axis.parse(TEXT))
         moves = [play.next(Seen(None, True, False, True), n/10) for n in range(30)]
         self.assertEqual(moves.count('3'), 1)
-        self.assertIn('e', moves)
+        self.assertNotIn('e', moves)
+        self.assertEqual(play.track.n, 0)
+        self.assertEqual(play.next(Seen(3, skill=True), 3.), 'idle')
+        self.assertEqual(play.next(Seen(3, skill=True), 3.2), 'e')
 
 
 class StripTests(unittest.TestCase):
@@ -385,9 +547,9 @@ class StripTests(unittest.TestCase):
         self.assertLess(gaps[2], min(gaps[0], gaps[1], gaps[3]))
 
     def test_one_sentence_says_which_key_and_how(self):
-        found = axis.parse('队伍: 灰姑娘, 库拉蒂\n库拉蒂 技能, 长按技能 1.8秒, 绝技, 普攻 4秒, 长按普攻 1秒, 普攻到充满, 闪避, 等待 0.5秒')
+        found = axis.parse('队伍: 灰姑娘, 库拉蒂\n库拉蒂 技能, 技能长按 1.8秒, 绝技, 普攻 4秒, 蓄力 1秒, 普攻到充满, 闪避, 等待 0.5秒')
         self.assertEqual([axis.how(step, found.team) for step in found.loop], [
-            '按 2 · 换库拉蒂', '按 E · 技能', '按住 E 1.8 秒 · 技能', '按 Q · 绝技', '连点左键 4 秒 · 普攻', '按住左键 1 秒 · 蓄力',
+            '按 2 · 换库拉蒂', '按 E · 技能', '按住 E 1.8 秒 · 技能长按', '按 Q · 绝技', '连点左键 4 秒 · 普攻', '按住左键 1 秒 · 蓄力',
             '连点左键 · 打到圆盘变金色', '按 Shift · 闪避', '先停手 0.5 秒'])
 
 

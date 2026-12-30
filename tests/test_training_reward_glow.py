@@ -175,6 +175,72 @@ class KeyInsideTests(unittest.TestCase):
 
 @unittest.skipIf(cv2 is None, '需要 opencv')
 class GlowMarkerTests(unittest.TestCase):
+    @staticmethod
+    def loops(x=990, beam=True):
+        frame = np.full((1080, 1920, 3), 85, np.uint8)
+        for side in (-1, 1):
+            cv2.ellipse(frame, (x+side*27, 393), (27, 8), 0, 0, 360, (224,)*3, 3)
+        if beam:
+            cv2.line(frame, (x, 317), (x, 469), (240,)*3, 3)
+        cv2.circle(frame, (x, 393), 13, (255,)*3, -1)
+        return cv2.GaussianBlur(frame, (7, 7), 1.4)
+
+    def test_distant_loops_skip_matching_without_a_possible_core(self):
+        from unittest.mock import patch
+        from src.daily_flow.modules.training_reward_vision import distant_loops
+        frame = np.full((1080, 1920, 3), 237, np.uint8)
+        with patch.object(cv2, 'matchTemplate') as match:
+            self.assertIsNone(distant_loops(frame))
+            frame[:] = 85
+            frame[393, 990] = 255
+            self.assertIsNone(distant_loops(frame))
+            match.assert_not_called()
+
+    def test_distant_core_preserves_exact_brightness_thresholds(self):
+        from src.daily_flow.modules.training_reward_vision import _possible_core
+        gray = np.zeros((60, 60), np.uint8)
+        gray[12:32, 16:36] = 185
+        gray[12, 16], gray[12, 17] = 238, 132
+        self.assertTrue(_possible_core(gray))
+        gray[12, 17] = 131
+        self.assertFalse(_possible_core(gray))
+        gray[12, 16], gray[12, 17] = 237, 133
+        self.assertFalse(_possible_core(gray))
+
+    def test_distant_loops_reuse_shapes_but_not_the_previous_position(self):
+        from src.daily_flow.modules import training_reward_vision as vision
+        vision._loop_shapes.cache_clear()
+        self.addCleanup(vision._loop_shapes.cache_clear)
+        self.assertIsNotNone(vision.distant_loops(self.loops()))
+        self.assertIsNone(vision.distant_loops(self.loops(beam=False)))
+        self.assertEqual(vision._loop_shapes.cache_info().misses, 1)
+
+    def test_distant_loops_need_both_lobes_beam_and_unique_center(self):
+        from src.daily_flow.modules.training_reward_vision import distant_loops
+        frame = self.loops()
+        x, y = distant_loops(frame)
+        self.assertLessEqual(max(abs(x-990), abs(y-393)), 3)
+        self.assertIsNone(distant_loops(np.maximum(frame, self.loops(720))))
+        self.assertIsNone(distant_loops(self.loops(beam=False)))
+        frame[:, 1010:] = 85
+        self.assertIsNone(distant_loops(frame))
+
+    def test_only_stone_post_combat_without_icon_can_use_loops(self):
+        from src.daily_flow.modules import training_run as tr
+        frame = self.loops()
+        def read(target='滚石的炮火', hud=True, **kwargs):
+            return tr.recognize(frame, None, lambda key, *args: hud and key in ('hud_h', 'hud_alt'),
+                                True, target, **kwargs)
+        view = read()
+        self.assertTrue(view.reward_loops)
+        self.assertEqual(view.page, 'reward_walk')
+        self.assertIsNone(view.reward_distance)
+        self.assertFalse(read('狼王的狩猎').reward_loops)
+        self.assertFalse(read(hud=False).reward_loops)
+        self.assertFalse(read(near_hint=(990, 330)).reward_loops)
+        self.assertFalse(read(plain_key=lambda: True).reward_loops)
+        self.assertFalse(read(glow=lambda: (990, 330)).reward_loops)
+
     def test_two_shapes_must_agree(self):
         one, two = (template(name) for name in GLOW_SHAPES)
         # 细微纹理：纯色处相关系数没有意义

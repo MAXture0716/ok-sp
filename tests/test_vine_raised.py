@@ -304,7 +304,7 @@ class LoopTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             t.run()
         text = str(caught.exception)
-        self.assertRegex(text, r'^红藤点击前牌桌证据不足，未点击（出牌.*：手牌（第 4 张，.+）未确认）$')
+        self.assertRegex(text, r'^红藤等了 1[.]5 秒仍有牌没停稳，未提交（出牌.*：第 4 张：.+）$')
         self.assertIn('第 4 张', failure.known_cause(text).reason)
         self.assertEqual(t.inputs, [select(3)])
 

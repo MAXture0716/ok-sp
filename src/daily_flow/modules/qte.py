@@ -4,9 +4,9 @@
 按下后看有没有闪黄就能分出来，不必事先知道是哪种。"""
 from functools import lru_cache
 from pathlib import Path
-from time import monotonic
-
 import numpy as np
+
+from src.daily_flow.reconnect import monotonic, release_on_reconnect
 
 KEY = .78   # 键帽相似度：实录 0.80 以上；大世界的「F 拾取」也有 0.9，所以还要看圆盘
 EDGE = 12.  # 圆盘边缘在各方向上一致的亮度变化：QTE 最低 22，其余 755 张最高 5（同一批画面也用来定标准）
@@ -104,17 +104,18 @@ def play(task, native, read, guard, center):
             mash = mash or yellow(frame, spot)
         return monotonic()-seen > GONE
 
-    try:
-        native.activity_keys(('f',), HOLD, guard, lambda: look() or mash)
-        while monotonic()-seen <= GONE:
-            if monotonic()-began > LIMIT:
-                _left = monotonic()
-                return GIVE_UP
-            taps += 1
-            native.activity_keys(('f',), .06, guard)
-            look()
-    except RuntimeError as error:
-        if '手动按键' not in str(error):
-            raise
-        return None
-    return f'QTE 结束，连按 {taps} 次' if mash else 'QTE 结束'
+    with release_on_reconnect():
+        try:
+            native.activity_keys(('f',), HOLD, guard, lambda: look() or mash)
+            while monotonic()-seen <= GONE:
+                if monotonic()-began > LIMIT:
+                    _left = monotonic()
+                    return GIVE_UP
+                taps += 1
+                native.activity_keys(('f',), .06, guard)
+                look()
+            return f'QTE 结束，连按 {taps} 次' if mash else 'QTE 结束'
+        except RuntimeError as error:
+            if '手动按键' not in str(error):
+                raise
+    return None

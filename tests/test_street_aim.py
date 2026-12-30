@@ -4,6 +4,9 @@
 from hashlib import sha256
 from importlib.util import find_spec
 from math import atan2, cos, degrees, radians, sin
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -31,7 +34,23 @@ class ModelTests(unittest.TestCase):
 
     @unittest.skipIf(find_spec('openvino') is None, '需要 OpenVINO')
     def test_an_empty_street_has_nobody_in_it(self):
-        self.assertEqual(people.find(np.full((1080, 1920, 3), 90, np.uint8)), [])
+        # 放到子进程里跑：OpenVINO 自己崩溃时只算这一条失败，写出退出码，其余测试接着跑。
+        code = """
+import os, sys
+sys.path.insert(0, os.getcwd())
+import numpy as np
+import openvino
+print(openvino.Core().get_property('CPU', 'FULL_DEVICE_NAME'), file=sys.stderr, flush=True)
+from src.daily_flow.modules import people
+print(people.find(np.full((1080, 1920, 3), 90, np.uint8)))
+"""
+        result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-X', 'faulthandler', '-c', code],
+                                cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                                encoding='utf-8', errors='replace', timeout=30)
+        if result.returncode:
+            self.fail(f'认人测试子进程退出码 {result.returncode}，{result.stderr}\n{result.stdout}')
+        self.assertEqual(result.stdout.strip(), '[]', result.stderr)
+        print(result.stderr.strip(), end=' ')       # 检查日志里留下处理器型号，崩溃只在个别型号上出现
 
 
 class PlaceTests(unittest.TestCase):

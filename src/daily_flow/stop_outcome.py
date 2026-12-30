@@ -3,10 +3,12 @@
 只读已有结果、异常类型和现场、回执和记录文件；不改执行器流程，不发送输入。异常照常抛出。
 「未提交」只在能证明没有发出时使用，有疑问一律写「提交结果不明」。
 """
+from collections import deque
 from dataclasses import dataclass, replace
 from functools import wraps
 import re
 
+from src.daily_flow import color_check
 from src.daily_flow.failure import (HOTEL_AGAIN, HOTEL_MORE, NO_RECORD_DAILY, PENDING_ACTION, QUIET_KINDS, SETTINGS,
                                     Cause, Failure, Kind, _chain, activity_view, error_cause, first_cause,
                                     known_cause, redact, safe_note, stop_cause, with_claims)
@@ -58,6 +60,7 @@ class Run:
     start: tuple = ()
     begun: bool = False
     history: frozenset = frozenset()
+    ended: str | None = None  # 收尾前定下的停手原因，空字符串是没有停手
 
     @classmethod
     def begin(cls, journal):
@@ -75,9 +78,13 @@ class Run:
                                or any(record.file_name == name and _identity(record) in old
                                       for record in _records(self.journal)))
 
+    def settled(self):
+        """活已经做完，要去收尾。收尾途中按 F10 照样停手，但不算成这一次没做完。"""
+        return replace(self, ended=INTERRUPTIONS.hard_stop or '')
+
     @property
     def stop(self):
-        text = INTERRUPTIONS.hard_stop if self.begun else None
+        text = (INTERRUPTIONS.hard_stop if self.ended is None else self.ended) if self.begun else None
         return stop_cause(text) if text else None
 
 
@@ -199,7 +206,12 @@ def hotel_result(task, outcome, info, run):
                   if local.get('token')), None)
     lap = str(info.get('旅馆轮次') or '')  # 「第几轮/共几轮」
     cut = bool(lap) and not lap.endswith('/1') and not str(outcome).startswith('已完成')  # 要刷多轮，停在半路
-    result = _settle(task, outcome, run, _after(info, '旅馆操作'), own='hotel', claim=claim,
+    refresh = next((record for record in run.fresh() if record.kind == 'hotel_refresh'), None)
+    if refresh:
+        sent = str(info.get('旅馆刷新待核') or '').startswith('已点击') or (
+            isinstance(outcome, str) and '已保留待核验记录，停止本轮自动输入' in outcome)
+        claim = Claim('旅馆三选一刷新', sent=sent, what='付费刷新')
+    result = _settle(task, outcome, run, _after(info, '旅馆操作'), own='hotel_refresh' if refresh else 'hotel', claim=claim,
                      retries=f'停在第 {lap} 轮' if cut else '')
     if result.pending and isinstance(outcome, str) and '旅馆已完成，' in outcome:
         return replace(result, step='退房后领取免费奖励', reason=outcome)
@@ -230,9 +242,13 @@ def hunt_result(task, outcome, info, run):
     return found
 
 
+def progress_result(task, outcome, info, run, key):
+    return _settle(task, outcome, run, str(info.get(key) or '启动阶段'))
+
+
 def gacha_result(task, outcome, info, run):
     from src.gacha import PROGRESS
-    return _settle(task, outcome, run, str(info.get(PROGRESS) or '启动阶段'))
+    return progress_result(task, outcome, info, run, PROGRESS)
 
 
 # ---- 历练 ----
@@ -410,7 +426,7 @@ def vine_result(task, outcome, info, run):
 
 
 def with_shared_end(found, why, claimed):
-    """共享额度或预留用完后继续免费打的那几局：在最后的原因后面写明为什么没再领。"""
+    """共享额度或预留用完后没到结算页就结束的那一局：在最后的原因后面写明为什么没再领。"""
     if not why or why in found.reason:
         return found
     return replace(found, reason=f'{found.reason}；已核验领取 {claimed}，{why}，之后跳过领奖')
@@ -422,12 +438,15 @@ def reported(run):
     @wraps(run)
     def wrapped(self, *args, **kwargs):
         self._stop_run = Run()
+        self._result_frames = getattr(self.within, '_result_frames', deque(maxlen=2))
         try:
             return run(self, *args, **kwargs)
         except Exception as error:
             if type(error).__name__ != 'FinishedException':
                 self.show_outcome(error)
             raise
+        finally:
+            self._result_frames = None
     return wrapped
 
 
@@ -454,6 +473,11 @@ class StopReport:
     def describe(self, outcome, info, run):
         raise NotImplementedError
 
+    def conclusion(self, outcome, info):
+        result = self.describe(outcome, info, self._stop_run)
+        hint = color_check.hint(self, result) if self.within is None else ''
+        return replace(result, action=result.suggestion()+hint) if hint else result
+
     def extra_lines(self, outcome, info, run):
         return [f'{label}：{redact(safe_note(info[key]), 200)}' for key, label in self.evidence if info.get(key)]
 
@@ -461,7 +485,7 @@ class StopReport:
         info = getattr(self, 'info', None)
         info = info if isinstance(info, dict) else {}
         try:
-            result = self.outcome = self.describe(outcome, info, self._stop_run)
+            result = self.outcome = self.conclusion(outcome, info)
             disabled = type(outcome).__name__ == 'TaskDisabledException'
             if disabled and not self.show_disabled and not result.pending:
                 return

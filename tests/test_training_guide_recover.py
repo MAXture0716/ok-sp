@@ -134,7 +134,7 @@ class Replay:
             self.error = None
             self.handoff = None
             with patch.object(tr, 'monotonic', side_effect=lambda: now[0]), \
-                    patch.object(tr.combat, 'run_combat', side_effect=combat):
+                    patch.object(tr.combat, 'run_combat', autospec=True, side_effect=combat):
                 try:
                     tr.execute(task, native, Mock(), journal, self.sample, guard)
                 except Handoff as done:

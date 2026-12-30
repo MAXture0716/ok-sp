@@ -30,7 +30,7 @@ DAY_STAR_HUD_EXCLUSION = (40, 120, 330, 330)
 
 
 def daylight_star_point(frame):
-    """返回白昼场地内最大的冷白星芒中心 (x,y)；无候选返回 None。
+    """返回白昼场地内唯一的冷白星芒中心 (x,y)；无候选或方向不唯一返回 None。
 
     只检测画面，不依赖可能尚未出现的宝箱图标、距离数字或领奖提示。掩膜取低饱和、
     蓝白到中性白的高亮区域，再以面积/宽高/填充度过滤零碎反光和细灯带。阈值来自
@@ -56,13 +56,23 @@ def daylight_star_point(frame):
         x, y, w, hh, area = (int(k) for k in stats[index])
         if (area < DAY_STAR_MIN_AREA or w < DAY_STAR_MIN_WIDTH or hh < DAY_STAR_MIN_HEIGHT
                 or w > DAY_STAR_MAX_WIDTH or hh > DAY_STAR_MAX_HEIGHT
-                or w < hh * 0.8 or area / float(w * hh) < DAY_STAR_MIN_FILL):
+                or not hh * .8 <= w <= hh * 3
+                or not DAY_STAR_MIN_FILL <= area / float(w * hh) <= .90):
             continue
         # 排除紧贴画面下缘/左右极边的碎片；真实星芒可跨左右边缘，但其亮核必须在图内。
         if x <= x0 or y <= y0 or x + w >= x1 or y + hh >= y1:
             continue
         cx, cy = centers[index]
-        values = v[labels == index]
+        # 只统计本连通域，防止附近独立的白线给横向亮带补出假光柱。
+        member = labels[y:y+hh, x:x+w] == index
+        columns = member.sum(axis=0)
+        mid = int(round(cx)) - x
+        center = columns[max(0, mid-3):mid+4]
+        wing = max(1, w // 7)
+        if (center.max() < hh * .75 or np.median(center) < hh * .40
+                or np.median(center) < max(columns[:wing].mean(), columns[-wing:].mean()) + hh * .12):
+            continue
+        values = v[y:y+hh, x:x+w][member]
         near_white = float((values >= 250).sum()) / float(area)
         clipped = float((values >= 255).sum()) / float(area)
         if not (DAY_STAR_MIN_NEAR_WHITE <= near_white <= DAY_STAR_MAX_CLIPPED
@@ -73,9 +83,10 @@ def daylight_star_point(frame):
         around = float(np.median(v[max(0, yi - 40):yi + 40, max(0, xi - 55):xi + 55]))
         if core - around < DAY_STAR_MIN_CONTRAST:
             continue
-        if best is None or area > best[0]:
-            best = (area, (float(cx), float(cy)))
-    return None if best is None else best[1]
+        if best is not None:
+            return None
+        best = float(cx), float(cy)
+    return best
 
 
 # 夜间/压暗场地：沿用旧 WIP 已实机验证的白光主光团配方，阈值与几何过滤不变。

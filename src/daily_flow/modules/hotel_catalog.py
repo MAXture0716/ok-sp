@@ -1,6 +1,7 @@
-"""希尔伯特旅馆选卡词库（78 催化剂 / 140 个礼宾卡显示名 / 28 纪念品）。
+"""希尔伯特旅馆选卡词库（102 催化剂 / 140 个礼宾卡显示名 / 28 纪念品 + 重塑/熔铸/跨卡联动）。
 
-纯静态结构化数据，供 hotel_strategy.py 按角色属性、流派标签与专属礼宾卡做三选一打分。
+纯静态结构化数据，供 hotel_strategy.py / hotel_policy.py 按三档策略（伤害 / 平衡 / 保守）、
+重塑/熔铸联动与角色专属礼宾卡做三选一打分。
 """
 from __future__ import annotations
 
@@ -41,83 +42,109 @@ class CurioInfo:
 
 
 CATALYSTS: tuple[CatalystInfo, ...] = (
+    # T1 基础催化剂（51 张，现行 5 位 ID 池 10001..10051）
     CatalystInfo('发烟硫', 1, 'ignis', ('高频', '直伤'), 'normal'),
     CatalystInfo('斜长晶', 1, 'glacies', ('高频', '直伤'), 'skill'),
-    CatalystInfo('绿铜矿', 1, 'fulmen', ('高频', '直伤'), 'normal'),
+    CatalystInfo('绿磷叶', 1, 'gravitas', ('高频', '直伤'), 'skill'),
+    CatalystInfo('绿铜矿', 1, 'fulmen', ('高频', '直伤'), 'crit'),
     CatalystInfo('云母铀', 1, 'radiatio', ('高频', '异常'), 'normal'),
     CatalystInfo('生水银', 1, 'alba', ('高频', '异常'), 'skill'),
+    CatalystInfo('辰砂泥', 1, 'ferrugo', ('高频', '异常'), 'skill'),
     CatalystInfo('猫眼晶', 1, None, ('高频', '真伤'), 'normal'),
     CatalystInfo('沸腾矾', 1, 'ignis', ('低频', '直伤'), 'normal'),
     CatalystInfo('寒水方', 1, 'glacies', ('低频', '直伤'), 'skill'),
+    CatalystInfo('绀石英', 1, 'gravitas', ('低频', '直伤'), 'skill'),
     CatalystInfo('斑铜矿', 1, 'fulmen', ('低频', '异常'), 'normal'),
     CatalystInfo('振钴华', 1, 'radiatio', ('低频', '异常'), 'skill'),
-    CatalystInfo('变色钴', 1, 'ferrugo', ('低频', '异常'), 'normal'),
+    CatalystInfo('无垢金', 1, 'alba', ('低频', '异常'), 'skill'),
+    CatalystInfo('变色钴', 1, 'ferrugo', ('低频', '异常'), 'break'),
     CatalystInfo('火彩晶', 1, None, ('低频', '直伤'), 'normal'),
-    CatalystInfo('烟黄晶', 1, None, ('低频', '真伤'), 'normal'),
-    CatalystInfo('橘硫磺', 1, 'ignis', ('破韧', '直伤'), 'skill'),
-    CatalystInfo('浸水蓝', 1, 'glacies', ('破韧', '直伤'), 'skill'),
-    CatalystInfo('焦化铜', 1, 'fulmen', ('破韧', '异常'), 'skill'),
-    CatalystInfo('射气泉', 1, 'radiatio', ('破韧', '异常'), 'skill'),
-    CatalystInfo('千层山', 1, None, ('破韧', '真伤'), 'normal'),
+    CatalystInfo('烟黄晶', 1, None, ('低频', '真伤'), 'any'),
+    CatalystInfo('橘硫磺', 1, 'ignis', ('破韧', '直伤'), 'break'),
+    CatalystInfo('浸水蓝', 1, 'glacies', ('破韧', '直伤'), 'break'),
+    CatalystInfo('锂辉石', 1, 'gravitas', ('破韧', '直伤'), 'break'),
+    CatalystInfo('焦化铜', 1, 'fulmen', ('破韧', '异常'), 'break'),
+    CatalystInfo('射气泉', 1, 'radiatio', ('破韧', '异常'), 'break'),
+    CatalystInfo('透石英', 1, 'alba', ('破韧', '异常'), 'break'),
+    CatalystInfo('千层山', 1, None, ('破韧', '真伤'), 'break'),
     CatalystInfo('淡红银', 1, 'ignis', ('持续', '直伤'), 'normal'),
-    CatalystInfo('钴华晶', 1, 'glacies', ('持续', '直伤'), 'normal'),
+    CatalystInfo('钴华晶', 1, 'glacies', ('持续', '直伤'), 'crit'),
     CatalystInfo('透绿柱', 1, 'gravitas', ('持续', '直伤'), 'skill'),
+    CatalystInfo('黑煤晶', 1, 'fulmen', ('持续', '直伤'), 'skill'),
     CatalystInfo('萃取钴', 1, 'radiatio', ('持续', '异常'), 'normal'),
-    CatalystInfo('暗淡蓝', 1, 'alba', ('持续', '异常'), 'normal'),
+    CatalystInfo('暗淡蓝', 1, 'alba', ('持续', '异常'), 'break'),
     CatalystInfo('溶蚀盐', 1, 'ferrugo', ('持续', '异常'), 'skill'),
-    CatalystInfo('斑驳金', 1, 'ferrugo', ('持续', '异常'), 'any'),
+    CatalystInfo('斑驳金', 1, 'ferrugo', ('持续', '异常'), 'skill'),
     CatalystInfo('幽影晶', 1, None, ('持续', '真伤'), 'normal'),
-    CatalystInfo('紫金砂', 1, 'ferrugo', ('协战', '直伤'), 'skill'),
-    CatalystInfo('白柱盐', 1, 'gravitas', ('协战', '异常'), 'skill'),
-    CatalystInfo('水坦桑', 1, 'fulmen', ('协战', '直伤'), 'skill'),
-    CatalystInfo('水绿矾', 1, 'radiatio', ('协战', '异常'), 'skill'),
-    CatalystInfo('红玛瑙', 1, 'ignis', ('协战', '直伤'), 'skill'),
-    CatalystInfo('雾凇晶', 1, 'glacies', ('协战', '异常'), 'skill'),
-    CatalystInfo('硫黄华', 1, None, ('协战', '增益'), 'skill'),
-    CatalystInfo('红石髓', 1, None, ('协战', '生存'), 'skill'),
-    CatalystInfo('猛火油', 1, None, ('协战', '增益'), 'skill'),
-    CatalystInfo('蛇石灰', 1, None, ('协战', '生存'), 'skill'),
-    CatalystInfo('日出红', 1, None, ('协战', '生存'), 'skill'),
-    CatalystInfo('水蓝贝', 1, None, ('协战', '增益'), 'skill'),
+    CatalystInfo('紫金砂', 1, 'ferrugo', ('协战', '直伤'), 'side'),
+    CatalystInfo('白柱盐', 1, 'gravitas', ('协战', '异常'), 'side'),
+    CatalystInfo('白云母', 1, None, ('协战', '真伤'), 'side'),
+    CatalystInfo('水坦桑', 1, 'fulmen', ('协战', '直伤'), 'side'),
+    CatalystInfo('水绿矾', 1, 'radiatio', ('协战', '异常'), 'side'),
+    CatalystInfo('熔炼晶', 1, None, ('协战', '真伤'), 'side'),
+    CatalystInfo('红玛瑙', 1, 'ignis', ('协战', '直伤'), 'side'),
+    CatalystInfo('雾凇晶', 1, 'glacies', ('协战', '异常'), 'side'),
+    CatalystInfo('闪雷晶', 1, None, ('协战', '真伤'), 'side'),
+    CatalystInfo('硫黄华', 1, None, ('协战', '增益'), 'side'),
+    CatalystInfo('红石髓', 1, None, ('协战', '生存'), 'side'),
+    CatalystInfo('白灵砂', 1, None, ('协战', '增益'), 'side'),
+    CatalystInfo('猛火油', 1, None, ('协战', '增益'), 'side'),
+    CatalystInfo('蛇石灰', 1, None, ('协战', '生存'), 'side'),
+    CatalystInfo('日出红', 1, None, ('协战', '生存'), 'side'),
+    CatalystInfo('月石英', 1, None, ('协战', '生存'), 'side'),
+    CatalystInfo('水蓝贝', 1, None, ('协战', '增益'), 'side'),
     CatalystInfo('火欧珀', 1, None, ('协战', '生存'), 'any'),
+    # T2 重塑强化催化剂（51 张，现行 5 位 ID 池 20001..20051）
     CatalystInfo('熔融硫', 2, 'ignis', ('高频', '直伤'), 'normal'),
     CatalystInfo('簇生晶', 2, 'glacies', ('高频', '直伤'), 'skill'),
-    CatalystInfo('翠绿铜', 2, 'fulmen', ('高频', '直伤'), 'normal'),
+    CatalystInfo('柱星叶', 2, 'gravitas', ('高频', '直伤'), 'skill'),
+    CatalystInfo('翠绿铜', 2, 'fulmen', ('高频', '直伤'), 'crit'),
     CatalystInfo('粒子碳', 2, 'radiatio', ('高频', '异常'), 'normal'),
     CatalystInfo('熟水银', 2, 'alba', ('高频', '异常'), 'skill'),
+    CatalystInfo('血辰石', 2, 'ferrugo', ('高频', '异常'), 'skill'),
     CatalystInfo('星光晶', 2, None, ('高频', '真伤'), 'normal'),
     CatalystInfo('炽热矾', 2, 'ignis', ('低频', '直伤'), 'normal'),
     CatalystInfo('棱冰方', 2, 'glacies', ('低频', '直伤'), 'skill'),
+    CatalystInfo('星石英', 2, 'gravitas', ('低频', '直伤'), 'skill'),
     CatalystInfo('雷击铜', 2, 'fulmen', ('低频', '异常'), 'normal'),
     CatalystInfo('交响钴', 2, 'radiatio', ('低频', '异常'), 'skill'),
-    CatalystInfo('律钴华', 2, 'ferrugo', ('低频', '异常'), 'normal'),
-    CatalystInfo('榴尖晶', 2, None, ('低频', '直伤', '真伤'), 'normal'),
-    CatalystInfo('金晶硫', 2, None, ('低频', '真伤'), 'normal'),
-    CatalystInfo('绯硫磺', 2, 'ignis', ('破韧', '直伤'), 'skill'),
-    CatalystInfo('冰海纹', 2, 'glacies', ('破韧', '直伤'), 'skill'),
-    CatalystInfo('雷击灰', 2, 'fulmen', ('破韧', '异常'), 'skill'),
-    CatalystInfo('沉枢铁', 2, 'radiatio', ('破韧', '异常'), 'skill'),
-    CatalystInfo('四季石', 2, None, ('破韧', '真伤'), 'normal'),
+    CatalystInfo('百炼金', 2, 'alba', ('低频', '异常'), 'skill'),
+    CatalystInfo('律钴华', 2, 'ferrugo', ('低频', '异常'), 'break'),
+    CatalystInfo('榴尖晶', 2, None, ('低频', '真伤'), 'normal'),
+    CatalystInfo('金晶硫', 2, None, ('低频', '真伤'), 'any'),
+    CatalystInfo('绯硫磺', 2, 'ignis', ('破韧', '直伤'), 'break'),
+    CatalystInfo('冰海纹', 2, 'glacies', ('破韧', '直伤'), 'break'),
+    CatalystInfo('柱锂辉', 2, 'gravitas', ('破韧', '直伤'), 'break'),
+    CatalystInfo('雷击灰', 2, 'fulmen', ('破韧', '异常'), 'break'),
+    CatalystInfo('沉枢铁', 2, 'radiatio', ('破韧', '异常'), 'break'),
+    CatalystInfo('绿玉髓', 2, 'alba', ('破韧', '异常'), 'break'),
+    CatalystInfo('四季石', 2, None, ('破韧', '真伤'), 'break'),
     CatalystInfo('深红银', 2, 'ignis', ('持续', '直伤'), 'normal'),
-    CatalystInfo('钴华簇', 2, 'glacies', ('持续', '直伤'), 'normal'),
+    CatalystInfo('钴华簇', 2, 'glacies', ('持续', '直伤'), 'crit'),
     CatalystInfo('金绿柱', 2, 'gravitas', ('持续', '直伤'), 'skill'),
+    CatalystInfo('黝黑铜', 2, 'fulmen', ('持续', '直伤'), 'skill'),
     CatalystInfo('极钴华', 2, 'radiatio', ('持续', '异常'), 'normal'),
-    CatalystInfo('昏星粉', 2, 'alba', ('持续', '异常'), 'normal'),
+    CatalystInfo('昏星粉', 2, 'alba', ('持续', '异常'), 'break'),
     CatalystInfo('消溶盐', 2, 'ferrugo', ('持续', '异常'), 'skill'),
-    CatalystInfo('钝光金', 2, 'ferrugo', ('持续', '异常'), 'any'),
+    CatalystInfo('钝光金', 2, 'ferrugo', ('持续', '异常'), 'skill'),
     CatalystInfo('彩蝶晶', 2, None, ('持续', '真伤'), 'normal'),
-    CatalystInfo('流银方', 2, 'ferrugo', ('协战', '直伤'), 'skill'),
-    CatalystInfo('金辉盐', 2, 'gravitas', ('协战', '异常'), 'skill'),
-    CatalystInfo('泪坦桑', 2, 'fulmen', ('协战', '直伤'), 'skill'),
-    CatalystInfo('玫瑰矾', 2, 'radiatio', ('协战', '异常'), 'skill'),
-    CatalystInfo('南红石', 2, 'ignis', ('协战', '直伤'), 'skill'),
-    CatalystInfo('南极水', 2, 'glacies', ('协战', '异常'), 'skill'),
-    CatalystInfo('爆裂硝', 2, None, ('协战', '增益'), 'skill'),
-    CatalystInfo('红碧玺', 2, None, ('协战', '生存'), 'skill'),
-    CatalystInfo('橘火石', 2, None, ('协战', '增益'), 'skill'),
-    CatalystInfo('蛇杖石', 2, None, ('协战', '生存'), 'skill'),
-    CatalystInfo('暖阳石', 2, None, ('协战', '生存'), 'skill'),
-    CatalystInfo('车渠贝', 2, None, ('协战', '增益'), 'skill'),
+    CatalystInfo('流银方', 2, 'ferrugo', ('协战', '直伤'), 'side'),
+    CatalystInfo('金辉盐', 2, 'gravitas', ('协战', '异常'), 'side'),
+    CatalystInfo('白莫桑', 2, None, ('协战', '真伤'), 'side'),
+    CatalystInfo('泪坦桑', 2, 'fulmen', ('协战', '直伤'), 'side'),
+    CatalystInfo('玫瑰矾', 2, 'radiatio', ('协战', '异常'), 'side'),
+    CatalystInfo('爆花晶', 2, None, ('协战', '真伤'), 'side'),
+    CatalystInfo('南红石', 2, 'ignis', ('协战', '直伤'), 'side'),
+    CatalystInfo('南极水', 2, 'glacies', ('协战', '异常'), 'side'),
+    CatalystInfo('异火晶', 2, None, ('协战', '真伤'), 'side'),
+    CatalystInfo('爆裂硝', 2, None, ('协战', '增益'), 'side'),
+    CatalystInfo('红碧玺', 2, None, ('协战', '生存'), 'side'),
+    CatalystInfo('金刚砂', 2, None, ('协战', '增益'), 'side'),
+    CatalystInfo('橘火石', 2, None, ('协战', '增益'), 'side'),
+    CatalystInfo('蛇杖石', 2, None, ('协战', '生存'), 'side'),
+    CatalystInfo('暖阳石', 2, None, ('协战', '生存'), 'side'),
+    CatalystInfo('冷月石', 2, None, ('协战', '生存'), 'side'),
+    CatalystInfo('车渠贝', 2, None, ('协战', '增益'), 'side'),
     CatalystInfo('焰中影', 2, None, ('协战', '生存'), 'any'),
 )
 
@@ -300,6 +327,345 @@ CATALYSTS_BY_NAME: dict[str, CatalystInfo] = {c.name: c for c in CATALYSTS}
 PRIVILEGE_BY_NAME: dict[str, PrivilegeCardInfo] = {c.name: c for c in PRIVILEGE_CARDS}
 CURIOS_BY_NAME: dict[str, CurioInfo] = {c.name: c for c in CURIOS}
 
+# 现行 5 位 ID 池的 51 对「T1 基础 -> T2 重塑」映射（按 10xxx / 20xxx 序号一一对应）。
+CATALYST_RESHAPE_PAIRS: tuple[tuple[str, str], ...] = tuple(
+    (CATALYSTS[i].name, CATALYSTS[i + 51].name) for i in range(51)
+)
+T1_TO_T2: dict[str, str] = dict(CATALYST_RESHAPE_PAIRS)
+T2_TO_T1: dict[str, str] = {t2: t1 for t1, t2 in CATALYST_RESHAPE_PAIRS}
+
+# 熔铸（T2 + T2 -> T3）配方中双方原料均在现行 5 位 ID 池里的 29 条组合。
+# 注：SilverWiki/Nuada 中这些配方挂在 3xx/3xxx 池，仅作选卡协同加分参考，不影响安全校验。
+MELT_RECIPES: tuple[tuple[str, str, str], ...] = (
+    ('熔融硫', '雷击铜', '焦化铜'),
+    ('熔融硫', '熟水银', '辰砂泥'),
+    ('熔融硫', '消溶盐', '炉底灰'),
+    ('雷击铜', '熟水银', '紫金砂'),
+    ('雷击铜', '消溶盐', '焦黑盐'),
+    ('炽热矾', '熟水银', '血辰石'),
+    ('炽热矾', '百炼金', '斑驳金'),
+    ('炽热矾', '簇生晶', '污浊盐'),
+    ('熔融硫', '深红银', '硫银粉'),
+    ('熟水银', '深红银', '血石英'),
+    ('棱冰方', '深红银', '夜明方'),
+    ('雷击铜', '棱冰方', '雷击灰'),
+    ('熟水银', '棱冰方', '流银方'),
+    ('熔融硫', '星光晶', '火彩晶'),
+    ('雷击铜', '星光晶', '闪雷晶'),
+    ('深红银', '星光晶', '榴尖晶'),
+    ('蛇杖石', '百炼金', '青金石'),
+    ('钴华簇', '熔融硫', '硫黄华'),
+    ('南红石', '南极水', '赤玉冰'),
+    ('粒子碳', '绿玉髓', '射气泉'),
+    ('爆花晶', '交响钴', '变色钴'),
+    ('交响钴', '极钴华', '律钴华'),
+    ('红碧玺', '簇生晶', '赤珊瑚'),
+    ('车渠贝', '蛇杖石', '子安贝'),
+    ('星石英', '簇生晶', '月石英'),
+    ('白莫桑', '消溶盐', '琉璃盐'),
+    ('金辉盐', '熔融硫', '金晶硫'),
+    ('柱星叶', '炽热矾', '水绿矾'),
+    ('绯硫磺', '消溶盐', '绯岩盐'),
+)
+
+_MELT_PARTNERS: dict[str, tuple[tuple[str, str], ...]] = {}
+for _a, _b, _out in MELT_RECIPES:
+    _MELT_PARTNERS.setdefault(_a, ())
+    _MELT_PARTNERS[_a] = (*_MELT_PARTNERS[_a], (_b, _out))
+    _MELT_PARTNERS.setdefault(_b, ())
+    _MELT_PARTNERS[_b] = (*_MELT_PARTNERS[_b], (_a, _out))
+
+# 跨卡显式点名联动（双向查询，用于已持有其中一张时给另一张大幅协同分）。
+CARD_SYNERGIES: tuple[tuple[str, str, str], ...] = (
+    ('点燃苦艾', '双重灼烧', '暴击伤害再+100%'),
+    ('弹奏竖琴', '双重灼烧', '谐振暴击倍率再+100%'),
+    ('秘银重盾', '秘银鸢盾', '真伤提升并移除上限'),
+)
+
+_SYNERGY_MAP: dict[str, tuple[tuple[str, str], ...]] = {}
+for _x, _y, _note in CARD_SYNERGIES:
+    _SYNERGY_MAP.setdefault(_x, ())
+    _SYNERGY_MAP[_x] = (*_SYNERGY_MAP[_x], (_y, _note))
+    _SYNERGY_MAP.setdefault(_y, ())
+    _SYNERGY_MAP[_y] = (*_SYNERGY_MAP[_y], (_x, _note))
+
+# 纪念品分类：damage（伤害）/ money（招待券与经济）/ utility（刷新与资源）/ trap（负面避雷）
+CURIO_CATEGORIES: dict[str, str] = {
+    # 伤害类
+    '双重灼烧': 'damage',
+    '饮鸩之鞭': 'damage',
+    '强运纸牌': 'damage',
+    '金枝之剪': 'damage',
+    '藏匿的尖刺': 'damage',
+    '追猎': 'damage',
+    '训练的基础': 'damage',
+    '异常药剂测试': 'damage',
+    '隐忍与爆发': 'damage',
+    '噩梦侵蚀': 'damage',
+    '加护勋章': 'damage',
+    # 钱 / 经济类（招待券获取、折扣、即时返券）
+    '黄金壶': 'money',
+    '促销优惠券': 'money',
+    '翻倍的筹码': 'money',
+    '奥古利亚纪念币': 'money',
+    '启动资金': 'money',
+    '上行债券': 'money',
+    # 功能 / 间接资源类（送卡、送纪念品、刷新、任务翻倍、回能）
+    '秘密雪克杯': 'utility',
+    '公正之秤': 'utility',
+    '祈梦之罟': 'utility',
+    '守护吊坠': 'utility',
+    '警用餐盒': 'utility',
+    '苦修之路': 'utility',
+    '幸运吊坠': 'utility',
+    # 负面 / 风险坑货
+    '贪婪之口': 'trap',
+    '贵宾服务礼单': 'trap',
+    '下行债券': 'trap',
+    '损坏的时间': 'trap',
+}
+
+# 礼宾卡三分法：damage（直接输出/增伤/暴击/攻击）/ assist_damage（冷却/回能/削韧/处决/易伤辅助输出）/ survival（防御/护盾/治疗/生命）
+_PRIVILEGE_SURVIVAL = frozenset({
+    '以身化盾', '密信的指引', '药用铃兰', '安神的草药', '过度保护',
+    '炼金药·生命', '生长祝福', '虔诚的祈祷', '加护之盾', '青铜圆盾',
+    '苦难与奇迹', '奖励小圆饼', '以残躯铸盾', '炼金药·防御', '盾与意志',
+    '盾上家徽', '鸢盾与骑枪', '缺血的加护', '至死方休', '药草浸润',
+    '英勇与怜悯',
+})
+_PRIVILEGE_ASSIST_DAMAGE = frozenset({
+    '奇袭的回声', '短暂的终结', '开始与终结', '快马加鞭', '开幕准备',
+    '满载而归', '演出安可', '追猎的狂喜', '舞曲的回声', '银色舞鞋',
+    '玻璃人偶', '暮霭昏沉', '追猎的印记', '巷尾悬案', '赏金猎人',
+    '游骑兵的慷慨', '带翅的流言', '血酒之吻', '盛血酒杯', '红色假面',
+    '秘银鸢盾', '秘银重盾', '等价交易', '背负枷锁之人',
+})
+
+# 催化剂中的纯保命/防御类（其余按攻击/增伤/真伤/异常伤害分类）
+_CATALYST_DEFENSE = frozenset({
+    '白灵砂', '金刚砂',   # 全队防御力
+    '水蓝贝', '车渠贝',   # 主控韧性 / 免眩晕
+})
+_CATALYST_SURVIVAL = frozenset({
+    '红石髓', '红碧玺',   # 全队最大生命
+    '蛇石灰', '蛇杖石',   # 主控护盾
+    '日出红', '暖阳石',   # 持续回血
+    '月石英', '冷月石',   # 即时回血
+    '火欧珀', '焰中影',   # 复活甲
+})
+_CATALYST_ATTACK_BUFF = frozenset({
+    '硫黄华', '爆裂硝',   # 全队攻击力
+    '猛火油', '橘火石',   # 全队伤害加成
+})
+
+
+# 102 张现行催化剂的 (damage_kind, scale, flags) 精准画像（来自 SilverWiki 正文）。
+# damage_kind: 'normal'(普攻) | 'skill'(技能) | 'burst'(绝技) | None(增益/保命)
+# scale: 'atk'(攻击) | 'hp'(生命) | 'def'(防御) | None
+# flags: 'prob'(概率触发) | 'shield'(护盾) | 'dot'(持续) | 'side'(奇袭技/协战) | 'freq'(高/低频)
+_CATALYST_PAIRS_META: tuple[tuple[str, str, str | None, str | None, tuple[str, ...]], ...] = (
+    ('发烟硫', '熔融硫', 'normal', 'atk', ('prob', 'freq')),
+    ('斜长晶', '簇生晶', 'skill', 'hp', ('prob', 'freq')),
+    ('绿磷叶', '柱星叶', 'burst', 'def', ('prob', 'freq')),
+    ('绿铜矿', '翠绿铜', 'normal', 'atk', ('prob', 'freq')),
+    ('云母铀', '粒子碳', 'normal', 'atk', ('prob', 'freq')),
+    ('生水银', '熟水银', 'skill', 'hp', ('prob', 'freq')),
+    ('辰砂泥', '血辰石', 'burst', 'def', ('prob', 'freq')),
+    ('猫眼晶', '星光晶', 'normal', 'atk', ('prob', 'freq')),
+    ('沸腾矾', '炽热矾', 'normal', 'atk', ('freq',)),
+    ('寒水方', '棱冰方', 'skill', 'hp', ('freq',)),
+    ('绀石英', '星石英', 'burst', 'def', ('freq',)),
+    ('斑铜矿', '雷击铜', 'normal', 'atk', ('freq',)),
+    ('振钴华', '交响钴', 'skill', 'hp', ('freq',)),
+    ('无垢金', '百炼金', 'burst', 'def', ('freq',)),
+    ('变色钴', '律钴华', 'normal', 'atk', ('freq',)),
+    ('火彩晶', '榴尖晶', 'normal', 'atk', ('freq',)),
+    ('烟黄晶', '金晶硫', 'normal', 'atk', ('freq',)),
+    ('橘硫磺', '绯硫磺', 'skill', 'atk', ()),
+    ('浸水蓝', '冰海纹', 'skill', 'hp', ()),
+    ('锂辉石', '柱锂辉', 'skill', 'def', ()),
+    ('焦化铜', '雷击灰', 'skill', 'atk', ()),
+    ('射气泉', '沉枢铁', 'skill', 'hp', ()),
+    ('透石英', '绿玉髓', 'skill', 'def', ()),
+    ('千层山', '四季石', 'normal', 'atk', ()),
+    ('淡红银', '深红银', 'normal', 'atk', ('dot',)),
+    ('钴华晶', '钴华簇', 'normal', 'atk', ('dot',)),
+    ('透绿柱', '金绿柱', 'skill', 'hp', ('dot',)),
+    ('黑煤晶', '黝黑铜', 'burst', 'def', ('dot',)),
+    ('萃取钴', '极钴华', 'normal', 'atk', ('dot',)),
+    ('暗淡蓝', '昏星粉', 'normal', 'atk', ('dot',)),
+    ('溶蚀盐', '消溶盐', 'skill', 'hp', ('dot',)),
+    ('斑驳金', '钝光金', 'burst', 'def', ('dot',)),
+    ('幽影晶', '彩蝶晶', 'normal', 'atk', ('dot',)),
+    ('紫金砂', '流银方', 'burst', 'atk', ('side', 'freq')),
+    ('白柱盐', '金辉盐', 'burst', 'atk', ('side', 'freq')),
+    ('白云母', '白莫桑', 'burst', 'atk', ('side', 'freq')),
+    ('水坦桑', '泪坦桑', 'burst', 'atk', ('side',)),
+    ('水绿矾', '玫瑰矾', 'burst', 'atk', ('side',)),
+    ('熔炼晶', '爆花晶', 'burst', 'atk', ('side',)),
+    ('红玛瑙', '南红石', 'burst', 'atk', ('dot', 'side')),
+    ('雾凇晶', '南极水', 'burst', 'atk', ('dot', 'side')),
+    ('闪雷晶', '异火晶', 'burst', 'atk', ('dot', 'side')),
+    ('硫黄华', '爆裂硝', None, 'atk', ('side',)),
+    ('红石髓', '红碧玺', None, 'hp', ('side',)),
+    ('白灵砂', '金刚砂', None, 'def', ('side',)),
+    ('猛火油', '橘火石', None, None, ('side',)),
+    ('蛇石灰', '蛇杖石', None, 'hp', ('shield', 'side')),
+    ('日出红', '暖阳石', None, 'hp', ('side',)),
+    ('月石英', '冷月石', None, 'hp', ('side',)),
+    ('水蓝贝', '车渠贝', None, None, ('side',)),
+    ('火欧珀', '焰中影', None, 'hp', ()),
+)
+CATALYST_PROFILE: dict[str, tuple[str | None, str | None, tuple[str, ...]]] = {}
+for _t1, _t2, _dk, _sc, _fl in _CATALYST_PAIRS_META:
+    CATALYST_PROFILE[_t1] = (_dk, _sc, _fl)
+    CATALYST_PROFILE[_t2] = (_dk, _sc, _fl)
+
+_HEAL_CATALYSTS = frozenset(('日出红', '暖阳石', '月石英', '冷月石'))
+DAMAGE_KIND_ZH = {'normal': '普攻', 'skill': '技能', 'burst': '绝技'}
+
+# 礼宾卡对应的伤害类型（用于与已持有催化剂或伤害类型偏向强绑定）
+PRIVILEGE_DAMAGE_KIND: dict[str, str] = {
+    '锋利的兵刃': 'normal', '手抄本·击打': 'normal', '高塔的泣声': 'normal',
+    '淬火的箭矢': 'skill', '巷尾悬案': 'skill', '手抄本·秘术': 'skill',
+    '满载而归': 'skill', '快马加鞭': 'skill',
+    '荣誉的决斗': 'burst', '演出安可': 'burst', '手抄本·终结': 'burst',
+    '追猎的狂喜': 'burst', '开幕准备': 'burst', '短暂的终结': 'burst',
+    '开始与终结': 'burst', '背负枷锁之人': 'burst',
+}
+
+# 催化剂 -> 礼宾卡/纪念品最高优先级绑定规则：(礼宾卡/纪念品名 -> 加分)
+_CORE_KIND_PRIV = {
+    'normal': (('手抄本·击打', 110.0), ('高塔的泣声', 105.0), ('锋利的兵刃', 88.0)),
+    'skill': (('手抄本·秘术', 110.0), ('满载而归', 100.0), ('淬火的箭矢', 88.0), ('巷尾悬案', 80.0), ('快马加鞭', 78.0)),
+    'burst': (('手抄本·终结', 110.0), ('演出安可', 100.0), ('荣誉的决斗', 88.0), ('追猎的狂喜', 85.0),
+              ('开幕准备', 82.0), ('短暂的终结', 78.0), ('开始与终结', 78.0)),
+}
+_SCALE_PRIV = {
+    'atk': (('炼金药·攻击', 95.0), ('授勋仪式', 55.0), ('行进的号角', 55.0), ('无血的加护', 55.0)),
+    'hp': (('炼金药·生命', 95.0), ('密信的指引', 55.0), ('生长祝福', 55.0)),
+    'def': (('炼金药·防御', 95.0), ('虔诚的祈祷', 55.0), ('盾与意志', 55.0)),
+}
+_FLAG_PRIV = {
+    'prob': (('延音踏板', 90.0), ('灵性增幅', 85.0)),
+    'dot': (('指数爆炸', 90.0), ('晚宴的毒汤', 85.0), ('红色假面', 80.0), ('血酒之吻', 75.0), ('盛血酒杯', 75.0)),
+    'side': (('双重奇袭', 105.0), ('奇袭的回声', 82.0), ('舞曲的回声', 80.0), ('银色舞鞋', 78.0)),
+    'shield': (('加护之盾', 82.0), ('盾与意志', 80.0), ('鸢盾与骑枪', 75.0)),
+}
+_FLAG_CURIO = {
+    'prob': (('强运纸牌', 105.0),),
+    'shield': (('加护勋章', 105.0),),
+    'dot': (('噩梦侵蚀', 100.0),),
+    'side': (('幸运吊坠', 95.0),),
+    'freq': (('训练的基础', 85.0),),
+}
+
+
+def catalyst_damage_kind(name: str | None) -> str | None:
+    """返回催化剂造成的伤害类型：'normal' | 'skill' | 'burst' | None。"""
+    return CATALYST_PROFILE[name][0] if name in CATALYST_PROFILE else None
+
+
+def catalyst_scale(name: str | None) -> str | None:
+    """返回催化剂吃哪项属性倍率：'atk' | 'hp' | 'def' | None。"""
+    return CATALYST_PROFILE[name][1] if name in CATALYST_PROFILE else None
+
+
+def catalyst_binding(kind: str, name: str | None, owned_names) -> tuple[float, str]:
+    """根据本局已持有的催化剂，给非常契合的礼宾卡/纪念品返回最高优先级绑定加分与说明。"""
+    if not name or kind not in ('礼宾卡', '纪念品'):
+        return 0.0, ''
+    owned_cats = [n for n in owned_names if n in CATALYST_PROFILE]
+    if not owned_cats:
+        return 0.0, ''
+
+    best_pts = 0.0
+    best_note = ''
+
+    def consider(pts: float, note: str) -> None:
+        nonlocal best_pts, best_note
+        if pts > best_pts:
+            best_pts, best_note = pts, note
+
+    for cat_name in owned_cats:
+        dk, sc, fl = CATALYST_PROFILE[cat_name]
+        info = CATALYSTS_BY_NAME.get(cat_name)
+        if kind == '礼宾卡':
+            if dk:
+                for p_name, pts in _CORE_KIND_PRIV.get(dk, ()):
+                    if name == p_name:
+                        consider(pts, f'绑定:{cat_name}({DAMAGE_KIND_ZH[dk]})')
+            if sc:
+                for p_name, pts in _SCALE_PRIV.get(sc, ()):
+                    if name == p_name:
+                        sc_zh = {'atk': '攻击', 'hp': '生命', 'def': '防御'}[sc]
+                        consider(pts, f'绑定:{cat_name}({sc_zh})')
+            for flag in fl:
+                for p_name, pts in _FLAG_PRIV.get(flag, ()):
+                    if name == p_name:
+                        fl_zh = {'prob': '概率', 'dot': '持续', 'side': '奇袭', 'shield': '护盾'}[flag]
+                        consider(pts, f'绑定:{cat_name}({fl_zh})')
+            if cat_name in _HEAL_CATALYSTS and name in ('等价交易', '过度保护', '安神的草药'):
+                consider(85.0 if name == '等价交易' else 55.0, f'绑定:{cat_name}(治疗)')
+            if info and '异常' in info.tags and name in ('手抄本·异常', '升华的共鸣', '万物喝彩'):
+                consider(80.0, f'绑定:{cat_name}(异常)')
+            if info and info.trigger == 'crit' and name in ('冰镇潘趣', '点燃苦艾', '地窖陈酿'):
+                consider(90.0, f'绑定:{cat_name}(暴击)')
+        else:  # 纪念品
+            for flag in fl:
+                for c_name, pts in _FLAG_CURIO.get(flag, ()):
+                    if name == c_name:
+                        fl_zh = {'prob': '概率', 'shield': '护盾', 'dot': '持续', 'side': '奇袭', 'freq': '增势'}[flag]
+                        consider(pts, f'绑定:{cat_name}({fl_zh})')
+            if info and info.trigger == 'crit' and name == '双重灼烧':
+                consider(110.0, f'绑定:{cat_name}(暴击)')
+            if info and '异常' in info.tags and name == '异常药剂测试':
+                consider(80.0, f'绑定:{cat_name}(异常)')
+            if dk == 'normal' and name == '饮鸩之鞭':
+                consider(95.0, f'绑定:{cat_name}(普攻)')
+    return best_pts, best_note
+
+
+def catalyst_t2_form(name: str | None) -> str | None:
+    """把 T1 或 T2 催化剂名统一映射到对应的 T2 重塑形态名。"""
+    if not name:
+        return None
+    if name in T1_TO_T2:
+        return T1_TO_T2[name]
+    return name if name in T2_TO_T1 else None
+
+
+def melt_partners(name: str | None) -> tuple[tuple[str, str], ...]:
+    """返回该催化剂在熔铸配方里可配对的 (搭档 T2 名, 产物名) 列表。"""
+    t2 = catalyst_t2_form(name)
+    return _MELT_PARTNERS.get(t2, ()) if t2 else ()
+
+
+def synergy_partners(name: str | None) -> tuple[tuple[str, str], ...]:
+    """返回与该牌存在点名跨卡联动的 (搭档牌名, 效果说明) 列表。"""
+    return _SYNERGY_MAP.get(name, ()) if name else ()
+
+
+def item_category(kind: str, name: str | None) -> str:
+    """返回三选一牌的功能大类，用于伤害 / 平衡 / 保守三档打分。"""
+    if not name:
+        return 'utility'
+    if kind == '纪念品':
+        return CURIO_CATEGORIES.get(name, 'utility')
+    if kind == '礼宾卡':
+        if name in _PRIVILEGE_SURVIVAL:
+            return 'survival'
+        if name in _PRIVILEGE_ASSIST_DAMAGE:
+            return 'assist_damage'
+        return 'damage'
+    if kind == '催化剂':
+        if name in _CATALYST_SURVIVAL or name in _CATALYST_DEFENSE:
+            return 'survival'
+        if name in _CATALYST_ATTACK_BUFF:
+            return 'buff'
+        return 'damage'
+    return 'utility'
+
 # 本地资料基于同编号核对的旧显示名。保留旧偏好和不同版本 OCR。
 _PRIVILEGE_ALIASES = {
     '烧录唱片': '刻录唱片',
@@ -308,7 +674,8 @@ _PRIVILEGE_ALIASES = {
     '多工作业': '多线程工作',
     '转动扳手': '拧动扳手',
 }
-_TITLE_DOTS = str.maketrans('', '', '·・•‧')
+# 后五个是文字识别常认成的形近字、繁体字：雾淞晶、甲冑洞穿、荣誉的決斗、奧古利亚纪念币、黃金壶。牌名里没有它们。
+_TITLE_DOTS = str.maketrans('淞冑決奧黃', '凇胄决奥黄', '·・•‧')
 
 
 def _title_key(raw: str | None) -> str:

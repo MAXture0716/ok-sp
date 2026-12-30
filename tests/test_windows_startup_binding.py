@@ -3,6 +3,7 @@ import os
 from dataclasses import replace
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -46,7 +47,7 @@ class WindowsStartupBindingTest(unittest.TestCase):
             self.assertEqual(config["windows"]["hwnd_class"], GAME_CLASS)
             self.assertIs(config["windows"]["title"], GAME_TITLE_RE)
             self.assertEqual(config["windows"]["capture_method"], ["WGC"])
-            self.assertEqual(config["windows"]["interaction"], [windows.地产前台键鼠])
+            self.assertEqual(config["windows"]["interaction"], [windows.地产前台键鼠, windows.后台PostMessage, windows.后台WindowPos])
             self.assertFalse(config["windows"]["start_exe"])
             self.assertTrue(config["oksp_start_from_ui"])
             self.assertIn(["src.tasks.TrainingTask", "TrainingTask"], config["onetime_tasks"])
@@ -83,7 +84,7 @@ class GameDeviceStartTest(unittest.TestCase):
         )
         manager = SimpleNamespace(
             config={}, hwnd_window=SimpleNamespace(hwnd=42, pos_valid=True, width=1280, height=720),
-            capture_method=SimpleNamespace(get_frame=lambda busy_wait=0: np.zeros((720, 1280, 3), np.uint8)),
+            capture_method=SimpleNamespace(get_frame=lambda busy_wait=0: np.full((720, 1280, 3), 80, np.uint8)),
             do_refresh=Mock(),
         )
         self.manager = manager
@@ -93,6 +94,7 @@ class GameDeviceStartTest(unittest.TestCase):
         self.enterContext(patch.object(windows, 'time', SimpleNamespace(monotonic=lambda: self.now, time=windows.time.time)))
         self.enterContext(patch.object(windows, '_start_lock', return_value=self.lock))
         self.visible = self.enterContext(patch.object(windows, '_visible_game', return_value=self.game))
+        self.enterContext(patch.object(windows, '_game_exited', return_value=False))
         self.identify = self.enterContext(patch.object(live.Window, 'identify', return_value=self.target))
         self.wgc = self.enterContext(patch.object(windows, '_capture_ready', return_value=True))
         self.dispatch = self.enterContext(patch.object(windows.os, 'startfile'))
@@ -117,11 +119,29 @@ class GameDeviceStartTest(unittest.TestCase):
         self.assertIs(self.ctrl.start_device, native)
         self.assertFalse(self.ctrl.start_exe)
 
+    def test_background_login_never_requests_foreground(self):
+        from src.tasks.LauncherTask import LauncherTask
+        executor = Mock()
+        executor.lock = threading.Lock()
+        task = LauncherTask(executor, SimpleNamespace(start_controller=self.ctrl))
+        executor.paused = False
+        task._enabled = True
+        executor.onetime_task_queue = [SimpleNamespace(enabled=False),
+                                       SimpleNamespace(enabled=True, wants_background=lambda: True)]
+        executor.onetime_tasks = [task]
+        with patch('src.tasks.LauncherTask.enter_game') as login:
+            task.run()
+            login.assert_called_once_with(executor.interaction, task, already_running=True, background=True)
+        executor.interaction.capture.hwnd_window.bring_to_front.assert_not_called()
+        executor.interaction.foreground_input.assert_not_called()
+
     def test_login_task_uses_connection_result_and_blocks_daily_on_failure(self):
         from src.tasks.LauncherTask import LauncherTask
         executor, daily = Mock(), Mock()
         task = LauncherTask(executor, SimpleNamespace(start_controller=self.ctrl))
         executor.onetime_tasks = [task, daily]
+        executor.lock = threading.Lock()
+        executor.onetime_task_queue = [daily]
         executor.paused = False
         task._enabled = True
         self.assertTrue(task.enable_after_start)
@@ -296,7 +316,8 @@ class GameDeviceStartTest(unittest.TestCase):
         self.visible.side_effect = lambda: self.game if self.now >= .75 else None
         self.wgc.side_effect = lambda *a: self.now >= 1.75
         launcher = Path('D:/Games/SilverPalaceLauncherCN/Launcher.exe')
-        def try_launch(_desktop, _processes, _url, *, game_path, open_launcher):
+        def try_launch(_desktop, _processes, _url, *, game_path, open_launcher, play):
+            self.assertIs(play, self.play)
             self.assertTrue(open_launcher(launcher))
             return '已请求启动'
         self.request.side_effect = try_launch

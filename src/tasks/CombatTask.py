@@ -1,5 +1,5 @@
 """单场战斗的高级入口和命令行入口。"""
-from src.tasks.BaseSPTask import BaseSPTask
+from src.tasks.BaseSPTask import BaseSPTask, background_clicks, stop_for_camera
 from ok.task.exceptions import TaskDisabledException
 from ok.ui.qt.kit import icon
 
@@ -15,6 +15,7 @@ TIMEOUT = '总超时（秒）'
 
 
 class CombatTask(stop_outcome.StopReport, BaseSPTask):
+    needs_camera = False
     evidence = (('取帧过慢', '取帧过慢'), ('普攻释放', '普攻释放'))
 
     def __init__(self, *args, **kwargs):
@@ -22,10 +23,10 @@ class CombatTask(stop_outcome.StopReport, BaseSPTask):
         self.icon = icon('scan')
         self.name = '自动战斗'
         self.entry_text = '打完这一场就停，开打前会自己切成简化模式'
-        self.description = self.entry_text + '。按住 F10 停止。'
+        self.description = self.entry_text + '。按 F10 停止。'
         self.instructions = ('从主菜单或大世界启动时会先检查并切换到简化模式。已在战斗中请先切好简化模式。默认长按左键普攻，'
                              '看到时缓中央的化解或闪避提示时按一次右键或 Shift；Q/E 默认交给游戏处理。'
-                             '窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
+                             '窗口失焦、遮挡、手动操作或按 F10 停止并松开按键。')
         # 普攻、格挡、闪避默认开启；开场锁敌、无计时战斗和 Q/E 默认关闭。已保存的选择保持不变。
         self.default_config.update({ATTACK: True, OPTIONAL['parry']: True, OPTIONAL['dodge']: True,
                                     combat.FINISH: False, LOCK_ONCE: False, SINGLE: False, '大招 Q': False, '技能 E': False,
@@ -44,7 +45,7 @@ class CombatTask(stop_outcome.StopReport, BaseSPTask):
     def arrange_settings(self):
         task_settings.arrange(
             self, [ATTACK, OPTIONAL['parry'], OPTIONAL['dodge']],
-            [combat.FINISH, LOCK_ONCE, SINGLE, '大招 Q', '技能 E', TIMEOUT],
+            [battle_mode.restore_option(self), combat.FINISH, LOCK_ONCE, SINGLE, '大招 Q', '技能 E', TIMEOUT],
             descriptions=combat.DESCRIPTIONS, tips=combat.TIPS)
 
     def load_config(self):
@@ -54,6 +55,8 @@ class CombatTask(stop_outcome.StopReport, BaseSPTask):
         return task_settings.rename(raw, config, combat.RENAMED)
 
     def check_exit_policy(self):
+        if self.needs_camera and background_clicks(self):
+            stop_for_camera(self, self.name)
         if (getattr(self, 'exit_after_task', False)
                 or getattr(self.executor, 'exit_after_task', False)
                 or self.config.get('Exit After Task')):
@@ -75,12 +78,15 @@ class CombatTask(stop_outcome.StopReport, BaseSPTask):
             journal = self.task_journal(journal)
             journal.assert_clear()
             native = self.executor.interaction.foreground_input()
+            battle_mode.begin(self)
             try:
                 extras.notify_started(self)
                 result = self.run_flow(native, lease, journal)
                 self.check_exit_policy()
+                battle_mode.put_back(self, native, lease, journal)
                 self.show_outcome(result)
             finally:
+                battle_mode.put_back(self)
                 monitors = native.hwnd_window.visible_monitors
                 if native in monitors:
                     monitors.remove(native)

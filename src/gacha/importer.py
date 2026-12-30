@@ -1,23 +1,21 @@
 """一键导入：打开游戏里的「破幕记录」，逐个卡池、逐页认字，读完一个存一个，最后回到大世界。
 没能读到头的卡池，读到的也留下，写明停在哪一页、还差几条；下次再从头读。
+下拉框里没有的卡池（例如抽完的新手池）跳过，以前读过的留着。
 
 破幕页上有花货币的按钮。那里只点「破幕记录」图标，页名、按钮和图标连着两张画面都认出来才点；
 其余点击都在记录页里：下拉框、下拉框里的卡池、右翻页。"""
 from dataclasses import dataclass, field
 from threading import Event
-from time import monotonic
-from types import SimpleNamespace
 
-from src.daily_flow.frame_gate import FrameGate
-from src.daily_flow.key_runtime import check_key_runtime
+from src.daily_flow.reconnect import monotonic
 from src.daily_flow.modules.bounty_ui import menu_entry
 from src.daily_flow.modules.reward_types import HOME, MENU
-from src.daily_flow.window_retry import INTERRUPTIONS, WindowRetry, WindowTemporarilyBlocked
+from src.daily_flow.page_run import PageRun
+from src.daily_flow.window_retry import INTERRUPTIONS
 from src.gacha import PROBLEMS, PROGRESS, GachaError, record_ui as ui
 from src.gacha.records import fragments
 from src.gacha.sheets import Reading, Unclear as _Unclear
 from src.gacha.stats import POOLS, missing
-from src.resolution import supported_size
 
 SECOND, STAGE, BOX = '主菜单第二页', '破幕', '破幕记录'
 BEAT = .7       # 两次翻页至少隔几秒。实测 10 秒里翻 16 次没事，第 18 次就提示「网络繁忙」
@@ -33,6 +31,10 @@ class Result:
     read: dict = field(default_factory=dict)   # 卡池 id → 这次读了几条
     added: dict = field(default_factory=dict)  # 卡池 id → 其中几条是新的
     problem: tuple = ()                        # (出了什么事, 该怎么做)；空的就是全部读完
+
+
+class _Absent(Exception):
+    """下拉框里没有这个卡池。"""
 
 
 class Order:
@@ -57,24 +59,24 @@ def run(store, progress, stop):
         if stop.is_set() and not told:
             told = controller.cancel_task(task) or task.disable() or True
         if not (order.begun.is_set() or controller.starting or task.enabled):
-            order.result.problem = PROBLEMS['stopped' if told else 'start']
+            # 没能进入游戏时，任务已经写好原因
+            order.result.problem = order.result.problem or PROBLEMS['stopped' if told else 'start']
             break
     return order.result
 
 
-class GachaRun:
+class GachaRun(PageRun):
     """一次导入。每一步都等画面确认才走下一步；等不到就抛出，由任务写明停在哪里。"""
+    NAME, KEY = '导入抽卡记录', 'gacha'
 
     def __init__(self, task, native, lease, order):
-        self.task, self.native, self.lease, self.order = task, native, lease, order
-        self.gate, self.table = FrameGate(), None   # table 是刚读过那一页的表格
+        super().__init__(task, native, lease, None)
+        self.order, self.table = order, None        # table 是刚读过那一页的表格
         self.beat, self.asked = BEAT, 0.            # 翻页的间隔；上次是什么时候翻的
-        waiter = SimpleNamespace(info_set=task.info_set, sleep=self.pause)
-        self.reading, self.acting = WindowRetry(waiter), WindowRetry(waiter)
 
     def run(self):
         """逐个卡池读完并存好，返回一句话。有卡池没读全就先读其余的，最后说明是哪一个、停在哪；读到的都已经留下。"""
-        task, store, result, missed, part = self.task, self.order.store, self.order.result, [], False
+        task, store, result, missed, part, absent = self.task, self.order.store, self.order.result, [], False, ''
         read_uid = lambda frame: ui.uid(frame, task)
         try:
             self.say('打开破幕记录')
@@ -84,7 +86,11 @@ class GachaRun:
             pulls, before = store.load(uid)[0], store.partial(uid)  # 存着的文件坏了就在这里停，不覆盖它
             for pool in POOLS:
                 old = before.get(pool.id)
-                reading, refused = self.read_pool(pool, [pull for pull in pulls if pull['pool'] == pool.id], old)
+                try:
+                    reading, refused = self.read_pool(pool, [pull for pull in pulls if pull['pool'] == pool.id], old)
+                except _Absent:
+                    absent += f'「{ui.POOLS[pool.id]}」'
+                    continue
                 fresh, gap = reading.pulls(), reading.gap
                 if self.wait(read_uid, 10, no_uid) != uid:
                     raise RuntimeError('破幕记录里的 UID 前后不一致')
@@ -111,7 +117,8 @@ class GachaRun:
             if any(result.read.values()):
                 store.add(uid, ())  # 每个卡池都看过了，才更新上次导入的时间
         except (RuntimeError, GachaError):
-            self.retreat()
+            if INTERRUPTIONS.hard_stop is None:
+                self.retreat()
             raise
         self.leave()
         if part:
@@ -121,6 +128,8 @@ class GachaRun:
         if not any(result.read.values()):
             raise GachaError('empty')
         added = sum(result.added.values())
+        if absent:
+            return f'抽卡记录导入完成，新增 {added} 条，列表里没有{absent}，已跳过'
         return f'抽卡记录导入完成，新增 {added} 条'
 
     # ---- 读一个卡池 ----
@@ -164,7 +173,14 @@ class GachaRun:
             for _ in range(COOL*2):
                 self.fresh()
                 self.task.sleep(.5)
-        self.settle(self.pick(next(other for other in ui.POOLS.values() if other != name)))
+        for other in ui.POOLS.values():
+            if other == name:
+                continue
+            try:
+                self.settle(self.pick(other))
+                return
+            except _Absent:
+                pass
 
     def first(self, name):
         """这个卡池的第一页。一条都没有的，隔一秒再看还是这样、页码也对得上，才当它是空的。"""
@@ -182,13 +198,18 @@ class GachaRun:
         """在下拉框里选卡池，返回换之前的表格。已经选着的再选一次游戏没有反应，所以不用动，返回 None。"""
         task = self.task
         option = lambda frame: ui.options(frame, task).get(name)
+        lacks = lambda frame: ui.lacks(frame, task, name)
         chosen = lambda frame: now if (now := ui.chosen(frame, task)) in ui.POOLS.values() else None
         now = self.wait(chosen, 5, '破幕记录里没有认出正在看的卡池')
         if now == name:
             return None
         old = ui.table(self.fresh()).copy()
-        closed = lambda frame: chosen(frame) == now and not option(frame)
-        point = self.act(lambda: self.click('field', ui.FIELD), closed, option, '没有打开卡池列表')
+        closed = lambda frame: chosen(frame) == now and not ui.options(frame, task)
+        field = lambda: self.click('field', ui.FIELD)
+        point = self.act(field, closed, lambda frame: option(frame) or lacks(frame), '没有打开卡池列表')
+        if point is True:
+            self.act(field, lacks, closed, '没有关上卡池列表')   # 再点一次就收起来
+            raise _Absent
         self.act(lambda: self.click('pool', point), option,
                  lambda frame: chosen(frame) == name and not option(frame), '没有换到要读的卡池')
         return old
@@ -226,6 +247,8 @@ class GachaRun:
         start, moved, last = monotonic(), old is None, None
         while monotonic() < start+(LOAD if moved else STUCK):
             frame = self.fresh()
+            if self.gate.resumed:
+                last = None
             table = ui.table(frame)
             moved = moved or not same(table, old)
             if moved and last is not None and same(table, last) and (page := ui.page(frame, self.task)):
@@ -303,45 +326,13 @@ class GachaRun:
             self.say('没能退回大世界，请自己按 Esc 返回')
 
     # ---- 共用 ----
-    def guard(self):
-        self.lease.assert_valid()
-        check_key_runtime(self.task)
-        self.native.check()
-        window = self.task.executor.method.hwnd_window
-        if (not supported_size(self.native.size) or window is not self.native.hwnd_window
-                or window.hwnd != self.native.target):
-            raise RuntimeError('导入抽卡记录时窗口或客户区变化')
-
-    def pause(self, seconds):
-        """等窗口恢复的几秒里也一直看着 F10。"""
-        for _ in range(round(seconds*5)):
-            self.native._check_binding()
-            self.task.sleep(.2)
-
-    def frame(self):
-        self.guard()
-        return self.gate.accept(self.task.next_frame(), self.task.executor, client_size=self.native.size)
-
-    def fresh(self):
-        """取一张新画面。窗口短暂失焦就等它恢复，和其他任务一样每 2 秒看一次、最多 3 次。"""
-        self.reading.clear()
-        return self.reading.read(self.frame)
-
-    def send(self, action):
-        """做一次输入。窗口短暂失焦或点击位置被挡住时等 2 秒，返回 False，由调用方照新画面决定还要不要做。"""
-        try:
-            action()
-        except WindowTemporarilyBlocked as error:
-            self.acting.pause(error)
-            return False
-        self.acting.clear()
-        return True
-
     def wait(self, check, seconds, missing=None):
         """连着两张画面结果相同才算数，读得再慢也至少看两张。超时返回 None；给了 missing 就停下。"""
         end, previous, seen = monotonic()+seconds, None, 0
         while seen < 2 or monotonic() < end:
             value, seen = check(self.fresh()), seen+1
+            if self.gate.resumed:
+                previous, seen = None, 1
             if value and value == previous:
                 return value
             previous = value
@@ -361,9 +352,6 @@ class GachaRun:
             if self.wait(still, .5):
                 self.send(action)
         raise RuntimeError(missing)
-
-    def click(self, name, point):
-        self.native.click_client('gacha_'+name, point, self.guard)
 
     def back(self):
         self.native.send_reward_esc(self.guard)

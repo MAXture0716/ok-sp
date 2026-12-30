@@ -6,6 +6,9 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from math import ceil, hypot
 import re
+from unicodedata import normalize
+
+from src.daily_flow.ocr import find, read
 
 # 点击位置
 MENU_NEXT = (1679, 516)                     # 主菜单右侧的翻页箭头
@@ -14,6 +17,7 @@ BIG = (966, 450)                            # 缉录页正中的悬赏目标
 CASE_BUTTON = (163, 946)                    # 告示板左下角的「悬赏缉录」
 POSTERS = ((537, 500), (945, 500), (1397, 500))
 GROUND = (960, 540)                         # 大世界里按左键宣战时光标放的位置
+ADVANCE = (960, 1004)                       # 沿用旅馆事件的对白推进位置
 # 文字区域
 MENU_AREA = (275, 455, 1650, 625)
 TITLE_AREA = (100, 40, 270, 90)
@@ -55,29 +59,6 @@ class Slot:
     """告示板的一格。"""
     name: str | None        # 能接的悬赏；已接走、等刷新的为 None（那种也写着问号，但没有等级字母，下面有时间）
     wait: int | None = None  # 还有多少秒补新的
-
-
-def read(frame, task, area, *, scale=1, tilt=0, threshold=.8):
-    """一小块里的文字：[(去空白的文字, 中心点)]。tilt 为字往右上斜多少度，转平后再读，中心点也是转平后的。"""
-    import cv2
-    x0, y0, x1, y1 = area
-    crop = frame[y0:y1, x0:x1, :3]
-    if scale != 1:
-        crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    if tilt:
-        rim = 40  # 多取一圈再转，四角不会缺
-        crop = frame[y0-rim:y1+rim, x0-rim:x1+rim, :3]
-        size = crop.shape[1::-1]
-        crop = cv2.warpAffine(crop, cv2.getRotationMatrix2D((size[0]/2, size[1]/2), -tilt, 1), size)[rim:-rim, rim:-rim]
-    boxes = task.ocr(frame=crop, threshold=threshold, log=False, screenshot=False)
-    return [(re.sub(r'\s', '', b.name), (round(x0 + (b.x + b.width/2)/scale), round(y0 + (b.y + b.height/2)/scale)))
-            for b in boxes or ()]
-
-
-def find(frame, task, area, name, **options):
-    """唯一含有这几个字的位置。图标有时被读成一个字粘在前后，所以不要求整句相同。"""
-    points = [point for text, point in read(frame, task, area, **options) if name in text]
-    return points[0] if len(points) == 1 else None
 
 
 def named(words):
@@ -172,8 +153,28 @@ def slots(frame, task):
     return tuple(found)
 
 
+_ACCEPT_RE = re.compile(r'^(?:[\W_]{0,2}[A-Za-z][\W_]{0,2}|[\W_口回]{0,2})?接取(?:悬赏令?)?[\W_]{0,2}$')
+
+
+def _joined(words):
+    lines = []
+    for text, (x, y) in sorted(words, key=lambda item: (item[1][1], item[1][0])):
+        if lines and abs(y - lines[-1][0]) <= 20:
+            lines[-1][1].append((x, text))
+        else:
+            lines.append((y, [(x, text)]))
+    return ''.join(text for _, row in lines for _, text in sorted(row))
+
+
 def accept(frame, task):
-    return find(frame, task, ACCEPT_AREA, '接取悬赏令')
+    """悬赏令上的接取按钮。从板上点开的写「接取悬赏令」，前往告示板时弹出来的只写「接取」；「已接取」等不算。"""
+    words = [(text, point) for text, point in read(frame, task, ACCEPT_AREA) if text]
+    if not words or max(y for _, (_, y) in words) - min(y for _, (_, y) in words) > 20:
+        return None
+    if not _ACCEPT_RE.fullmatch(normalize('NFKC', _joined(words))):
+        return None
+    points = [point for word, point in words if re.search('[\u4e00-\u9fff]', word) and not set(word) <= {'口', '回'}]
+    return (round(sum(x for x, _ in points) / len(points)), round(sum(y for _, y in points) / len(points)))
 
 
 def offer(frame, task):
@@ -187,8 +188,12 @@ def offer(frame, task):
 
 
 def questioned(frame, task, area, tilt):
-    """名字的位置只写着问号。"""
-    return any(set(text) <= set('？?') for text, _ in read(frame, task, area, tilt=tilt, threshold=.5))
+    """名字的位置只写着问号（至少两个，允许被拆成多段）。"""
+    words = read(frame, task, area, tilt=tilt, threshold=.5)
+    if named(words):
+        return False
+    return sum(len(cleaned) for text, _ in words
+               if (cleaned := text.strip()) and set(cleaned) <= set('？?')) >= 2
 
 
 def same(name, other):
@@ -203,6 +208,36 @@ def same(name, other):
 def prompt(frame, task, name):
     """走到跟前时 F 键旁边的字：告示板是「万事公契栏」，人物是「对话」。"""
     return find(frame, task, KEY_AREA, name)
+
+
+def talk_rows(frame, task):
+    """大世界互动列表里的「对话」和当前选中行。只读到一行也可能漏了别的选项。"""
+    from src.daily_flow.modules.gift_ui import OPTIONS_AREA, row_selected
+    rows = read(frame, task, OPTIONS_AREA)
+    talk = [point for text, point in rows if text == TALK]
+    if len(talk) != 1:
+        return None, None
+    selected = [point for _, point in rows if row_selected(frame, point[1])]
+    return talk[0], selected[0] if len(selected) == 1 else None
+
+
+def speaking(frame, task, name):
+    """在已有的对白区域同时读到目标名字和台词。"""
+    return (named(read(frame, task, (565, 816, 840, 868))) == name
+            and bool(named(read(frame, task, (570, 864, 1390, 990)))))
+
+
+def talk_blocked(frame, task, key=None):
+    """普通对白里看到商店、消费提示、确认按钮或看不清 F 右边的选项，都不操作。"""
+    options = read(frame, task, (1000, 360, 1840, 880))
+    if key and not any(x > key[0] and abs(y-key[1]) <= 22 and re.search(r'[\u4e00-\u9fff\d]', text)
+                       for text, (x, y) in options):
+        return True
+    words = [text for area in (TITLE_AREA, PROMPT_AREA, CONFIRM_AREA) for text, _ in read(frame, task, area)]
+    words.extend(text for text, _ in options)
+    if '确认' in words or '确定' in words:
+        return True
+    return bool(re.search('商店|商铺|商品|买|出售|支付|扣除|花费|消耗|兑换|充值|赠送礼物', ''.join(words)))
 
 
 def board_label(frame, task):
@@ -224,9 +259,9 @@ def remaining(frame, task):
 
 def outcome(frame, task):
     """结算页：(「悬赏目标已达成」等结果, 去下一步的按钮)，没打过时是「战斗失败」和「复苏」；不是结算页时为 None。"""
-    texts = [text for text, _ in read(frame, task, RESULT_AREA)]
+    text = _joined(read(frame, task, RESULT_AREA))
     for name, following in ((FOUND, GOTO), (CAUGHT, '查看其他悬赏'), (SOLVED, GOTO), (BEATEN, '复苏')):
-        if name in texts and (name == BEATEN or '挑战成功' in texts) and (point := find(frame, task, NEXT_AREA, following)):
+        if name in text and (name == BEATEN or '挑战成功' in text) and (point := find(frame, task, NEXT_AREA, following)):
             return name, point
     return None
 

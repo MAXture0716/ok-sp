@@ -4,9 +4,11 @@
 # Copyright (c) 2026 Gloaming02 MIT — licenses/silverpalace-auto-MIT.txt
 from dataclasses import dataclass
 import re
+from unicodedata import normalize
 
 from src.daily_flow import reward_budget
 from src.daily_flow.contracts import ActionPlan
+from src.daily_flow.idle_balance import Balance, parse_balance
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.reward_budget import claim_allowed, idle_limit
 from src.daily_flow.reward_result import NOT_SUBMITTED, Claim
@@ -14,6 +16,11 @@ from src.daily_flow.window_retry import WindowRetry, read_guarded
 
 COSTS = 4, 6, 15, 20    # 各关领奖要的空闲行程，每点换 1000 古董币
 COST = COSTS[-1]        # 最贵的一关，本轮行程上限按它算
+_AMOUNTS = frozenset(n * 1000 for n in COSTS)
+_OCR_READ = _read
+_PRICE_RE = re.compile(r'^(?:消耗:?(\d+)|(\d+)消耗:?)$')
+_AMOUNT_RE = re.compile(r'[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+')
+_WORD_CHAR = re.compile(r'[0-9A-Za-z\u4e00-\u9fff]')
 # 点击前有一项一时没读到时，最多取这么多次新画面重读，间隔 .15 秒，连读图约两秒。
 REREADS = 6
 
@@ -22,26 +29,79 @@ REREADS = 6
 class Reward:
     state: str
     energy: int
+    cap: int
     cost: int
     point: tuple[int, int] | None
     amount: int
     two_buttons: bool = False
 
 
+def error_dialog(frame):
+    # 录像出现过白色系统错误框，底下的标题和按钮仍然可见。
+    return (frame is not None and frame.shape[:2] == (1080, 1920)
+            and (frame[390:724:6, 540:1290:6, :3].min(axis=2) > 208).mean() > .79)
+
+
+def _words(frame, task, x, y, r, b):
+    if _read is _OCR_READ and not callable(getattr(task, 'ocr', None)):
+        return ()
+    return _read(frame, task, x, y, r, b)
+
+
+def _norm(text):
+    return ''.join(normalize('NFKC', text).split())
+
+
+def _joined(frame, task, x, y, r, b):
+    return ''.join(_norm(w) for w in _words(frame, task, x, y, r, b))
+
+
+def _complete_header(frame, task):
+    if not task:
+        return False
+    joined = _joined(frame, task, 820, 150, 1130, 316)
+    if '营业完成' not in joined or '经营评分' not in joined:
+        return False
+    rest = joined.replace('营业完成', '', 1).replace('经营评分', '', 1)
+    return not _WORD_CHAR.search(rest)
+
+
+def _parse_amount(words):
+    parts = [w for raw in words if (w := _norm(raw))]
+    if not parts:
+        return None
+    if len(parts) == 1:
+        text = parts[0]
+    elif len(parts) == 2 and parts[1].lstrip(',') == '000':
+        text = parts[0] + parts[1]
+    elif len(parts) == 3 and parts[1] == ',' and parts[2] == '000':
+        text = ''.join(parts)
+    else:
+        return None
+    if not _AMOUNT_RE.fullmatch(text):
+        return None
+    value = int(text.replace(',', ''))
+    return value if value in _AMOUNTS else None
+
+
 def _layout(frame, task, hit):
     if frame is None or frame.shape[:2] != (1080, 1920):
         return None
-    if (frame[390:724:6, 540:1290:6, :3].min(axis=2) > 208).mean() > .79:
+    if error_dialog(frame):
         return None
     if not hit('coffee_complete', 839, 151, 1080, 244, .90):
         return None
     if not hit('coffee_stars', 960, 216, 1138, 300, .83):
         # 速刷可能仅一星，仍必须看清标题和经营评分。按钮和费用另行独立确认。
-        if not task or _read(frame, task, 820, 150, 1130, 316) != ('营业完成', '经营评分'):
+        if not _complete_header(frame, task):
             return None
     # 两种布局一起搜索，出现两个领取目标时由 unique_hit 拒绝。
     claim = hit('coffee_claim', 1110, 945, 1496, 1040, .84)
-    paid = hit('coffee_paid', 853, 520, 1067, 652, .85)
+    # 理论与实践首通三星时，三份首通道具把古董币挤到第四格。两格一起查，重复命中仍由 unique_hit 拦截。
+    paid = hit('coffee_paid', 853, 520, 1250, 652, .85)
+    first_clear = paid and 1160 <= paid[0] <= 1200
+    if paid and not first_clear and not 905 <= paid[0] <= 1015:
+        return None
     if bool(claim) == bool(paid):
         return None
     skip = hit('coffee_skip', 520, 945, 752, 1040, .85)
@@ -52,15 +112,15 @@ def _layout(frame, task, hit):
         return None
     if claim:
         if (1180 <= claim[0] <= 1240 and not hit('coffee_again', 853, 946, 1067, 1039, .84)
-                and (_read(frame, task, 560, 956, 820, 1022) in (('跳过',), ('跳过并退出',), ('退出',))
-                     or _read(frame, task, 490, 956, 745, 1022) in (('跳过',), ('跳过并退出',), ('退出',)))):
+                and (_joined(frame, task, 560, 956, 820, 1022) in ('跳过', '跳过并退出', '退出')
+                     or _joined(frame, task, 490, 956, 745, 1022) in ('跳过', '跳过并退出', '退出'))):
             return 'two', claim, None, None
         return None
     # “跳过并退出”也会匹配“退出”，必须排除跳过并核对两个按钮。
     exit_point = hit('coffee_exit', 616, 945, 795, 1040, .85)
     again = hit('coffee_again', 1110, 946, 1310, 1039, .84)
     if exit_point and again and not skip:
-        return 'paid', None, again, exit_point
+        return ('first_paid' if first_clear else 'paid'), None, again, exit_point
 
 
 def result_view(frame, task, hit):
@@ -68,30 +128,37 @@ def result_view(frame, task, hit):
     if layout:
         kind, _, again, exit_point = layout
         return {'page': 'result', 'won': True, 'again': again, 'next': None, 'last': None,
-                'exit': exit_point, 'layout': kind}
+                'exit': exit_point, 'layout': 'paid' if kind == 'first_paid' else kind}
 
 
 def _price(frame, task, layout):
     kind, claim, _, _ = layout
     dx = 0 if kind == 'three' else claim[0]-1298
     # 分行取字，避开右侧指针与 1/1 上方的宝箱花纹。
-    words = ''.join(_read(frame, task, 1190+dx, 900, 1384+dx, 953))  # 小窗口里两段字常连成一个词
-    return next((n for n in COSTS if words == f'消耗:{n}'), None)
+    text = _joined(frame, task, 1190+dx, 900, 1384+dx, 953)  # 小窗口里两段字常连成一个词
+    matched = _PRICE_RE.fullmatch(text)
+    if not matched:
+        return None
+    raw = matched[1] or matched[2]
+    return next((n for n in COSTS if raw == str(n)), None)
 
 
 def price(frame, task, hit):
     """结算页上是哪一档价格，只用来认关，不用来领奖。单独一个数字偶尔读不出来，那就看奖励数量，每点 1000。"""
     layout = _layout(frame, task, hit)
     if layout and layout[1]:
-        amount = _read(frame, task, 895, 705, 1034, 768)
-        return _price(frame, task, layout) or next((n for n in COSTS if amount == (str(n*1000),)), None)
+        amount = _parse_amount(_words(frame, task, 895, 705, 1034, 768))
+        return _price(frame, task, layout) or (amount // 1000 if amount else None)
 
 
 def balance(frame, task):
-    words = _read(frame, task, 1735, 29, 1843, 91)
-    found = len(words) == 1 and re.fullmatch(r'([0-9]{1,3})/300', words[0])
-    if found and int(found[1]) <= 300:
-        return int(found[1])
+    parts = [w for raw in _words(frame, task, 1735, 29, 1843, 91) if (w := _norm(raw))]
+    if len(parts) == 1:
+        return parse_balance(parts[0])
+    if len(parts) == 2 and (parts[0].endswith('/') or parts[1].startswith('/')):
+        return parse_balance(parts[0] + parts[1])
+    if len(parts) == 3 and parts[1] == '/':
+        return parse_balance(''.join(parts))
 
 
 def read_reward(frame, task, hit, *, why=None):
@@ -106,9 +173,10 @@ def read_reward(frame, task, hit, *, why=None):
     if not layout:
         return miss('结算页标题或按钮')
     kind, claim, _, _ = layout
-    energy = balance(frame, task)
-    if energy is None:
+    reading = balance(frame, task)
+    if reading is None:
         return miss('空闲行程余额')
+    energy, cap = reading
     if claim:
         if not 968 <= claim[1] <= 1010:
             return miss('领取按钮位置')
@@ -121,19 +189,19 @@ def read_reward(frame, task, hit, *, why=None):
         digits = frame[925:952, 1332+dx:1362+dx, :3]
         if ((digits[:, :, 2] > 150) & (digits[:, :, 1] < 100)).sum() > 30:
             return miss('价格显示为红色')
-        if _read(frame, task, 1228+dx, 958, 1346+dx, 1012) != ('领取奖励',):
+        if _joined(frame, task, 1228+dx, 958, 1346+dx, 1012) != '领取奖励':
             return miss('领取按钮文字')
-        if _read(frame, task, 895, 574, 1026, 657) != ('1/1', '耗费空闲行程'):
+        if _joined(frame, task, 895, 574, 1026, 657) not in ('1/1耗费空闲行程', '耗费空闲行程1/1'):
             return miss('领取份数')
-        if _read(frame, task, 895, 705, 1034, 768) != (str(cost*1000),):
+        if _parse_amount(_words(frame, task, 895, 705, 1034, 768)) != cost*1000:
             return miss('奖励数量')
-        return Reward('ready', energy, cost, claim, 0, kind == 'two')
-    title = _read(frame, task, 864, 372, 1054, 450)
-    words = _read(frame, task, 899, 534, 1026, 648)
-    amount = next((n*1000 for n in COSTS if words == (str(n*1000),)), None)
-    if title != ('获得道具',) or amount is None:
+        return Reward('ready', energy, cap, cost, claim, 0, kind == 'two')
+    title = _joined(frame, task, 864, 372, 1054, 450)
+    x = 1120 if kind == 'first_paid' else 899
+    amount = _parse_amount(_words(frame, task, x, 534, x+127, 648))
+    if title != '获得道具' or amount is None:
         return miss('到账画面')
-    return Reward('paid', energy, 0, None, amount)
+    return Reward('paid', energy, cap, 0, None, amount)
 
 
 def verified(before, after):
@@ -141,13 +209,13 @@ def verified(before, after):
     return bool(before and after and before.state == 'ready' and before.point
                 and before.cost in COSTS and before.amount == 0 and after.state == 'paid'
                 and after.point is None and after.cost == 0 and after.amount == before.cost*1000
-                and 0 <= after.energy < before.energy <= 300
+                and after.cap == before.cap and 0 <= after.energy < before.energy <= 999
                 and before.energy - after.energy == before.cost)
 
 
 def _claimable(value):
     if (not value or value.state != 'ready' or value.cost not in COSTS
-            or not value.cost <= value.energy <= 300 or value.amount != 0 or not value.point):
+            or not value.cost <= value.energy <= 999 or value.amount != 0 or not value.point):
         return False
     x, y = value.point
     return (1180 <= x <= 1240 if value.two_buttons else 1270 <= x <= 1320) and 968 <= y <= 1010
@@ -201,7 +269,7 @@ def claim_once(task, native, lease, journal, read, guard, budget) -> int:
         reason = shared.blocked(before.cost, balance=before.energy, authorized=budget)
         if not shared.exhausted(before.cost, before.energy):
             return Claim(0, NOT_SUBMITTED, None, reason)
-        task._coffee_last_energy = before.energy
+        task._coffee_last_energy = Balance(before.energy, before.cap)
         return Claim(0, NOT_SUBMITTED, 'shared_budget', reason)
     plan = ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim',
                       f'空闲行程 {before.energy} → {before.energy-before.cost}，获得道具 {before.cost*1000}',
@@ -226,12 +294,14 @@ def claim_once(task, native, lease, journal, read, guard, budget) -> int:
         for _ in range(26):
             task.sleep(.15)
             after = observe()
+            if after and after.cap != before.cap:
+                break
             if verified(before, after):
                 if after == previous:
                     if shared is not None and not shared.confirm(token, balance=after.energy, verified=True):
                         raise RuntimeError('空闲行程扣减与共享预算不符')
                     scope.confirm(token, plan.expected_effect)
-                    task._coffee_last_energy = after.energy
+                    task._coffee_last_energy = Balance(after.energy, after.cap)
                     return before.cost
                 previous = after
             else:

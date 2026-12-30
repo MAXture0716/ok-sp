@@ -13,19 +13,23 @@ from src import launcher, monthly_card, title_readonly
 from src.daily_flow.failure import Kind, known_cause
 from src.daily_flow.modules.reward_ui import CLOSE, OVERLAY, Snapshot, Target
 from src.daily_flow.window_retry import INTERRUPTIONS, blocked
-from src.monthly_card import CLAIM, STUCK, MonthlyCard
+from src.monthly_card import CLAIM, CLAIMED, STUCK, MonthlyCard
 from tests.child_title_fakes import HAS_OK, PROMPT_POINT, SCENES, Task, TitleCase
 
 if HAS_OK:
     from ok.task.exceptions import TaskDisabledException
 
-CARD, BLANK = (960, 850), (960, 910)  # 「点击领取」；「已获得」页的空白处
+CARD, BLANK = (960, 850), (960, 910)  # 「点击领取」；领完那一页和「已获得」页的空白处
 # 两小块里认出的文字：(卡面上方, 卡面下方)
 WORDS = {'card': ('剩余天数:23', '点击领取'), 'last day': ('剩余天数:0', '点击领取'),
+         'claimed': ('剩余天数:23', '点击空白区域关闭'), 'other hint': ('剩余天数:23', '点击空白处继续'),
+         'no days': ('', '点击空白区域关闭'),
          'fading in': ('', '点击领取'), 'no button': ('剩余天数:23', ''), 'no number': ('剩余天数:', '点击领取'),
          'other days': ('活动剩余3天', '点击领取'), 'other button': ('剩余天数:23', '全部领取')}
 # 整张画面认出的文字，位置取自真实弹窗：(文字, 左, 上, 宽, 高, 把握)
 BOXES = (('剩余天数：23', 874, 278, 220, 49, .98), ('点击领取', 911, 832, 96, 33, .97), ('主线', 120, 300, 60, 30, .8))
+CLAIMED_BOXES = BOXES[0], ('90', 946, 572, 28, 26, .95), ('点击空白区域关闭', 872, 835, 176, 29, .98)
+POPUPS = 'card', 'last day', 'claimed'
 
 
 def region_words(scene):
@@ -48,13 +52,15 @@ class RecognitionTest(unittest.TestCase):
             return card.target(None, boxes)
 
     def test_both_texts_are_needed(self):
-        self.assertEqual({scene for scene in WORDS if self.target(scene)}, {'card', 'last day'})
+        self.assertEqual({scene for scene in WORDS if self.target(scene)}, set(POPUPS))
         self.assertEqual(self.target('card'), ('领取月卡', CARD))
+        self.assertEqual(self.target('claimed'), ('关闭月卡弹窗', BLANK))
 
     def test_full_screen_text_counts_only_in_place(self):
-        def boxes(dx=0, dy=0):
-            return [NS(name=name, x=x+dx, y=y+dy, width=w, height=h) for name, x, y, w, h, _ in BOXES]
+        def boxes(dx=0, dy=0, words=BOXES):
+            return [NS(name=name, x=x+dx, y=y+dy, width=w, height=h) for name, x, y, w, h, _ in words]
         self.assertEqual(self.target('', boxes=boxes()), CLAIM)
+        self.assertEqual(self.target('', boxes=boxes(words=CLAIMED_BOXES)), CLAIMED)
         for shift in ((200, 0), (-200, 0), (0, 60), (0, -60)):
             self.assertIsNone(self.target('', boxes=boxes(*shift)))
         self.assertIsNone(self.target('', boxes=boxes()[:1]))
@@ -83,10 +89,10 @@ class RecognitionTest(unittest.TestCase):
 class Start:
     """enter_game 的替身。画面按顺序出现，时间由等待推进。
 
-    stages 的每一项是 (画面, 张数)；张数为 None 时停留到点击，最后一项一直重复。deaf 是弹窗上点了没有反应的次数。"""
+    stages 的每一项是 (画面, 张数)；张数为 None 时停留到点击，最后一项一直重复。deaf 是 deaf_on 那一页上点了没有反应的次数。"""
 
-    def __init__(self, *stages, running=False, deaf=0):
-        self.stages, self.running, self.deaf = list(stages), running, deaf
+    def __init__(self, *stages, running=False, deaf=0, deaf_on='card'):
+        self.stages, self.running, self.deaf, self.deaf_on = list(stages), running, deaf, deaf_on
         self.now, self.scene, self.clicks, self.logs = 0., None, [], []
         self.faults = []  # 接下来几次点击在按下前抛出的异常
         self.window = NS(visible_monitors=[])
@@ -112,7 +118,7 @@ class Start:
         if self.faults:
             raise self.faults.pop(0)()
         self.clicks.append((self.scene, point, self.now))
-        if self.scene == 'card' and self.deaf:
+        if self.scene == self.deaf_on and self.deaf:
             self.deaf -= 1
         elif len(self.stages) > 1:
             self.stages.pop(0)
@@ -121,7 +127,7 @@ class Start:
         """返回启动失败的说明；正常进入时为 None。"""
         live = ModuleType('src.estate_live')
         live.window_ready = lambda: None
-        clock = NS(monotonic=lambda: self.now)
+        clock = NS(monotonic=lambda: self.now, time=lambda: self.now+5000)  # 游戏早就启动了
         INTERRUPTIONS.clear()
         with patch.dict(sys.modules, {'src.estate_live': live}), \
                 patch.object(launcher, 'time', clock), patch.object(monthly_card, 'time', clock), \
@@ -146,8 +152,9 @@ class HostStartTest(unittest.TestCase):
     TITLE = ('title', title_readonly.TITLE_ENTRY_CENTER)
 
     def test_claims_and_goes_on_whatever_follows(self):
-        """点了以后可能先出「已获得」，也可能直接回到大世界。"""
-        for after, clicks in (([('home', 9)], []), ([('loading', 2), ('obtained', None), ('home', 9)], [('obtained', BLANK)])):
+        """点了以后停在「点击空白区域关闭」（实机录像）；也可能先出「已获得」，或直接回到大世界。"""
+        for after, clicks in (([('loading', 1), ('claimed', None), ('home', 9)], [('claimed', BLANK)]),
+                              ([('home', 9)], []), ([('loading', 2), ('obtained', None), ('home', 9)], [('obtained', BLANK)])):
             with self.subTest(after=after[0][0]):
                 start = Start(('title', None), ('loading', 5), ('fading in', 1), ('card', None), *after)
                 self.assertIsNone(start.run())
@@ -155,16 +162,17 @@ class HostStartTest(unittest.TestCase):
                 self.assertIn('领取月卡', start.logs)
 
     def test_popup_already_up_when_the_game_is_running(self):
-        start = Start(('card', None), ('home', 9), running=True)
-        self.assertIsNone(start.run())
-        self.assertEqual((start.points(), start.scene), ([('card', CARD)], 'home'))
+        for scene, point in (('card', CARD), ('claimed', BLANK)):  # 上次领完没有关掉，重新启动时也接着关
+            start = Start((scene, None), ('home', 9), running=True)
+            self.assertIsNone(start.run())
+            self.assertEqual((start.points(), start.scene), ([(scene, point)], 'home'))
         for scene in ('home', 'loading'):  # 没有弹窗时和原来一样，立刻放行
             start = Start((scene, None), running=True)
             self.assertIsNone(start.run())
             self.assertEqual((start.points(), start.now), ([], 0))
 
     def test_popup_that_ignores_clicks_is_closed_with_esc(self):
-        """点「点击领取」没有在实机上试过；按 Esc 关掉有实机录像。"""
+        """点「点击领取」、两页按 Esc 关掉都有实机录像。"""
         tries = [('card', CARD), ('card', 'Esc')]
         for scene in ('home', 'card', 'obtained', 'title'):
             with self.subTest(scene=scene):
@@ -175,6 +183,14 @@ class HostStartTest(unittest.TestCase):
                 times = [now for scene, _, now in start.clicks if scene == 'card']
                 self.assertTrue(all(5 <= later - now <= 7 for now, later in zip(times, times[1:])), times)
                 self.assertIn('月卡弹窗还在，已按 Esc', start.logs)
+
+    def test_page_after_the_claim_is_closed_once_then_with_esc(self):
+        start = Start(('card', None), ('claimed', None), ('home', 9), deaf=1, deaf_on='claimed')
+        self.assertIsNone(start.run())
+        self.assertEqual(start.points(), [('card', CARD), ('claimed', BLANK), ('claimed', 'Esc')])
+        start = Start(('claimed', None), deaf=9, deaf_on='claimed')  # Esc 也关不掉：不再输入，说明没有回到大世界
+        self.assertEqual(start.run(), STUCK)
+        self.assertEqual(start.points(), [('claimed', BLANK), ('claimed', 'Esc')])
 
     def test_different_days_after_claim_do_not_send_esc(self):
         start = Start(('card', None), ('last day', None))
@@ -187,7 +203,7 @@ class HostStartTest(unittest.TestCase):
         self.assertEqual(start.points(), [('card', CARD)])
 
     def test_unknown_pictures_are_never_clicked(self):
-        for scene in ('unknown', *(name for name in WORDS if name not in ('card', 'last day')), 'obtained'):
+        for scene in ('unknown', *(name for name in WORDS if name not in POPUPS), 'obtained'):
             with self.subTest(scene=scene):  # 「已获得」不是自己点出来的，也不关
                 start = Start(('title', None), (scene, None))
                 self.assertIn('未确认大世界或主菜单', start.run())
@@ -233,7 +249,8 @@ class ChildSessionTest(TitleCase):
 
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.dict(SCENES, card=BOXES, obtained=(('点击空白处关闭', 860, 960, 200, 30),)))
+        self.enterContext(patch.dict(SCENES, card=BOXES, claimed=CLAIMED_BOXES,
+                                     obtained=(('点击空白处关闭', 860, 960, 200, 30),)))
         self.enterContext(patch.object(monthly_card, 'time', NS(monotonic=lambda: self.now)))
         self.enterContext(patch.object(monthly_card, 'read_region_words', region_words(lambda: self.task.scene)))
         self.enterContext(patch('src.daily_flow.modules.pc_ui.read_pc', read_pc(lambda: self.task.scene)))
@@ -250,8 +267,8 @@ class ChildSessionTest(TitleCase):
         return self.refuse(pattern, self.task)
 
     def test_claims_after_the_title_and_waits_for_the_world(self):
-        for after, clicks in (([['loading', 'home']], []), ([['obtained'], ['home']], [BLANK])):
-            with self.subTest(clicks=clicks):
+        for after, clicks in (([['loading', 'home']], []), ([['claimed'], ['home']], [BLANK]), ([['obtained'], ['home']], [BLANK])):
+            with self.subTest(after=after):
                 self.play('prompt').after = [['loading'] * 5 + ['card'], *after]
                 self.assertEqual(self.begin(), [PROMPT_POINT, CARD, *clicks])
                 self.assertEqual((self.task.runs, self.task.scene), (1, 'home'))

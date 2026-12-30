@@ -4,7 +4,7 @@ from html import escape
 from pathlib import Path
 
 from src import start_queue, task_settings
-from src.daily_flow import daily_order, daily_presets as plans, extras
+from src.daily_flow import daily_order, daily_presets as plans, extras, roam_topup
 from src.daily_flow.modules import energy_refill, gift_plan, training_run as training
 
 
@@ -19,6 +19,8 @@ def busy(task):
 def _spending(config, others):
     """这里只读现有开关。不根据方案替玩家决定购买、用药或领奖。"""
     warnings = []
+    if roam_topup.enabled(config) and any(roam_topup.preview(config)):
+        warnings.append(roam_topup.preview_text(config))
     if config.get(training.training_options.AUTO) and config.get(training.ALLOW):
         warnings.append(training.estimate(config, daily=True).text())
         if config.get(energy_refill.LIMIT):
@@ -74,14 +76,18 @@ def review(task, data):
         old, new = current['options'][key], data['options'][key]
         return show(new) if old == new else f'{show(old)} → {show(new)}'
 
-    lines.append(('历练目标', diff('group') + ' / ' + diff('target')))
+    old, new = plans.target_text(current, task.config), plans.target_text(data, task.config)
+    lines.append(('历练目标', new if old == new else f'{old} → {new}'))
     lines.append(('精力设置', ' · '.join((
-        diff('rate', lambda n: '单倍' if n == 1 else '双倍'),
+        diff('rate', lambda n: plans.RATES[n].split('（')[0]),
         '预算 ' + diff('budget', lambda n: str(n) if n else '仅单场'),
         '预留 ' + diff('reserve')))))
     lines.append(('运行设置', '超时 ' + diff('timeout') + ' 秒 · ' +
                   diff('report', lambda on: '保存执行报告' if on else '不保存执行报告')))
     merged = {**task.config, **changes}
+    if roam_topup.enabled(merged) or roam_topup.enabled(task.config):
+        ways = [label for key, label in roam_topup.LABELS.items() if key in roam_topup.allowed(merged)]
+        lines.append(('足迹自动补满', '、'.join(ways) or '不补满'))
     if merged.get(training.training_options.AUTO) and not merged.get(training.ALLOW):
         lines.append(('历练授权', '本机未允许消耗精力，保持关闭。'))
     # 预览文案只展示部分参数。相同的人数也可能换了名单，确认前仍要拦住。

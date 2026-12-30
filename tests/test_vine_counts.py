@@ -11,6 +11,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from src.daily_flow.failure import known_cause
 from src.daily_flow.modules import vine
 from src.resolution import normalize_frame
 from tests import test_vine_redeal as redeal
@@ -43,7 +44,7 @@ def glove(frame):
     return out
 
 
-def look(frame, choice=play(*RAISED), *, size='8/8', known=None, score='我方1200对方8000', **labels):
+def look(frame, choice=play(*RAISED), *, size='8/8', known=None, hit=None, score='我方1200对方8000', **labels):
     """单帧判定。known：此前由整块模板确认的弃牌次数；labels：两个按钮上整句读出的文字。"""
     player = vine.Player()
     player.strategy.decide = lambda *args: choice
@@ -51,7 +52,7 @@ def look(frame, choice=play(*RAISED), *, size='8/8', known=None, score='我方12
         player._key = None, known
     texts = {SIZE: size, DISCARD: labels.get('discard', ''), PLAY: labels.get('play', '')}
     with patch.object(vine, '_text', new=lambda f, task, box: score if box[0] == 1496 else texts.get(box, '')):
-        return player.step(frame, NS(ocr=lambda **kw: []), hit_on(frame)), player
+        return player.step(frame, NS(ocr=lambda **kw: []), hit or hit_on(frame)), player
 
 
 class SizeMarkTests(unittest.TestCase):
@@ -83,7 +84,7 @@ class SizeMarkTests(unittest.TestCase):
             self.assertEqual(state, {'page': 'unknown', 'reason': vine.COUNTER_REASON})
             self.assertEqual(look(self.button, size=text, known=3)[0], {'page': 'unknown'})
 
-    def test_another_number_or_a_text_without_the_mark_is_refused(self):
+    def test_another_number_is_refused_but_exact_text_can_confirm_a_faint_mark(self):
         plain = shifted(table(raised=RAISED))
         self.assertEqual(look(plain)[0]['page'], 'hand')
         for text in ('7/8', '6/8', '0/8', '8/9', '9/9', '88', '8／8', '18/8'):
@@ -92,7 +93,7 @@ class SizeMarkTests(unittest.TestCase):
         faint = plain.copy()
         faint[992:1026, 929:989] = cv2.GaussianBlur(faint[992:1026, 929:989], (0, 0), 2)
         self.assertLess(score(faint, 'size', *SIZE), vine.SIZE_EDGE)
-        self.assertNotIn('click', look(faint)[0])
+        self.assertEqual(look(faint)[0]['page'], 'hand')
 
     def test_the_eight_cards_must_all_be_read(self):
         flying = shifted(table(H1))
@@ -102,6 +103,101 @@ class SizeMarkTests(unittest.TestCase):
         nine = table(NINE)
         nine[992:1026, 929:989] = shifted(table())[992:1026, 929:989]
         self.assertNotIn('click', look(nine)[0])
+
+
+class SmallTableTests(unittest.TestCase):
+    def test_only_eight_slots_may_read(self):
+        frame = table()
+        frame[979:1048, 897:1031] = 0
+        self.assertEqual(look(frame)[0].get('cards'), H1)
+        read = vine.read_hand
+        for other in (9, 10, 11):
+            def both(frame, hit, count=8):
+                return (H1, ()) if count == other else read(frame, hit, count)
+            with self.subTest(other=other), patch.object(vine, 'read_hand', new=both):
+                self.assertEqual(look(frame)[0], {'page': 'unknown', 'reason': '手牌数量未读出'})
+        self.assertNotIn('click', look(table(NINE))[0])
+        frame[790:979, 1300:1420] = 0
+        self.assertEqual(look(frame)[0].get('reason'), '手牌未读全')
+
+    def test_reread_keeps_normal_rank_limits(self):
+        frame = table()
+        frame[979:1048, 897:1031] = 0
+        real = hit_on(frame)
+        def hit(name, *args, threshold=.90):
+            if name == 'vine_rj' and threshold > .81:
+                return None
+            return real(name, *args, threshold=threshold)
+        player = vine.Player()
+        player.read_pass = 3
+        with patch.object(vine, '_text', new=lambda f, t, box: '8/8' if box == SIZE else ''):
+            self.assertEqual(player.step(frame, None, hit).get('reason'), '手牌未读全')
+
+    def test_count_must_be_exact(self):
+        frame = table()
+        frame[979:1048, 897:1031] = 0
+        for size in ('', 'B/B', '7/8', '8／8', '88', '18/8', '8/8张'):
+            with self.subTest(size=size):
+                self.assertEqual(look(frame, size=size)[0], {'page': 'unknown', 'reason': '手牌数量未读出'})
+        self.assertNotIn('click', look(frame, size='9/9')[0])
+
+    def test_stop_explains_the_missing_count(self):
+        frame = table()
+        frame[979:1048, 897:1031] = 0
+        t = DuplicateTable([H1], {H1: play(0)}, fault=lambda t: scene(frame))
+        result = t.run()
+        self.assertEqual(t.inputs, [])
+        self.assertIn('手牌数量未读出', result)
+        self.assertEqual(known_cause(result).reason, '重新识别后仍不清楚：手牌数量未读出')
+
+    def small(self, raised, size):
+        frame = table(raised=raised, discards=4)
+        frame[979:1048, 897:1031] = 0
+        return normalize_frame(cv2.resize(frame, size))
+
+    def missed(self, frame, *extra):
+        # 模拟小窗整块字样和次数模板都未过线，括号内仍用画面实读。
+        real = hit_on(frame)
+        def hit(name, *args, **kw):
+            key = name.removeprefix('vine_')
+            if key in extra:
+                return (1, 1)
+            if key not in ('play', 'play_off', 'discard', 'a4', 'p4', 'd4'):
+                return real(name, *args, **kw)
+        return hit
+
+    def test_buttons_need_the_labels_and_matching_digits(self):
+        for size in ((1280, 720), (1360, 765)):
+            for raised in ((), (0,)):
+                with self.subTest(size=size, raised=raised):
+                    frame = self.small(raised, size)
+                    hit = self.missed(frame)
+                    state, _ = look(frame, hit=hit, discard='弃牌(4)', play='出牌(4)')
+                    self.assertEqual((state['page'], state.get('selected'), state.get('discards'), state.get('plays')),
+                                     ('hand', raised, 4, 4))
+                    for d, p in (('弃牌(3)', '出牌(4)'), ('弃牌(4)', '出牌(2)'), ('', '出牌(4)'), ('弃牌(4)', '')):
+                        self.assertNotIn('click', look(frame, hit=hit, discard=d, play=p)[0])
+                    frame[675:705, 1101:1141] = 27 if raised else 220
+                    self.assertNotIn('click', look(frame, hit=hit, discard='弃牌(4)', play='出牌(4)')[0])
+
+    def test_clear_count_but_both_buttons_missed(self):
+        frame = table(raised=(0,), discards=4)
+        hit = self.missed(frame)
+        labels = dict(discard='弃牌(4)', play='出牌(4)')
+        self.assertEqual(look(frame, hit=hit, **labels)[0]['page'], 'hand')
+        state, _ = look(frame, discard(0), hit=hit, **labels)
+        self.assertEqual(state.get('missing'), '弃牌按钮整块模板')
+        self.assertNotIn('click', state)
+
+    def test_conflicting_templates_or_missing_digit_stop(self):
+        frame = self.small((0,), (1360, 765))
+        labels = dict(discard='弃牌(4)', play='出牌(4)')
+        self.assertEqual(look(frame, hit=self.missed(frame, 'discard'), **labels)[0]['page'], 'hand')
+        for hits in (('d3', 'd4'), ('a3', 'a4'), ('discard', 'a3', 'a4'), ('play_off',)):
+            with self.subTest(hits=hits):
+                self.assertNotIn('click', look(frame, hit=self.missed(frame, *hits), **labels)[0])
+        frame[675:710, 1236:1265] = 220
+        self.assertNotIn('click', look(frame, hit=self.missed(frame), **labels)[0])
 
 
 class ShiftedTable(DuplicateTable):

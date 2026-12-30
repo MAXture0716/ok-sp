@@ -10,7 +10,7 @@ _NIGHT = dict(
     track='rgba(255,255,255,31)', track_on='#e6c283', knob='#fdfbf6', well='rgba(255,255,255,13)',
     control='rgba(255,255,255,26)', control_hover='rgba(255,255,255,41)', control_pressed='rgba(255,255,255,18)',
     border='rgba(255,255,255,26)', border_strong='rgba(255,255,255,41)', separator='rgba(255,255,255,26)',
-    switch_off='rgba(255,255,255,92)', scrim='rgba(0,0,0,150)', shade='rgba(0,0,0,90)')
+    switch_off='rgba(255,255,255,92)', scrim='rgba(0,0,0,150)', shade='rgba(0,0,0,90)', pick='rgba(255,255,255,36)')
 _DAY = dict(
     text='#171a24', text_secondary='#3d445a', text_tertiary='#485067', text_disabled='#666e85',
     link='#3f48b4', success='#1d6943', warning='#8a4306', danger='#a93227', accent_fixed='#4f5dc4',
@@ -20,7 +20,7 @@ _DAY = dict(
     track='rgba(40,48,90,41)', track_on='#4f5dc4', knob='#ffffff', well='rgba(255,255,255,178)',
     control='rgba(255,255,255,219)', control_hover='#ffffff', control_pressed='rgba(226,230,243,230)',
     border='rgba(52,62,112,28)', border_strong='rgba(52,62,112,43)', separator='rgba(52,62,112,28)',
-    switch_off='rgba(52,62,112,120)', scrim='rgba(40,48,86,92)', shade='rgba(60,70,130,46)')
+    switch_off='rgba(52,62,112,120)', scrim='rgba(40,48,86,92)', shade='rgba(60,70,130,46)', pick='rgba(40,52,100,20)')
 TOKENS = {
     (glass.PLAIN, True): dict(_NIGHT, window='#000000', surface='#17181d', surface_alt='#22242b',
                               menu='rgba(30,32,40,184)'),
@@ -28,10 +28,11 @@ TOKENS = {
                                menu='rgba(244,246,251,204)'),
     (glass.BLEND, True): dict(_NIGHT, window='#0a1731', surface='#17294a', surface_alt='#20365c',
                               text_secondary='#d3d9e6', text_tertiary='#c3cad9', danger='#ffbab1',
-                              well='rgba(255,255,255,18)', menu='rgba(17,22,36,107)'),
+                              well='rgba(255,255,255,18)', control='rgba(255,255,255,20)', high='rgba(255,255,255,24)',
+                              menu='rgba(17,22,36,107)'),
     (glass.BLEND, False): dict(_DAY, window='#d3e2f6', surface='#eef4fd', surface_alt='#f7faff',
                                tile='rgba(58,70,140,31)', high='rgba(255,255,255,128)', well='rgba(255,255,255,107)',
-                               control='rgba(255,255,255,140)', menu='rgba(248,250,255,117)')}
+                               control='rgba(255,255,255,140)', menu='rgba(248,250,255,117)', pick='rgba(255,255,255,150)')}
 
 TITLE = '"Noto Serif SC", "Source Han Serif SC", "Microsoft YaHei UI"'
 
@@ -47,16 +48,20 @@ Button#live QLabel, Button#live QLabel[role="mono"], Button#live QLabel[role="st
 }}
 
 QLabel[role="display"] {{ font-family: %(title)s; font-weight: 900; font-size: 28px; }}
+QLabel[role="display"][big="true"] {{ font-size: 32px; min-height: 44px; max-height: 44px; }}
 QLabel[role="title"] {{ font-size: 19px; }}
 QLabel[role="secondary"] {{ font-size: 13px; }}
 QLabel[role="caption"] {{ font-size: 12px; }}
+QLabel[role="subtitle"] {{ font-size: 14px; font-weight: 500; color: {text_secondary}; }}
 QLabel[role="section"] {{ font-size: 12.5px; font-weight: 500; letter-spacing: 0; color: {text_secondary}; }}
 QLabel[role="kbd"], QLabel[role="chip"] {{ background: {tile}; border: none; border-radius: 9px; padding: 1px 9px; }}
 Pill {{ border-radius: 10px; padding: 2px 10px; }}
 
 Card, Card[look="inset"] {{ background: {well}; border: 1px solid {hair}; border-radius: 24px; }}
 Card Card, Card Card[look="inset"] {{ border-radius: 18px; }}
-SettingRow[first="false"] {{ border-top: 1px solid {border}; }}
+Card[plate="true"], QPlainTextEdit#logView[plate="true"] {{ background: transparent; border: 1px solid transparent; }}
+Card[plate="true"] Card {{ background: {tile}; border: none; }}
+SettingRow[first="false"] {{ border-top: 1px solid transparent; }}
 OptionCard {{ border: 1px solid {hair}; border-radius: 18px; }}
 QFrame#noticeBanner, QLabel#errorBanner {{ border-radius: 18px; }}
 DialogPanel, Popover, QFrame#loadingPanel {{ background: {surface_alt}; border: 1px solid {edge}; border-radius: 26px; }}

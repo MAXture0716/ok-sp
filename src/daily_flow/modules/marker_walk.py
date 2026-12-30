@@ -9,21 +9,13 @@ walk_to 把决定交给现有的输入函数。方位和距离目前由 marker_v
 
 跑动速度取自录像；绕行已在街上实测，跳跃时机还需实机校准。
 """
-import time
 from dataclasses import dataclass, field, replace
 from math import asin, degrees
 
+from src.daily_flow.reconnect import monotonic, release_on_reconnect
 from src.daily_flow import turn_rate
 from src.daily_flow.modules.marker_vision import QUEST, Stillness, find_marker
-
-TURN = 'turn'            # 松键，按 step 横移鼠标转视角，右为正
-WALK = 'walk'            # 按住 W 往前走，边走边看新画面，最多 seconds 秒
-JUMP = 'jump'            # 按着 W 短按空格，step 是先转多少度
-STEP = 'step'            # 离目标近或取帧慢：按 W 走 seconds 秒，松键再看
-SIDE = 'side'            # 松键，按 step 下 D 横着挪开，负数按 A
-LOOK = 'look'            # 松键，等下一张新画面
-ARRIVED = 'arrived'
-STOP = 'stop'            # 松键并放弃，reason 说明原因
+from src.daily_flow.walk_intent import ARRIVED, JUMP, LOOK, SIDE, STEP, STOP, TURN, WALK, Intent, stop, wrap
 
 SPEED = 7.               # 录像里跑动最快约每秒 7 米：估算该按多久，也用来判断读数是否可能
 LAND = 1.                # 跳起后跑多久再判断有没有过去
@@ -61,23 +53,6 @@ class Sight:
     by_motion: bool = False      # 沿街绕圈或追尖角时只有远近档，看画面有没有继续移动
 
 
-@dataclass(frozen=True)
-class Intent:
-    action: str
-    reason: str
-    step: int = 0                # TURN、WALK：横移量；JUMP：偏转角度；SIDE：挪几下
-    seconds: float = 0.          # WALK、STEP、JUMP：最多按住 W 多久
-
-    @property
-    def release(self):
-        """执行前须松开 W。"""
-        return self.action not in (WALK, JUMP)
-
-
-def stop(reason):
-    return Intent(STOP, reason)
-
-
 def jump_forward(native, guard, log, angle=0):
     """只在按住 W 的回调里用，转向和空格各自再检查一次能否输入。"""
     guard()
@@ -91,10 +66,6 @@ def jump_forward(native, guard, log, angle=0):
 def start_gain():
     """转向的一步约转多少度：一步是两个鼠标单位。只作起始值，之后按实际转角修正。"""
     return 2*turn_rate.TURN.value
-
-
-def wrap(angle):
-    return (angle+180) % 360-180
 
 
 class Walker:
@@ -374,7 +345,7 @@ class Eyes:
     capture() 返回归一化后的新画面；取不到、重复或过期时由它抛异常（例如 FrameGate.accept）。
     kind 和 name 的含义同 find_marker。"""
 
-    def __init__(self, capture, task, kind=QUEST, name='', clock=time.monotonic):
+    def __init__(self, capture, task, kind=QUEST, name='', clock=monotonic):
         self.capture, self.task, self.kind, self.name, self.clock = capture, task, kind, name, clock
         self.count, self.stillness = 0, Stillness()
 
@@ -437,7 +408,8 @@ def follow(native, look, guard, turn, steer, jump=None):
                 elif following.action == WALK and following.step:
                     steer(following.step, guard)
                 return following.release
-            native.activity_keys(('w',), intent.seconds, guard, release_when=release)
+            with release_on_reconnect():
+                native.activity_keys(('w',), intent.seconds, guard, release_when=release)
         # 走动中已经看过新画面并决定松键时，直接执行那个决定。
         intent = following if following is not None and following.release else look()
     return intent

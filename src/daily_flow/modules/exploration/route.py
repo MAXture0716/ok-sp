@@ -82,61 +82,92 @@ class RouteError(ValueError):
         self.code = code
 
 
-def _finite_float(value, what: str) -> float:
+def validate_finite_float(value, what: str, *, error_cls=RouteError) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise RouteError('invalid', f'{what} 须为有限数值')
+        raise error_cls('invalid', f'{what} 须为有限数值')
     number = float(value)
     if not isfinite(number):
-        raise RouteError('invalid', f'{what} 须为有限数值')
+        raise error_cls('invalid', f'{what} 须为有限数值')
     return number
 
 
-def _non_negative_int(value, what: str) -> int:
+def validate_non_negative_int(value, what: str, *, error_cls=RouteError) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise RouteError('invalid', f'{what} 须为非负整数')
+        raise error_cls('invalid', f'{what} 须为非负整数')
     return value
 
 
 def _normalize_heading(value, what: str = '方向角') -> float | None:
     if value is None:
         return None
-    return _finite_float(value, what) % 360.0
+    return validate_finite_float(value, what) % 360.0
 
 
-def _clean_text(value, what: str, *, required: bool = False, max_len: int = 200) -> str:
+def validate_clean_text(
+    value,
+    what: str,
+    *,
+    required: bool = False,
+    max_len: int = 200,
+    error_cls=RouteError,
+) -> str:
     if not isinstance(value, str):
-        raise RouteError('invalid', f'{what} 须为字符串')
+        raise error_cls('invalid', f'{what} 须为字符串')
     text = value.strip()
     if required and not text:
-        raise RouteError('invalid', f'{what} 不能为空')
+        raise error_cls('invalid', f'{what} 不能为空')
     if len(text) > max_len:
-        raise RouteError('invalid', f'{what} 超过长度上限（{max_len}）')
+        raise error_cls('invalid', f'{what} 超过长度上限（{max_len}）')
     if any(ord(ch) < 32 and ch not in ('\t', '\n', '\r') for ch in text):
-        raise RouteError('invalid', f'{what} 包含非法控制字符')
+        raise error_cls('invalid', f'{what} 包含非法控制字符')
     for pattern in _LOCAL_PATH_PATTERNS:
         if pattern.search(text):
-            raise RouteError('unsafe', f'{what} 不得包含本机绝对路径')
+            raise error_cls('unsafe', f'{what} 不得包含本机绝对路径')
     return text
 
 
-def _clean_identifier(value, what: str, *, max_len: int = 128) -> str:
-    text = _clean_text(value, what, required=True, max_len=max_len)
+def validate_clean_identifier(value, what: str, *, max_len: int = 128, error_cls=RouteError) -> str:
+    text = validate_clean_text(value, what, required=True, max_len=max_len, error_cls=error_cls)
     if '..' in text or '\\' in text or any(ch in text for ch in ('\n', '\r', '\t')):
-        raise RouteError('unsafe', f'{what} 包含不允许的路径或控制字符')
+        raise error_cls('unsafe', f'{what} 包含不允许的路径或控制字符')
     if text.startswith('/') or text.endswith('/'):
-        raise RouteError('unsafe', f'{what} 不能以斜杠开头或结尾')
+        raise error_cls('unsafe', f'{what} 不能以斜杠开头或结尾')
     return text
 
 
-def _unique_keys(pairs):
+def unique_json_pairs(
+    pairs,
+    *,
+    error_cls=RouteError,
+    code: str = 'invalid',
+    prefix: str = 'JSON 存在重复键：',
+    fix_hint: str | None = None,
+) -> dict:
     seen = set()
     out = {}
     for key, val in pairs:
         if key in seen:
-            raise RouteError('invalid', f'JSON 存在重复键：{key}')
+            if fix_hint is not None:
+                raise error_cls(code, f'{prefix}{key}', fix_hint)
+            raise error_cls(code, f'{prefix}{key}')
         seen.add(key)
         out[key] = val
     return out
+
+
+def atomic_write_bytes(target: Path, payload: bytes, *, prefix: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix='.tmp', dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(payload)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _check_forbidden_keys(mapping: dict, where: str):
@@ -162,14 +193,14 @@ class MapResourceRef:
     units_per_px: float | None = None
 
     def __post_init__(self):
-        object.__setattr__(self, 'resource_id', _clean_identifier(self.resource_id, '资源标识 resource_id'))
-        object.__setattr__(self, 'coord_version', _clean_identifier(self.coord_version, '坐标版本 coord_version'))
-        object.__setattr__(self, 'region_id', _clean_identifier(self.region_id, '区域标识 region_id'))
-        object.__setattr__(self, 'floor', _clean_identifier(self.floor, '楼层 floor'))
-        object.__setattr__(self, 'map_id', _clean_identifier(self.map_id, '地图标识 map_id'))
-        object.__setattr__(self, 'coord_system', _clean_identifier(self.coord_system, '坐标系 coord_system'))
+        object.__setattr__(self, 'resource_id', validate_clean_identifier(self.resource_id, '资源标识 resource_id'))
+        object.__setattr__(self, 'coord_version', validate_clean_identifier(self.coord_version, '坐标版本 coord_version'))
+        object.__setattr__(self, 'region_id', validate_clean_identifier(self.region_id, '区域标识 region_id'))
+        object.__setattr__(self, 'floor', validate_clean_identifier(self.floor, '楼层 floor'))
+        object.__setattr__(self, 'map_id', validate_clean_identifier(self.map_id, '地图标识 map_id'))
+        object.__setattr__(self, 'coord_system', validate_clean_identifier(self.coord_system, '坐标系 coord_system'))
         if self.units_per_px is not None:
-            units = _finite_float(self.units_per_px, '比例 units_per_px')
+            units = validate_finite_float(self.units_per_px, '比例 units_per_px')
             if units <= 0:
                 raise RouteError('invalid', '比例 units_per_px 须为正数')
             object.__setattr__(self, 'units_per_px', units)
@@ -218,21 +249,24 @@ class RoutePoint:
     world_pos: tuple[float, float] | None = None
 
     def __post_init__(self):
-        u = _finite_float(self.u, 'u 坐标')
-        v = _finite_float(self.v, 'v 坐标')
+        u = validate_finite_float(self.u, 'u 坐标')
+        v = validate_finite_float(self.v, 'v 坐标')
         heading = _normalize_heading(self.heading, '方向角 heading')
-        stamp = None if self.stamp is None else _finite_float(self.stamp, '时间戳 stamp')
+        stamp = None if self.stamp is None else validate_finite_float(self.stamp, '时间戳 stamp')
         if stamp is not None and stamp < 0:
             raise RouteError('invalid', '时间戳 stamp 不能为负数')
-        conf = _finite_float(self.confidence, '可信度 confidence')
+        conf = validate_finite_float(self.confidence, '可信度 confidence')
         if not 0.0 <= conf <= 1.0:
             raise RouteError('invalid', '可信度 confidence 须在 0 到 1 之间')
-        epoch = _non_negative_int(self.epoch, '定位轮次 epoch')
+        epoch = validate_non_negative_int(self.epoch, '定位轮次 epoch')
         world = None
         if self.world_pos is not None:
             if not isinstance(self.world_pos, (tuple, list)) or len(self.world_pos) != 2:
                 raise RouteError('invalid', '世界坐标 world_pos 须为二元组 (x, y)')
-            world = (_finite_float(self.world_pos[0], '世界 X'), _finite_float(self.world_pos[1], '世界 Y'))
+            world = (
+                validate_finite_float(self.world_pos[0], '世界 X'),
+                validate_finite_float(self.world_pos[1], '世界 Y'),
+            )
         object.__setattr__(self, 'u', u)
         object.__setattr__(self, 'v', v)
         object.__setattr__(self, 'heading', heading)
@@ -260,19 +294,19 @@ class RouteStop:
     note: str = ''
 
     def __post_init__(self):
-        stop_id = _clean_identifier(self.stop_id, '停靠点标识 stop_id')
-        name = _clean_text(self.name, '停靠点名称', required=True, max_len=80)
+        stop_id = validate_clean_identifier(self.stop_id, '停靠点标识 stop_id')
+        name = validate_clean_text(self.name, '停靠点名称', required=True, max_len=80)
         if self.action not in SUPPORTED_STOP_ACTIONS:
             raise RouteError(
                 'invalid',
                 f'不支持的停靠点动作：{self.action!r}（仅支持 {", ".join(SUPPORTED_STOP_ACTIONS)}）',
             )
-        u = _finite_float(self.u, '停靠点 u 坐标')
-        v = _finite_float(self.v, '停靠点 v 坐标')
-        seg_id = None if self.segment_id is None else _clean_identifier(self.segment_id, '关联段标识 segment_id')
-        p_idx = None if self.point_index is None else _non_negative_int(self.point_index, '关联点序号 point_index')
+        u = validate_finite_float(self.u, '停靠点 u 坐标')
+        v = validate_finite_float(self.v, '停靠点 v 坐标')
+        seg_id = None if self.segment_id is None else validate_clean_identifier(self.segment_id, '关联段标识 segment_id')
+        p_idx = None if self.point_index is None else validate_non_negative_int(self.point_index, '关联点序号 point_index')
         heading = _normalize_heading(self.heading, '停靠点方向角')
-        note = _clean_text(self.note, '停靠点备注', required=False, max_len=200)
+        note = validate_clean_text(self.note, '停靠点备注', required=False, max_len=200)
         object.__setattr__(self, 'stop_id', stop_id)
         object.__setattr__(self, 'name', name)
         object.__setattr__(self, 'u', u)
@@ -294,17 +328,17 @@ class RouteSegment:
     recorded_from_epoch: int | None = None
 
     def __post_init__(self):
-        seg_id = _clean_identifier(self.segment_id, '轨迹段标识 segment_id')
+        seg_id = validate_clean_identifier(self.segment_id, '轨迹段标识 segment_id')
         pts = tuple(self.points)
         if len(pts) > MAX_POINTS_PER_SEGMENT:
             raise RouteError('invalid', f'轨迹段 {seg_id} 点数超过上限（{MAX_POINTS_PER_SEGMENT}）')
         if not all(isinstance(p, RoutePoint) for p in pts):
             raise RouteError('invalid', f'轨迹段 {seg_id} 包含无效轨迹点')
-        name = _clean_text(self.name, '轨迹段名称', required=False, max_len=80)
+        name = validate_clean_text(self.name, '轨迹段名称', required=False, max_len=80)
         if not isinstance(self.interrupted, bool):
             raise RouteError('invalid', 'interrupted 须为布尔值')
-        reason = _clean_text(self.interrupt_reason, '中断原因', required=False, max_len=120)
-        epoch = None if self.recorded_from_epoch is None else _non_negative_int(
+        reason = validate_clean_text(self.interrupt_reason, '中断原因', required=False, max_len=120)
+        epoch = None if self.recorded_from_epoch is None else validate_non_negative_int(
             self.recorded_from_epoch, '起始定位轮次 recorded_from_epoch'
         )
         object.__setattr__(self, 'segment_id', seg_id)
@@ -366,8 +400,8 @@ class Route:
     def __post_init__(self):
         if isinstance(self.schema_version, bool) or not isinstance(self.schema_version, int) or self.schema_version <= 0:
             raise RouteError('invalid', 'schema_version 须为正整数')
-        route_id = _clean_identifier(self.route_id, '路线标识 route_id')
-        name = _clean_text(self.name, '路线名称', required=True, max_len=100)
+        route_id = validate_clean_identifier(self.route_id, '路线标识 route_id')
+        name = validate_clean_text(self.name, '路线名称', required=True, max_len=100)
         if not isinstance(self.resource, MapResourceRef):
             raise RouteError('invalid', '缺少有效的地图资源引用 resource')
         if not isinstance(self.start, RoutePoint):
@@ -388,11 +422,11 @@ class Route:
         stop_ids = [st.stop_id for st in stops]
         if len(set(stop_ids)) != len(stop_ids):
             raise RouteError('invalid', '存在重复的停靠点标识 stop_id')
-        tol = _finite_float(self.connect_tolerance_px, '连接容差 connect_tolerance_px')
-        max_step = _finite_float(self.max_step_px, '最大步长 max_step_px')
+        tol = validate_finite_float(self.connect_tolerance_px, '连接容差 connect_tolerance_px')
+        max_step = validate_finite_float(self.max_step_px, '最大步长 max_step_px')
         if tol <= 0 or max_step <= 0:
             raise RouteError('invalid', '连接容差和最大步长须为正数')
-        note = _clean_text(self.note, '路线备注', required=False, max_len=300)
+        note = validate_clean_text(self.note, '路线备注', required=False, max_len=300)
         object.__setattr__(self, 'route_id', route_id)
         object.__setattr__(self, 'name', name)
         object.__setattr__(self, 'segments', segments)
@@ -922,7 +956,7 @@ def loads_route(text: str) -> Route:
     if len(text.encode('utf-8', errors='replace')) > MAX_ROUTE_BYTES:
         raise RouteError('invalid', '路线文件超过大小上限，已拒绝')
     try:
-        data = json.loads(text, object_pairs_hook=_unique_keys)
+        data = json.loads(text, object_pairs_hook=unique_json_pairs)
     except RouteError:
         raise
     except (ValueError, RecursionError):
@@ -996,18 +1030,7 @@ class RouteStore:
         if len(payload) > MAX_ROUTE_BYTES:
             raise RouteError('invalid', '路线文件超过大小上限，已拒绝保存')
         with _io_guard(f'路线文件 {target.name}'):
-            fd, tmp_name = tempfile.mkstemp(prefix='.route_', suffix='.tmp', dir=str(target.parent))
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, 'wb') as stream:
-                    stream.write(payload)
-                os.replace(tmp_path, target)
-            except BaseException:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            atomic_write_bytes(target, payload, prefix='.route_')
         return target.name
 
     def save_as(self, route: Route, filename: str) -> str:

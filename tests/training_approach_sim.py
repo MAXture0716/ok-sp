@@ -185,8 +185,8 @@ class World:
         self.yaw += angle if side == 'right' else -angle
         return 'turned'
 
-    def keys(self, buttons, seconds, guard):
-        if not driver_accepts(tuple(buttons), seconds):
+    def keys(self, buttons, seconds, guard, release_when=None):
+        if not driver_accepts(tuple(buttons), seconds, release_when):
             self.violations += 1
             raise RuntimeError('不支持的操作')
         guard()
@@ -197,9 +197,17 @@ class World:
             truth = self.samples[-1] if self.scripted and self.scripted[-1] else self.truth()
             self.wrong += truth.page != 'reward_prompt'
             raise Handoff('f')
+        r = radians(self.yaw)
+        if key == 's':      # 只有刚看到过领取提示，才往回退到又看见为止
+            self.wrong += not any(v.page == 'reward_prompt' for v in self.samples[-4:])
+            for _ in range(round(seconds/.12)):
+                self.x -= sin(r)*self.t.w_step
+                self.z -= cos(r)*self.t.w_step
+                if release_when():
+                    break
+            return
         self._check_move(key)
         scale = seconds/.12
-        r = radians(self.yaw)
         if key == 'w':
             self.x += sin(r)*self.t.w_step*scale
             self.z += cos(r)*self.t.w_step*scale
@@ -298,7 +306,7 @@ def run(tr, traj):
         native = SimpleNamespace(click_client=world.click, activity_keys=world.keys, training_turn=world.turn)
         error = None
         with patch.object(tr, 'monotonic', side_effect=lambda: now[0]), \
-                patch.object(tr.combat, 'run_combat', side_effect=combat):
+                patch.object(tr.combat, 'run_combat', autospec=True, side_effect=combat):
             try:
                 tr.execute(task, native, Mock(), journal, world.sample, guard)
             except Handoff:

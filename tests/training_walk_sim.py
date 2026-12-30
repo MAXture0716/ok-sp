@@ -70,7 +70,12 @@ class RewardWorld(World):
         if keys == ('f',):
             self.calls.append(('f', self.distance()))
             raise Handoff()
-        if keys == ('w',) and not release_when:
+        if keys == ('s',):
+            self.calls.append(('s', seconds))
+            until = self.t + seconds
+            while self.t < until and not release_when():
+                self.advance(.12)
+        elif keys == ('w',) and not release_when:
             self.calls.append(('w', seconds))
             self.down = True
             self.advance(seconds)
@@ -83,7 +88,7 @@ class RewardWorld(World):
                   info_set=lambda key, msg: self.notes.append(msg))
         rate = turn_rate.TurnRate()
         with patch.object(turn_rate, 'TURN', rate), patch.object(module, 'monotonic', lambda: self.t), \
-                patch.object(module.combat, 'run_combat', lambda *a, **kw: None):
+                patch.object(module.combat, 'run_combat', autospec=True, return_value=None):
             try:
                 module.execute(task, self, None, NS(assert_clear=lambda: None), self.sample, lambda: None,
                                expected_energy=100, from_restart=True, measure_turn=self.measure)

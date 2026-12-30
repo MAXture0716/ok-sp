@@ -280,6 +280,7 @@ class InlineTrainingPlanEditor(SettingRow):
         self.form = form
         self._mode_bound = False
         self._rate_bound = False
+        self._goal_bound = False
         self.mode = None
         self.rows = []
         self.widgets = []
@@ -338,6 +339,9 @@ class InlineTrainingPlanEditor(SettingRow):
             if widget is not None:
                 widget.value_changed.connect(self._mode_changed)
                 self._mode_bound = True
+        if not self._goal_bound and cp.GOAL in widgets:
+            widgets[cp.GOAL].value_changed.connect(self._rate_changed)
+            self._goal_bound = True
         if not self._rate_bound:
             # 固定单倍/双倍会影响次数消耗的每行校验，改倍率时摘要随官方控件即时刷新。
             rate = widgets.get(cp.RATE_KEY)
@@ -510,7 +514,10 @@ class InlineTrainingPlanEditor(SettingRow):
         return max(300, 36 + max(rows, default=264), self.summary.sizeHint().width() + 36)
 
     def _refresh_summary(self):
-        if self.mode == cp.MODE_COUNT:
+        if self.task.config.get(cp.GOAL) is True and self.mode in (cp.MODE_COUNT, cp.MODE_ALL):
+            plan = cp.training_plan(self.task.config)
+            self.summary.setText((plan.title or plan.error) + '\n没有可打目标时才用清单里的副本。')
+        elif self.mode == cp.MODE_COUNT:
             if not self.rows:
                 text = '尚未选择副本。点「添加副本」，逐行选分类、副本并填预计消耗（30 的倍数）。'
             else:

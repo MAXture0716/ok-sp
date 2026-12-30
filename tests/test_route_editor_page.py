@@ -186,6 +186,26 @@ class RouteEditorPageTests(unittest.TestCase):
         self.assertFalse(pixmap.isNull())
         self.assertTrue(page.canvas.last_paint_summary['has_start'])
 
+    def test_new_route_does_not_overwrite_an_existing_higher_numbered_route(self):
+        def route(name, route_id):
+            return Route(
+                name=name,
+                resource=self.scenario.resource,
+                start=self.scenario.start,
+                segments=(RouteSegment('seg_1', (RoutePoint(120.0, 200.0), RoutePoint(140.0, 200.0))),),
+                route_id=route_id,
+            )
+
+        self.store.save(route('已有第一段', 'route_1'))
+        self.store.save(route('要保留的第三段', 'route_3'))
+        page = self._make_page()
+        page.name_input.setText('新建草稿')
+        page.new_button.click()
+        self.assertEqual(page.session.route.route_id, 'route_4')
+        page.save_button.click()
+        self.assertEqual(self.store.load('route_3').name, '要保留的第三段')
+        self.assertEqual(self.store.load('route_4').name, '新建草稿')
+
     def test_desktop_entry_works_without_map_resources_or_locator_and_fits_small_window(self):
         import sys
         from src.route_editor_page import build_desktop_page

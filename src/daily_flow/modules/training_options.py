@@ -2,6 +2,8 @@
 from src.daily_flow.modules.training_catalog import GROUPS
 from src.daily_flow.modules.training_targets import EXERCISE, OFF, TARGET
 
+GOAL = '按培养目标选副本'
+ONLY = '仅显示当前危情等级所需材料'
 DEFAULT_GROUP = '日常筹备'
 CHOOSE = '请选择副本'
 AUTO = '自动历练'  # 仅一键日常：关闭时隐藏目标和精力授权

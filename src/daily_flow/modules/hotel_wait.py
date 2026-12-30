@@ -1,4 +1,4 @@
-"""旅馆过门后核对房号、等玩家松手和保留进度重进。输入仍由旅馆主流程执行。"""
+"""旅馆过门后核对房号、等玩家松手、等暂停页和保留进度重进。输入仍由旅馆主流程执行。"""
 from typing import NamedTuple
 
 from src.daily_flow.modules import hotel_door, hotel_entry, hotel_special
@@ -25,6 +25,84 @@ class Decision(NamedTuple):
 
 def stop(message):
     return Decision(stop=message)
+
+
+PAUSE_SECONDS = 15.
+ESC_AGAIN = 3.5  # 开箱动画里按的 Esc 游戏不收，隔这么久没看到暂停页才再按
+
+
+class PauseWait:
+    """速刷退出和保留进度都先等同一张暂停页。"""
+
+    def __init__(self, now, button, unread=0.):
+        self.deadline = now + PAUSE_SECONDS
+        self.unread_until = now + unread  # 这之前画面读不清多半是过门读图，不算进等菜单的时间
+        self.button = button
+        self.last_action = self.close_after = now
+        self.menu = False
+        self.menu_at = self.sent_at = float('-inf')
+        self.blank = None
+
+    def loaded(self, delay):
+        """读盘用掉的时间不算进等待。"""
+        self.deadline += delay
+        self.unread_until += delay
+
+    @property
+    def untouched(self):
+        """还没按过 Esc，也没见过暂停菜单。"""
+        return self.sent_at == self.menu_at == float('-inf')
+
+    def pressed(self, now):
+        """Esc 已经发完。从这一刻算隔了多久，不把认画面和发键的时间算进去。"""
+        self.last_action = self.sent_at = now
+
+    def read(self, frame, task, room):
+        target = self.button(frame, task)
+        menu = target or any(hotel_special.pause_texts(frame, task))
+        if menu:
+            self.menu = True  # 接着漏读、透出房号时也不能马上再按 Esc
+        cover = hotel_special.pause_cover(frame, task)
+        reason = hotel_special.stop_reason(frame, task)
+        if reason and reason != hotel_special.TUTORIAL_STOP:
+            return '其他弹窗', None
+        blank = hotel_special.blank_overlay_action(frame, task)
+        if menu:
+            if blank or cover:
+                return '暂停菜单被遮挡', None
+            return ('暂停菜单' if target else '暂停菜单文字不全'), target
+        if blank or cover:
+            # Esc 可能只关掉了弹窗。它消失、房号重新出现，就可以再按。
+            self.sent_at = float('-inf')
+            if cover in ('教学提示', '解锁提示'):
+                return cover, None
+            return '奖励展示', blank
+        if room:
+            return f'房间 {room[0]}/{room[1]}', 'esc'
+        return '画面读不清', None
+
+    def step(self, clock, frame, task, room):
+        now = clock()
+        self.last, action = self.read(frame, task, room)
+        if self.last == '画面读不清' and now < self.unread_until:
+            self.deadline = max(self.deadline, now + PAUSE_SECONDS)
+        if clock() >= self.deadline:
+            return Decision(timeout=True)
+        previous = self.blank
+        self.blank = None
+        if self.menu:
+            self.menu, self.menu_at = False, clock()
+        if action == 'esc':
+            # now 是认这张画面之前的时刻。画面得在上次按键 3.5 秒以后才拍，才说明那一下没被收下。
+            again = now - max(self.menu_at, self.sent_at) >= ESC_AGAIN
+            return Decision(.40, action=action) if again else Decision(.15)
+        if action in (hotel_special.BLANK_CONTINUE, hotel_special.BONUS_CONTINUE):
+            if previous == action and now >= self.close_after:
+                return Decision(.15, action=action)
+            self.blank = action
+        elif action and now - self.last_action >= .6:
+            return Decision(.45, action=action)
+        return Decision(.15)
 
 
 class DoorWait:
@@ -89,21 +167,19 @@ class DoorWait:
         if raw is not None:
             return '在这间房里等不到下一步'
 
-    def begin_reentry(self, clock, authorized, reason):
+    def begin_reentry(self, authorized, reason):
         room = self.run.room
         if (self.phase or not room or not authorized or room[0] >= room[1]
                 or self.reenters >= MAX_ROOM_REENTERS):
             return ''
         self.reenters += 1
         self.reenter_room = room
-        self.phase = 'esc_sent'
-        self.esc_count = 1
-        self.deadline = clock() + LOAD_SECONDS
-        self.last_action = clock()
-        return f'{reason}，已按 Esc 准备保留进度并续订重进（第 {self.reenters}/{MAX_ROOM_REENTERS} 次）'
+        self.phase = 'pause'
+        return f'{reason}，准备保留进度并续订重进（第 {self.reenters}/{MAX_ROOM_REENTERS} 次）'
 
-    def _click(self, now, button, phase):
+    def click(self, now, button, phase):
         self.phase = phase
+        self.last_action = now
         self.button, self.retries, self.misses = button, 0, 0
         self.deadline = now + LOAD_SECONDS
         if phase == 'saved':
@@ -121,7 +197,8 @@ class DoorWait:
                 self.button = None
             elif not self.misses and self.retries < 3 and elapsed >= 2.:
                 self.retries += 1
-                return Decision(.18, status=f'「{button[0]}」没点上，再点一次', action=button)
+                target = '返回旅馆界面' if self.phase == 'saved' else '回到房间'
+                return Decision(.18, status=f'已再次点击「{button[0]}」，等待{target}', action=button)
         return Decision(.18)
 
     def reenter(self, clock, frame, task, raw, home, expected):
@@ -129,25 +206,13 @@ class DoorWait:
             return stop('保留进度重进超时，已停止输入。')
         now = clock()
         elapsed = now-self.last_action
-        if self.phase == 'esc_sent':
-            save = hotel_special.pause_save_action(frame, task)
-            if save and elapsed >= .6:
-                return self._click(now, save, 'saved')
-            if elapsed < 3.5:
-                return Decision(.15)
-            if self.esc_count >= 2:
-                return stop('未检测到暂停菜单，无法保留进度重进，已停止输入。')
-            self.esc_count += 1
-            self.last_action = now
-            return Decision(.35, action='esc')
-
         shown = hotel_entry.page_level(frame, task)
         if shown not in (None, home):
             return stop(f'保留的是「{home}」的进度，打开的却是「{shown}」，没有续订。')
         if self.phase == 'saved':
             renew = hotel_entry.renew_action(frame, task, expected=expected)
             if renew and elapsed >= .6:
-                return self._click(now, renew, 'renew_sent')
+                return self.click(now, renew, 'renew_sent')
             lobby = hotel_entry.lobby_level(frame, task, home)
             if lobby and elapsed >= .8:
                 return Decision(.45, action=lobby)

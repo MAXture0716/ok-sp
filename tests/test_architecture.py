@@ -1,8 +1,10 @@
 """只解析源码，不导入游戏、Qt 或 OK。依赖边界见 docs/architecture.md。"""
 import ast
+import builtins
 from collections import deque
 from importlib.util import resolve_name
 from pathlib import Path
+import symtable
 import unittest
 
 
@@ -13,10 +15,12 @@ MODULES = FLOW + '.modules'
 SHARED = {'combat', 'fight_icon', 'finisher', 'qte', 'marker_walk', 'marker_vision'}
 CORE = {FLOW + '.' + name for name in (
     'actions', 'contracts', 'frame_gate', 'journal', 'journal_parse', 'ocr', 'template_match',
-    'turn_rate', 'orchestrator',
+    'turn_rate', 'orchestrator', 'page_run',
 )} | {MODULES + '.' + name for name in SHARED}
-PAGES = ('src.look', 'src.preview', 'src.workshop_page', 'src.axis_page', 'src.gacha.page', 'src.route_editor_page')
-DATA = ('src.workshop', 'src.workshop_cloud', 'src.workshop_axis', 'src.task_registry')
+PAGES = ('src.look', 'src.preview', 'src.workshop_page', 'src.axis_page', 'src.axis_cells', 'src.axis_share',
+         'src.gacha.page', 'src.route_editor_page')
+DATA = ('src.workshop', 'src.workshop_cloud', 'src.workshop_axis', 'src.workshop_installed', 'src.workshop_library',
+        'src.axis_local', 'src.task_registry')
 FLOW_AND_READERS = (FLOW, 'src.estate_reader')
 
 
@@ -38,8 +42,9 @@ def under(name, *roots):
 
 # 按职责而非包名分组：record_ui 是识别器，importer 是运行时适配器，不是 Qt 页面。
 PAGES += ('src.overview', 'src.daily_resume_dialog', 'src.daily_preset_dialog',
-          'src.gacha.board', 'src.gacha.paint', 'src.gacha.poster', 'src.log_overlay', 'src.task_settings')
-DATA += ('src.gacha.names', 'src.gacha.sheets', 'src.gacha.records', 'src.gacha.stats')
+          'src.gacha.board', 'src.gacha.paint', 'src.gacha.poster', 'src.log_overlay', 'src.task_settings',
+          'src.harvest_overlay', 'src.harvest_map_view', 'src.phone_page')
+DATA += ('src.gacha.names', 'src.gacha.sheets', 'src.gacha.records', 'src.gacha.stats', FLOW + '.plain')
 GACHA_READER = 'src.gacha.record_ui'
 GACHA_RUNTIME = 'src.gacha.importer'
 FLOW_AND_READERS += (GACHA_READER,)
@@ -122,6 +127,18 @@ def dependency_errors(graph, legacy=()):
 
 
 class ArchitectureTests(unittest.TestCase):
+    def test_global_names_are_defined(self):
+        for path in (ROOT / 'src').rglob('*.py'):
+            module = symtable.symtable(path.read_text(encoding='utf-8-sig'), str(path), 'exec')
+            defined = set(vars(builtins)) | {'__file__'}
+            defined.update(s.get_name() for s in module.get_symbols() if s.is_local() or s.is_imported())
+            scopes = [module]
+            for scope in scopes:
+                scopes.extend(scope.get_children())
+                used = {s.get_name() for s in scope.get_symbols() if s.is_global() and s.is_referenced()}
+                if missing := used - defined:
+                    self.fail(f'{path.relative_to(ROOT)}:{scope.get_lineno()} {scope.get_name()} 未定义 {sorted(missing)}')
+
     def test_dependency_direction(self):
         graph = dict(module_edges(path.relative_to(ROOT), path.read_bytes())
                      for path in sorted((ROOT / 'src').rglob('*.py')))
@@ -166,6 +183,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertTrue(check_edge('src.workshop_cloud', 'src.workshop_page'))
         self.assertTrue(check_edge('src.task_registry', 'src.tasks.HotelTask'))
         self.assertTrue(check_edge(FLOW + '.actions', 'PySide6.QtWidgets'))
+        self.assertTrue(check_edge(FLOW + '.page_run', MODULES + '.bounty.BountyRun'))
         self.assertIsNone(check_edge(MODULES + '.hotel_fight', MODULES + '.combat.Player'))
         self.assertIsNone(check_edge(MODULES + '.marker_walk', MODULES + '.marker_vision.QUEST'))
         self.assertIsNone(check_edge(MODULES + '.hotel_walk', FLOW + '.turn_rate'))

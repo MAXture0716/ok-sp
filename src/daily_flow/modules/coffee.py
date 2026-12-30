@@ -3,9 +3,10 @@ import cv2
 import numpy as np
 from time import monotonic
 
+from src.daily_flow.modules import coffee_business
 from src.daily_flow.modules.coffee_business import LAST, STAGES, levels
 from src.daily_flow.modules.coffee_nav import enter_prompt
-from src.daily_flow.modules.coffee_reward import COSTS, price, result_view
+from src.daily_flow.modules.coffee_reward import COSTS, error_dialog, price, result_view
 from src.daily_flow.modules.coffee_order import (
     BEANS as _BEANS, CUPS as _CUPS, BASE_ADDINS as _BASE_ADDINS, NAMES as _NAMES, SYRUPS as _SYRUPS, recover_addin,
 )
@@ -29,63 +30,32 @@ def templates(*, required_only=False):
     return ['sp_auto_coffee_' + key for key in keys]
 
 
-def _stage(frame, task):
-    if not callable(getattr(task, 'ocr', None)):
-        return None
-    names = read_region_words(frame, task, 526, 192, 1100, 286)
-    stages = [STAGES.index(name) for name in names if name in STAGES]
-    return stages[0] if len(stages) == 1 else None
-
-
-def _daily_tab_text(frame, task):
-    return (callable(getattr(task, 'ocr', None))
-            and read_region_words(frame, task, 64, 90, 296, 156) == ('日常营业',))
-
-
 def _list_title(frame, find, task):
-    # 720p 窗口里每个字都落在整像素上，和整块识别图错开约一个像素，只有 0.87。有营业标签亮着时，直接读出「咖啡工坊」也算。
-    lit = max(frame[101:142, 113:234, :3].mean(), frame[105:138, 368:468, :3].mean()) > 165
-    return find('daily', 41, 24, 284, 102) or (
-        lit and callable(getattr(task, 'ocr', None))
-        and read_region_words(frame, task, 104, 40, 214, 90) == ('咖啡工坊',))
+    return coffee_business.list_title(frame, find, task, read=read_region_words)
 
 
 def _business(frame, find, task, *, expected=None):
     # 两个营业页共享标题和底部操作区。峰值营业只允许切到日常页。
-    lit = frame[101:142, 113:234, :3].mean() > 165
-    # 4K、2K 缩小后笔画比识别图细，整块差一点不到 0.90。白底标签上完整读出「日常营业」同样算选中。
-    daily = lit and (find('active', 64, 74, 296, 169) or _daily_tab_text(frame, task))
-    peak = find('peak_tab', 311, 79, 518, 164, .87)
-    theory = find('stage', 526, 192, 841, 314)
-    peak_title = find('peak_title', 1232, 185, 1532, 305)
+    _, peak_lit, daily, peak, peak_title, theory = coffee_business.tabs(
+        frame, task, find, read=read_region_words)
     if daily and not (peak or peak_title):
-        current = LAST if theory else _stage(frame, task)
+        current = LAST if theory else coffee_business.read_stage(
+            frame, task, read=read_region_words, strict_cost=False)
         if expected is not None and current != expected:
             # 下一关只能是列表中确实亮起、名称相符的紧邻关卡。
             listing = levels(frame, require_selected=False)
-            y = round(248 + expected*106.67)
+            y = coffee_business.stage_row_y(expected)
             if (listing and expected < len(listing[0])
-                    and read_region_words(frame, task, 73, y-42, 365, y+9) == (STAGES[expected],)):
+                    and coffee_business.stage_row_matches(frame, task, expected, read=read_region_words)):
                 return {'page': 'select', 'click': (230, y), 'label': '选择' + STAGES[expected]}
             return {'page': 'transition', 'why': f'列表里「{STAGES[expected]}」没有亮起或没认出来'}
-        start = find('start', 1523, 881, 1810, 980, .85)
-        words = '开始制作' if start else _button(frame, task)    # 鼠标停在按钮上时整块会变样，字照样读得出
-        if (current is not None and words == '开始制作'
-                and (frame[912:952, 1613:1725, :3].min(axis=2) > 175).sum() >= 125):
-            return {'page': 'list', 'click': start or (1667, 932), 'label': STAGES[current] + ' · 开始制作',
-                    'level': current}
-        return {'page': 'unknown', 'why': _why_not(current, words)}
+        action, words = coffee_business.start_action(frame, task, find, current, read=read_region_words)
+        return action or {'page': 'unknown', 'why': _why_not(current, words)}
     if peak and peak_title and not (daily or theory) and expected is None:
-        # 720p 窗口里变暗的「日常营业」整块只有 0.88，字照样读得出；点标签正中。
-        tab = find('daily_tab', 95, 84, 274, 159) or _daily_tab_text(frame, task) and (178, 123)
-        if (tab and frame[105:138, 368:468, :3].mean() > 165
-                and frame[101:142, 113:234, :3].mean() < 70):
+        tab = coffee_business.peak_to_daily(frame, task, find, peak_lit, read=read_region_words)
+        if tab:
             return {'page': 'stage', 'click': tab, 'label': '切换至日常营业'}
     return {'page': 'unknown'}
-
-
-def _button(frame, task):
-    return callable(getattr(task, 'ocr', None)) and ''.join(read_region_words(frame, task, 1560, 900, 1780, 964))
 
 
 def _why_not(current, words):
@@ -111,14 +81,14 @@ def _skip_result(frame, task, find):
     skip = find('skip', 520, 945, 752, 1040, .85)
     if skip:
         words = read_region_words(frame, task, 490, 956, 745, 1022)
-        if words == ('跳过并退出',):
+        if ''.join(words) == '跳过并退出':
             return skip
         return None
     exit_pt = find('exit', 616, 945, 795, 1040, .85)
     if exit_pt:
         words = (read_region_words(frame, task, 610, 956, 795, 1022)
                  or read_region_words(frame, task, 490, 956, 795, 1022))
-        if words == ('退出',):
+        if ''.join(words) == '退出':
             return exit_pt
     return first_skip(frame, task, find)
 
@@ -126,7 +96,8 @@ def _skip_result(frame, task, find):
 def first_skip(frame, task, find):
     """还有首通奖励没拿的关：左边是正中的「跳过」，右边是「领取奖励」，没有「重新挑战」。返回「跳过」的位置。"""
     claim = find('claim', 1110, 945, 1310, 1040, .84)
-    if claim and 1180 <= claim[0] <= 1240 and read_region_words(frame, task, 560, 956, 820, 1022) == ('跳过',):
+    if (claim and 1180 <= claim[0] <= 1240 and callable(getattr(task, 'ocr', None))
+            and ''.join(read_region_words(frame, task, 560, 956, 820, 1022)) == '跳过'):
         return 705, 989
 
 
@@ -134,8 +105,8 @@ def first_gift(frame, task, find):
     """点过「跳过」之后的首通奖励页。标题外，左边「退出」、右边「重新挑战」都要认出来，才返回「退出」的位置。"""
     leave = find('exit', 616, 945, 795, 1040, .85)
     if (leave and find('again', 1110, 946, 1310, 1039, .84) and callable(getattr(task, 'ocr', None))
-            and read_region_words(frame, task, 610, 956, 795, 1022) == ('退出',)
-            and read_region_words(frame, task, 1130, 956, 1296, 1022) == ('重新挑战',)):
+            and ''.join(read_region_words(frame, task, 610, 956, 795, 1022)) == '退出'
+            and ''.join(read_region_words(frame, task, 1130, 956, 1296, 1022)) == '重新挑战'):
         return leave
 
 
@@ -278,6 +249,16 @@ class Player:
         self.campaign_played = self.campaign_won = self.next_was_locked = False
         self.or_next = False    # 只知道是同价的两关之一：campaign_level 或它的后一关
 
+    def resume_after_pause(self, seconds):
+        if self.order:
+            self.order_until += seconds
+        if self.opening is not None:
+            self.opening += seconds
+        if self.unread:
+            self.unread = self.unread[0] + seconds, self.unread[1]
+        why, since = self.blocked
+        self.blocked = why, since + seconds
+
     def after_click(self, state, task):
         if state['page'] == 'list' and 'level' in state:
             level = self.level = state['level']
@@ -325,8 +306,7 @@ class Player:
         def find(key, x, y, r, b, threshold=.90):
             return hit('coffee_'+key, x, y, r, b, threshold=threshold)
 
-        # 录像出现过白色系统错误框。窗口身份、前台和焦点仍由外层复核。
-        if (frame[390:724:6, 540:1290:6, :3].min(axis=2) > 208).mean() > .79:
+        if error_dialog(frame):
             return {'page': 'unknown'}
 
         if self.campaign_level is not None and not campaign_enabled(task):
@@ -435,8 +415,8 @@ class Player:
             targets = {key: _MARKS[key] for key in wanted}
             if 'ice' in targets:
                 # 冰块是新增原料，只对配料面板上确实读到的「冰块」按钮派发。
-                candidates = [c for c in range(3) if read_region_words(
-                    frame, task, 1444 + 145*c, 329, 1564 + 145*c, 361) == ('冰块',)]
+                candidates = [c for c in range(3) if ''.join(
+                    read_region_words(frame, task, 1444 + 145*c, 329, 1564 + 145*c, 361)) == '冰块']
                 if len(candidates) != 1:
                     report('未能唯一定位冰块按钮')
                     return self._unread(task, self.order_note)

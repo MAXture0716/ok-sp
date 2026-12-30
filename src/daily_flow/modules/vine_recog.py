@@ -9,7 +9,7 @@ from hashlib import sha256
 from itertools import combinations
 from pathlib import Path
 
-from src.daily_flow.modules.vine_rules import HAND_COUNTS, MASKED, RANKS
+from src.daily_flow.modules.vine_rules import HAND_COUNTS, LIVE_HAND_COUNTS, MASKED, RANKS
 
 
 # 两个槽读到同一牌面时的核对（#196），见 _twin_conflict。清单内 26 份实机牌角的墨色、纸色中位数相差不超过 3；
@@ -20,7 +20,7 @@ TWIN_DIM = 30       # 墨色与纸色同向变化（整张牌变暗或变亮）�
 # 牌顶被上方亮底连成一片时，改由牌角、牌身和牌底判断（#198），见 _rest_state。只在牌顶已超出容差时使用。
 # 实机启用 #198 规则（_rest_state 和 CORNER_LIMIT）的手牌数。只收牌底位置有实机画面依据的张数：
 # 十一张来自上游 before/raised 两张实机图；八张来自 4K 实机录像和 #337 的停机图，抬起、落下和移动中的牌都核对过。
-# 九、十张只按合成画面核对，实机仍按原规则拒绝，只在 vine-table 离线试算。
+# 九、十张的亮底复核只在 vine-table 离线试算，实机牌顶超出容差仍拒绝。
 LIVE_REST_COUNTS = frozenset({8, 11})
 RAISED_TOP, LOWERED_TOP = 742, 809
 REST_SHIFT = 4      # 牌角离停稳位置的纵向偏移（像素），比牌顶的 10 像素容差更严；移动中的牌会超出
@@ -33,13 +33,14 @@ SHOWN_SCORE, SHOWN_LEAD = .90, .08
 
 
 def _slot_x(count, i):
+    if count < 8:
+        # 劳伦 5/8，手牌中心 969，牌距 113.6。点选位置在牌角右侧 35 像素。
+        return round(934 + (i - (count-1)/2)*113.6)
     if count == 11:
         # 上游 v1.0.20 的 before/raised 两张实机图；本项目自有模板复读。
         return round(534 + 80.1*i)
     if count == 10:
-        # 推算值，尚无十张牌的实机画面（#193）。已知牌距乘张数几乎不变：8×110、9×98、11×80.1，都约 881；
-        # 九张和十一张的首张都在 534。按同一规律由 8、11 张推 9 张，与已知值相差不到 2 像素。
-        # 牌位不符时牌角读不出，整手不用；能读出的偏差范围内，点击点仍在本张牌的可见部分。
+        # 尔阁 10/10 的 16 张实机图已核对这组牌位（#193）。牌角横偏 -7～+1 像素，-7 只出现在抬起的牌上。
         return round(534 + 88.1*i)
     return 546 + 110*i if count == 8 else 534 + 98*i
 
@@ -49,9 +50,14 @@ def card_center_x(count, i):
 
 
 def _layout(band, count):
-    """按亮带估计重叠间距。牌数以牌桌 8/8、9/9 为准，不从上一手继承。"""
+    """按亮带估计重叠间距。牌数以当前牌桌的完整读数为准，不从上一手继承。"""
     import numpy as np
 
+    if count not in HAND_COUNTS:
+        # 张数只看文字。两端紧邻的牌位也有牌时，不能把一长排的中间几张当成整手。
+        if any(_card_top(band, _slot_x(count, i)-16) is not None for i in (-1, count)):
+            return ()
+        return [_card_top(band, _slot_x(count, i)-16) for i in range(count)]
     columns = np.flatnonzero((band[:, 300:1700] > 215).sum(axis=0) > 60) + 300
     if not len(columns):
         return ()
@@ -215,6 +221,39 @@ def discard_count(frame):
     seen = discard_digit(frame)
     if seen and seen[1] >= DIGIT_EDGE and seen[2] >= DIGIT_MARGIN and seen[3] >= DISCARD_CONTRAST:
         return seen[0]
+
+
+@lru_cache(maxsize=3)
+def _counter_glyphs(prefix):
+    import cv2
+
+    at = DIGIT_AT if prefix == 'd' else (1240, 678)
+    glyphs = {}
+    for n in range(0 if prefix == 'd' else 1, 5):
+        key = 'p1_clear' if prefix == 'p' and n == 1 else f'{prefix}{n}'
+        image = template_image(key, at, (27, 20, 3))
+        if image is None:
+            return None
+        digit = image[slice(*DIGIT_ROWS), slice(*DIGIT_COLUMNS)]
+        glyphs[n] = cv2.cvtColor(digit, cv2.COLOR_BGR2GRAY)
+    return glyphs
+
+
+def button_digit(frame, prefix):
+    """小窗里括号会偏移。只比括号内的数字，须唯一且与整句文字相符。"""
+    import cv2
+
+    glyphs = _counter_glyphs(prefix)
+    if not glyphs:
+        return None
+    x = DIGIT_AT[0] if prefix == 'd' else 1240
+    area = cv2.cvtColor(frame[672:710, x-6:x+26, :3], cv2.COLOR_BGR2GRAY)
+    found = {n for n, glyph in glyphs.items() if cv2.matchTemplate(area, glyph, cv2.TM_CCOEFF_NORMED).max() >= .78}
+    if prefix == 'd':
+        edge = discard_count(frame)
+        if edge is not None:
+            found.add(edge)
+    return found.pop() if len(found) == 1 else None
 
 
 def _card_top(band, left):
@@ -462,7 +501,7 @@ def _start(frame, count):
     """整手共用的前置检查，返回 (各槽牌顶, 牌角模板) 或 None。"""
     import numpy as np
 
-    if (type(count) is not int or count not in HAND_COUNTS or not isinstance(frame, np.ndarray)
+    if (type(count) is not int or count not in LIVE_HAND_COUNTS or not isinstance(frame, np.ndarray)
             or frame.shape not in ((1080, 1920, 3), (1080, 1920, 4)) or frame.dtype != np.uint8):
         return None
     templates = _templates()
@@ -487,7 +526,7 @@ def _scan(frame, hit, count):
         cards.append(face)
         if up:
             raised.append(i)
-    if len(raised) > 5 or count - cards.count(MASKED) < 5:
+    if len(raised) > 5 or count - cards.count(MASKED) < min(5, count):
         return None
     # 牌面相同不代表同一张牌（#196）：每个牌位是一张实体牌，只有位置和明暗对不上时才拒绝。
     slots = {i: (face, i in raised) for i, face in enumerate(cards)}
@@ -499,7 +538,7 @@ def _scan(frame, hit, count):
 def _drift(frame, count, i, templates):
     """在半个牌距内找最像的牌角，返回 (横偏, 纵偏, 得分)；都不像时返回 None。
 
-    只供核对推算牌位与画面相差多少，范围比读牌宽，不用于读牌或点击。"""
+    只供核对预定牌位与画面相差多少，范围比读牌宽，不用于读牌或点击。"""
     import cv2
     import numpy as np
 
@@ -586,7 +625,7 @@ def slot_report(frame, count=8, hit=None, measure=False):
 
 def unread_reason(frame, count=8, hit=None):
     """手牌未读全时第一个有疑点的牌位和原因，只供停止说明；没有定位到时返回空串。"""
-    # 十张牌位是推算的，读不出时写明最近的牌角差多少，便于判断是不是牌位不符。
+    # 十张手牌读不全时，写明最近的牌角偏差，便于核对牌位。
     for row in slot_report(frame, count, hit, measure=count == 10) or ():
         if row['结果'] not in ('已读出', '灰纹牌'):
             drift = row.get('最近牌角')
@@ -607,13 +646,13 @@ def selection_matches(frame, before, after) -> bool:
         return False
     count = before.get('hand_size')
     cards = before.get('cards')
-    if (count not in HAND_COUNTS or not isinstance(cards, tuple) or len(cards) != count
+    if (count not in LIVE_HAND_COUNTS or not isinstance(cards, tuple) or len(cards) != count
             or before.get('action') not in ('play', 'discard')
             or any(type(s.get(k)) is not int for s in (before, after) for k in ('hand_size', 'plays', 'discards'))
             or before.get('plays') not in range(1, 5) or before.get('discards') not in range(5)
             or (before['action'] == 'discard' and not before['discards'])
             or any(before.get(k) != after.get(k)
-                   for k in ('cards', 'hand_size', 'plays', 'discards', 'scores', 'action', 'choice'))):
+                   for k in ('cards', 'hand_size', 'plays', 'discards', 'scores', 'action', 'choice', 'limit'))):
         return False
     old, new, choice = before.get('selected'), after.get('selected'), before.get('choice')
     for slots in (old, new, choice):

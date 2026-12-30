@@ -13,8 +13,10 @@ def valid_point(point):
             and 0 <= point[0] < 1920 and 0 <= point[1] < 1080)
 
 
-def unique_hit(frame, features, spec, threshold=.92, *, gray=False, scale=1.0):
-    """Only existing OK FeatureSet; no OCR, image saves, or diagnostic output."""
+def unique_hit(frame, features, spec, threshold=.92, *, gray=False, scale=1.0, below=0, trim_right=0):
+    """Only existing OK FeatureSet; no OCR, image saves, or diagnostic output.
+
+    below、trim_right：跳过被遮住的上面几行或右边几列，返回的仍是整个图标的中心。"""
     if not features or not features.check_size(frame) or not features.feature_exists(spec.name):
         return None
     x, y, r, b = spec.region
@@ -25,6 +27,12 @@ def unique_hit(frame, features, spec, threshold=.92, *, gray=False, scale=1.0):
     if scale != 1.0:
         template = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         options['template'] = template
+    if below:
+        below = round(below*scale)
+        options['template'] = template = template[below:]
+    if trim_right:
+        trim_right = round(trim_right*scale)
+        options['template'] = template = template[:, :-trim_right]
     if (template.shape[0] > (b-y)*h or template.shape[1] > (r-x)*w
             or max(v[0] for v in cv2.meanStdDev(template)[1]) < 5):
         raise RuntimeError('无效视觉模板')
@@ -41,5 +49,7 @@ def unique_hit(frame, features, spec, threshold=.92, *, gray=False, scale=1.0):
                  y*h <= hit.y and hit.y+hit.height <= b*h)):
         return None
     cx, cy = hit.center()
+    cx += trim_right/2
+    cy -= below/2
     p = round(cx*1920/w), round(cy*1080/h)
     return p if valid_point(p) else None

@@ -102,6 +102,29 @@ class TrainingPlanDigestTests(unittest.TestCase):
             journal=self.journal,
         )
 
+    def test_goal_and_filter_invalidate_only_effective_plans(self):
+        for config in (_legacy_raw(), _new_plan_config(), _new_plan_config(mode=cp.MODE_ALL)):
+            original = plan_order_and_digest(config)
+            self.assertEqual(original, plan_order_and_digest({**config, cp.GOAL: False, cp.ONLY: True}))
+            config[cp.GOAL] = True
+            order, digest = plan_order_and_digest(config)
+            self.assertNotEqual(digest, original[1])
+            self.store.save(_partial_checkpoint(order, digest))
+            config[cp.ONLY] = True
+            self.assertEqual(self._inspect(*plan_order_and_digest(config)).reason_code, 'config_changed')
+
+    def test_topup_only_tracks_manual_plan_while_daily_goal_is_off(self):
+        from src.daily_flow import roam_topup as top
+        cfg = _new_plan_config(mode=cp.MODE_ALL, enabled=False)
+        cfg.update({'城中漫游/足迹': True, top.ENABLED_KEY: True, top.ENERGY: True,
+                    cp.ALLOW: True, cp.GOAL: True, cp.ONLY: True})
+        digest = training_plan_digest_options(cfg)
+        self.assertEqual(digest[cp.TRAIN_ALL_PLAN_KEY], [A, B])
+        self.assertNotIn(cp.GOAL, digest)
+        self.assertNotIn(cp.ONLY, digest)
+        active = training_plan_digest_options({**cfg, cp.AUTO: True})
+        self.assertEqual(active, {**digest, cp.GOAL: True, cp.ONLY: True})
+
     def test_each_effective_plan_change_invalidates_old_checkpoint_and_unchanged_matches(self):
         """生效计划任一项改变：摘要变化 + 预览 config_changed；未改动：摘要一致且可继续。"""
         cfg = _new_plan_config()

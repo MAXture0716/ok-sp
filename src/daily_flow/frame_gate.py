@@ -1,6 +1,9 @@
 """基于 ok-script 的共享取帧检查与尺寸归一化。"""
 from math import isfinite
+from time import monotonic, sleep
 from typing import Any
+
+from src.daily_flow import reconnect
 
 
 def _same_capture(frame, previous) -> bool:
@@ -34,6 +37,114 @@ def _stamp_problem(stamp, last):
     return None
 
 
+class _FrameGap(RuntimeError):
+    """仅截图中断可重取。窗口、布局和尺寸错误仍直接上抛。"""
+
+
+def fresh_frame(gate, task, native, guard, *, capture=None, release=None):
+    """只重取截图，不重做动作。活动有自己的网络提示判断，也从这里取独立新帧。"""
+    capture = capture or task.next_frame
+    size = native.size
+    started = monotonic()
+    raw = capture()
+    try:
+        frame = gate.accept(raw, task.executor, client_size=size)
+    except _FrameGap as error:
+        reason = str(error)
+    else:
+        return raw, frame
+
+    refused = monotonic()
+    once = raw is None and refused - started >= 6
+    stamp = getattr(task.executor, '_last_frame_time', None)
+    if (recent := getattr(task, '_result_frames', None)) is not None:
+        recent.clear()
+    restart_evidence = getattr(task, 'restart_evidence', None)  # 只读核对领取记录时有：取到的画面要留着作证
+    if restart_evidence:
+        restart_evidence()
+
+    def check():
+        guard()
+        native.check()
+        window = getattr(native, 'hwnd_window', None)
+        if native.size != size or window is not None and (
+                task.executor.method.hwnd_window is not window or window.hwnd != native.target):
+            raise RuntimeError('窗口、进程或客户区发生变化，已停止输入。')
+
+    def recover():
+        let_go = release or getattr(native, 'release_all', None)
+        if let_go:
+            let_go()
+        previous = raw
+        # 拒收的有效时间只作下一张的下限。系统校时后，两张递增的截图即可换用新时钟。
+        after = stamp if raw is not None and not _stamp_problem(stamp, None) else gate._time
+        retry = getattr(task.executor, 'next_frame', None)
+        while True:
+            check()
+            left = refused + 2 - monotonic()
+            if left <= 0:
+                break
+            # 框架直取，限制等待时间，也避免任务取帧时顺带点掉弹窗。
+            timeout = left if once else min(.1, left)
+            current = retry(time_out=timeout) if retry else capture()
+            check()
+            elapsed = monotonic() - refused
+            if elapsed >= 2:
+                break
+            try:
+                frame = gate.accept(current, task.executor, client_size=size, retry=(previous, after))
+            except _FrameGap:
+                if once:
+                    break
+                previous = current
+                seen = getattr(task.executor, '_last_frame_time', None)
+                if current is not None and not _stamp_problem(seen, None):
+                    after = seen
+                sleep(min(.02, 2 - elapsed))
+                continue
+            if restart_evidence:
+                restart_evidence(current)
+            reconnect.recovered()
+            gate.resumed = True  # 持键时 read_frame 已退出，走路逻辑会立即查这个标记。
+            now = monotonic()
+            if hasattr(task, 'log_info') and now - getattr(task, '_frame_log_at', -10.) >= 10:
+                task._frame_log_at = now
+                task.log_info(f'画面停了一下，已恢复，约 {elapsed:.1f} 秒')
+            return current, frame
+        raise RuntimeError(reason)
+
+    return reconnect.after_release(recover)
+
+
+def read_frame(gate, task, native, guard, *, capture=None, release=None):
+    """照常检查每张新帧。重连时先松键，只将恢复后的新画面交给调用方。"""
+    before = reconnect.recoveries()
+
+    def fresh():
+        return fresh_frame(gate, task, native, guard, capture=capture, release=release)[1]
+
+    def check():
+        guard()
+        native.check()
+
+    frame = fresh()
+    recent = getattr(task, '_result_frames', None)
+    if reconnect.is_reconnecting(frame, task):
+        gate.resumed = True
+        if recent:
+            recent.clear()
+        if release:
+            release()
+        frame = reconnect.wait_for_frame(task, fresh, check)
+    elif recent is not None:
+        recent.append((gate, frame))
+    # 持键中断时这一层会提前退出。下一次真正交给玩法的画面仍须重新确认。
+    latest = reconnect.recoveries()
+    gate.resumed = getattr(gate, '_last_read', before) != latest
+    gate._last_read = latest
+    return frame
+
+
 class FrameGate:
     """复用 OK TaskExecutor 的捕获时间，拒绝重复旧帧作为独立证据（#69）。
 
@@ -41,19 +152,23 @@ class FrameGate:
     不管后端给的是不是新对象；executor.frame 属性返回缓存的 _frame 而不更新时间。
     因此帧对象和时间戳分别核对，两项都要通过：同一对象（或共用像素内存）即使时间前进也拒绝；
     相同或倒退时间即使换了对象也拒绝。内容相同的另一对象、时间前进时视为新帧，
-    静止画面不会被永久拒绝。被拒的帧不改变记录。
+    静止画面不会被永久拒绝。被拒的帧不改变已确认的时间和布局。
     """
+
+    repeat_error = '重复画面对象，停止读取。'
+    stamp_error = None
 
     def __init__(self):
         self._frame = None
         self._time = None
+        self.resumed = False
         # 一旦传过 viewport，此后每帧都比较有效布局；_legacy 记录上一次旧式调用的布局
         # （未给 client_size 时记为 'unknown'），供首次传 viewport 时比较。
         self._viewport = None
         self._legacy = None
 
     def accept(self, frame: Any, executor: Any = None, *, client_size=None,
-               viewport=None, anchor='center') -> Any:
+               viewport=None, anchor='center', retry=None) -> Any:
         """viewport 为 src.resolution.Viewport 时，按其有效画面归一化；未验证布局、
         尺寸突变或与 client_size 不一致都停止。
 
@@ -61,7 +176,7 @@ class FrameGate:
         比较，布局或尺寸变化、缺少尺寸都停止；首次传 viewport 前的旧式调用也参与比较。
         从未传过 viewport 的 gate 行为与原来相同。"""
         if frame is None:
-            raise RuntimeError('未取得画面，停止输入。')
+            raise _FrameGap('未取得画面，停止输入。')
         if viewport is not None:
             reason = viewport.input_reason()
             if reason:
@@ -94,15 +209,18 @@ class FrameGate:
                 if legacy != self._viewport:
                     old = self._viewport
                     raise RuntimeError(f'画面布局由 {old.area}@{old.client} 变为 {legacy.area}@{legacy.client}，停止输入。')
-        if _same_capture(frame, self._frame):
-            raise RuntimeError('重复画面对象，停止读取。')
         stamp = getattr(executor, '_last_frame_time', None)
-        if stamp is not None:
-            problem = _stamp_problem(stamp, self._time)
+        refused, after = retry or (None, self._time)
+        problem = _stamp_problem(stamp, after)
+        if self.stamp_error and problem:
+            raise _FrameGap(self.stamp_error)
+        if _same_capture(frame, self._frame) or _same_capture(frame, refused):
+            raise _FrameGap(self.repeat_error)
+        if retry or self._time is not None or hasattr(executor, '_last_frame_time'):
             if problem == 'invalid':
-                raise RuntimeError('画面缺少有效捕获时间，停止读取。')
+                raise _FrameGap('画面缺少有效捕获时间，停止读取。')
             if problem == 'stale':
-                raise RuntimeError('重复或过期画面，停止读取。')
+                raise _FrameGap('重复或过期画面，停止读取。')
             self._time = stamp
         self._frame = frame
         if legacy is not None:

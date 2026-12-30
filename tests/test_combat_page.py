@@ -81,10 +81,14 @@ def read_all(rows, times=None, options=(True, True)):
     config = {combat.OPTIONAL['parry']: options[0], combat.OPTIONAL['dodge']: options[1], combat.ATTACK: True}
     task, image = SimpleNamespace(config=config), np.zeros((1080, 1920, 3), np.uint8)
     player, decision, out = combat.Player(), combat.Decision(), []
-    for index, (frame, row) in enumerate(rows):
-        now = times[index] if times else float(row['t_s'])
-        state = player.step(image, task, scored_hit(scene(row)), now)
-        out.append((frame, state, decision.next_action(state, config, now)))
+    # 证据里没有画面，每帧传入的都是同一张黑图：战斗图标真查一次，后面用同一个结果，不重复匹配。
+    look = combat.fight_icon.visible
+    seen = look(image)
+    with patch.object(combat.fight_icon, 'visible', lambda frame: seen if frame is image else look(frame)):
+        for index, (frame, row) in enumerate(rows):
+            now = times[index] if times else float(row['t_s'])
+            state = player.step(image, task, scored_hit(scene(row)), now)
+            out.append((frame, state, decision.next_action(state, config, now)))
     return out
 
 
@@ -302,6 +306,13 @@ class BridgeTests(unittest.TestCase):
             self.expect(f'6A 3d 2{lost} A 6p 4d', [])
             self.expect(f'6A 3d 2{lost} 3A 6p 4d', ['right'])
 
+    def test_unknown_page_says_whether_the_countdown_is_still_shown(self):
+        """打轴凭它决定漏认时照排好的接着按，还是马上停手。"""
+        task = SimpleNamespace(config=dict.fromkeys(combat.OPTIONAL.values(), True))
+        for found, clock in ((DIM['t'], True), (DIM['d'], True), (DIM['c'], False), ({}, False)):
+            state = combat.Player().step(np.zeros((1080, 1920, 3), np.uint8), task, scored_hit(found), 1.)
+            self.assertEqual((state['page'], state['clock']), ('unknown', clock))
+
     def test_fight_that_ends_while_dim_gets_no_input(self):
         for ending in ('4z 6U', '6U', '2z 10N'):
             for entry, sim, result in self.run_all(f'6A 6d {ending}'):
@@ -376,11 +387,14 @@ class PlayerBoundaryTests(unittest.TestCase):
             self.assertEqual(player.step(image, self.task, scored_hit(CLEAR), now)['page'], 'combat')
 
     def test_bridged_frame_never_reports_a_ready_skill(self):
-        image, player = self.image + 255, combat.Player()
-        lit = {**DIM['p'], 'combat_e_lit': (1809, 871)}
+        import cv2
+        image, player = self.image.copy(), combat.Player()
+        cv2.circle(image, (1805, 882), 36, (40, 40, 40), -1)
+        cv2.circle(image, (1805, 882), 14, (240, 240, 240), -1)
+        self.task.config['技能 E'] = True
         self.confirmed(player, image)
-        self.assertTrue(player.step(image, self.task, scored_hit({**CLEAR, 'combat_e_lit': (1809, 871)}), .12)['skill_ready'])
-        state = player.step(image, self.task, scored_hit(lit), .16)
+        self.assertTrue(player.step(image, self.task, scored_hit(CLEAR), .12)['skill_ready'])
+        state = player.step(image, self.task, scored_hit(DIM['p']), .16)
         self.assertTrue(state['bridged'] and state['parry'])
         self.assertFalse(state['skill_ready'] or state['ultimate_ready'])
 

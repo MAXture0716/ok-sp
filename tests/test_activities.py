@@ -68,7 +68,7 @@ class ActivityCases(unittest.TestCase):
         self.assertIsNone(result_route(dict(end, last=False), 'vine', hit, True, 2, True))
         self.assertIsNone(result_route(dict(end, next=(410,90)), 'vine', hit, True, 2, False))
 
-    def simulate(self, views, mode='coffee', *, options=None, clock=None, settings=None):
+    def simulate(self, views, mode='coffee', *, options=None, clock=None, settings=None, sync_cursor=False):
         window = SimpleNamespace(hwnd=5)
         native = SimpleNamespace(hwnd_window=window, target=5, size=(1920,1080), check=Mock(),
                                  click_client=Mock(), activity_keys=Mock())
@@ -87,7 +87,9 @@ class ActivityCases(unittest.TestCase):
         script = iter(views) if not callable(views) else None
         awaiting, shown = [], [None]
 
-        def submitted(key, point, *args):
+        native.sync_cursor = sync_cursor
+
+        def submitted(key, point, *args, **kwargs):
             # 记录出牌或弃牌提交（按钮 y=692）时的计数，不记录画面。
             if key == 'activity_hand' and point[1] == 692 and shown[0]:
                 counter = 'plays' if shown[0].get('action') == 'play' else 'discards'
@@ -108,6 +110,26 @@ class ActivityCases(unittest.TestCase):
             result = run_activity(task, native, lease, SimpleNamespace(assert_clear=Mock()),
                                   mode, lambda: player, ())
         return native,result
+
+    def test_background_start_retries_once_only_on_unchanged_list(self):
+        start = dict(page='list', label='理论与实践 · 开始制作', click=(1667, 932))
+        for gap, count in [(start, 2), (dict(page='transition'), 1)]:
+            with self.subTest(gap=gap), patch('src.daily_flow.activities.monotonic',
+                                               side_effect=(n/10 for n in range(500))):
+                native, _ = self.simulate([start, start, gap] + [start]*120, sync_cursor=True)
+            self.assertEqual(native.click_client.call_count, count)
+            self.assertEqual(native.click_client.call_args_list[0].kwargs, {})
+            if count == 2:
+                self.assertEqual(native.click_client.call_args.args[:2], ('activity_list', start['click']))
+
+    def test_reconnect_revokes_background_coffee_retry(self):
+        start = dict(page='list', label='理论与实践 · 开始制作', click=(1667, 932))
+        with patch('src.daily_flow.activities.monotonic', side_effect=(n/10 for n in range(500))), \
+                patch('src.daily_flow.activities.is_reconnecting', return_value=True), \
+                patch('src.daily_flow.activities.reconnect.wait') as wait:
+            native, _ = self.simulate([start, start, dict(page='transition')] + [start]*120, sync_cursor=True)
+        wait.assert_called_once()
+        native.click_client.assert_called_once()
 
     def test_no_second_click_without_receipt(self):
         click = {'page':'beans','label':'小杯','click':(1506,503)}
@@ -363,3 +385,153 @@ class CoffeeNextKeyTest(unittest.TestCase):
         self.assertEqual(native.activity_keys.call_args.args[0], ("space",))
         self.assertEqual(native.activity_keys.call_args.args[1], .05)
         native.click_client.assert_not_called()
+
+
+class ResultRecheckAndSafetyTests(unittest.TestCase):
+    def _boxes(self, *items):
+        return [SimpleNamespace(name=t, x=i * 20) for i, t in enumerate(items)]
+
+    def test_result_button_nfkc_noise_tolerance_and_redlines(self):
+        from src.daily_flow.activities import _result_button_ok, _next_nearby_ok
+        for label, boxes in (
+            ('重新挑战', self._boxes('重新挑战')),
+            ('重新挑战', self._boxes('重新', '挑战')),
+            ('重新挑战', self._boxes('重 新\u3000挑战')),
+            ('重新挑战', self._boxes('◆重新挑战◇')),
+            ('退出', self._boxes('·退出')),
+            ('下一关', self._boxes('◇', '下一', '关', '◇')),
+        ):
+            with self.subTest(ok=(label, boxes)):
+                self.assertTrue(_result_button_ok(boxes, label))
+        for label, boxes in (
+            ('重新挑战', None),
+            ('重新挑战', []),
+            ('重新挑战', self._boxes('领取奖励')),
+            ('重新挑战', self._boxes('消耗重新挑战')),
+            ('重新挑战', self._boxes('重新挑战5')),
+            ('重新挑战', self._boxes('重新挑战', '退出')),
+            ('重新挑战', self._boxes('付重新挑战')),
+            ('重新挑战', self._boxes('未重新挑战')),
+            ('重新挑战', self._boxes('¥重新挑战')),
+            ('重新挑战', self._boxes('€重新挑战')),
+            ('重新挑战', self._boxes('£重新挑战')),
+            ('重新挑战', self._boxes('÷重新挑战')),
+            ('重新挑战', self._boxes('−重新挑战')),
+            ('重新挑战', self._boxes('🔒重新挑战')),
+            ('退出', self._boxes('跳过并退出')),
+            ('退出', self._boxes('并退出')),
+            ('退出', self._boxes('未退出')),
+            ('退出', self._boxes('已退出')),
+            ('退出', self._boxes('领退出')),
+            ('退出', self._boxes('退出', '退出')),
+            ('退出', self._boxes('Q退出')),
+            ('下一关', self._boxes('退下一关')),
+            ('下一关', self._boxes('没下一关')),
+            ('下一关', self._boxes('付下一关')),
+            ('下一关', self._boxes('需下一关')),
+        ):
+            with self.subTest(bad=(label, boxes)):
+                self.assertFalse(_result_button_ok(boxes, label))
+
+        for boxes in (
+            self._boxes('下一关'),
+            self._boxes('下一', '关'),
+            self._boxes('◆', '下一关', '·'),
+        ):
+            self.assertTrue(_next_nearby_ok(boxes, '下一关'))
+        for boxes in (
+            None,
+            [],
+            self._boxes('下一关', 'v'),
+            self._boxes('下一关', '付'),
+            self._boxes('下一关', '锁'),
+            self._boxes('下一关', '¥×'),
+            self._boxes('下一关', '€'),
+            self._boxes('下一关', '£'),
+            self._boxes('下一关', '÷'),
+            self._boxes('下一关', '−'),
+            self._boxes('下一关', '🔒'),
+            self._boxes('未', '下一关'),
+            self._boxes('下一关', '消耗5'),
+            self._boxes('下一关', '领取奖励'),
+            self._boxes('下一关', '×5'),
+            self._boxes('下一关', '重新挑战'),
+            self._boxes('下一关', '其他提示'),
+            self._boxes('下一关', '下一关'),
+        ):
+            self.assertFalse(_next_nearby_ok(boxes, '下一关'))
+
+    def test_coffee_invalid_repeats_and_none_ocr_do_not_crash(self):
+        cases = ActivityCases()
+        for bad in (None, 'abc', -1, 31, True):
+            native, status = cases.simulate([], 'coffee', settings={'末关额外次数': bad})
+            self.assertEqual(status, '末关额外次数须为 0 到 30 的整数')
+            native.click_client.assert_not_called()
+
+        # None OCR return on result button fails cleanly as '结算按钮未确认'
+        import numpy as np
+        window = SimpleNamespace(hwnd=5)
+        native = SimpleNamespace(hwnd_window=window, target=5, size=(1920, 1080), check=Mock(),
+                                 click_client=Mock(), activity_keys=Mock())
+        executor = SimpleNamespace(method=SimpleNamespace(hwnd_window=window),
+                                   feature_set=Mock(), _last_frame_time=0)
+        def next_frame():
+            executor._last_frame_time += 1
+            return np.zeros((1080, 1920, 3), np.uint8)
+        config = {'总超时（秒）': 120, '末关额外次数': 1, '当前关为末关': True, '通关后进入下一关': False}
+        task = SimpleNamespace(executor=executor, next_frame=next_frame, config=config,
+                               info_set=Mock(), sleep=Mock(), ocr=lambda **_: None)
+        played = {'page': 'beans', 'label': '小杯', 'click': (1506, 503)}
+        end = {'page': 'result', 'won': True, 'layout': 'three', 'again': (964, 984)}
+        it = iter([played, played, end, end])
+        player = SimpleNamespace(step=lambda *_: next(it))
+        with acquire_window_lease() as lease:
+            result = run_activity(task, native, lease, SimpleNamespace(assert_clear=Mock()),
+                                  'coffee', lambda: player, ())
+        self.assertEqual(result, '结算按钮未确认')
+        self.assertEqual(native.click_client.call_count, 1)
+
+    def test_vine_shop_guard_aborts_if_page_changes_before_click(self):
+        import numpy as np
+        window = SimpleNamespace(hwnd=5)
+        executor = SimpleNamespace(method=SimpleNamespace(hwnd_window=window),
+                                   feature_set=Mock(), _last_frame_time=0)
+        def next_frame():
+            executor._last_frame_time += 1
+            return np.zeros((1080, 1920, 3), np.uint8)
+        clicked = []
+        native = SimpleNamespace(hwnd_window=window, target=5, size=(1920, 1080), check=Mock(),
+                                 point=None, activity_keys=Mock())
+        def click_client(key, point, guard):
+            native.point = point
+            try:
+                guard()
+            finally:
+                native.point = None
+            clicked.append((key, point))
+        native.click_client = click_client
+        config = {'总超时（秒）': 120, '末关额外次数': 0, '当前关为末关': False, '通关后进入下一关': False}
+        task = SimpleNamespace(executor=executor, next_frame=next_frame, config=config,
+                               info_set=Mock(), sleep=Mock())
+        shop = {'page': 'shop', 'label': '下一回合', 'click': (1209, 968), 'chapter': (1, 8)}
+        changed = {'page': 'result', 'won': True, 'chapter': (1, 8)}
+        it = iter([shop, shop, changed])
+        player = SimpleNamespace(chapter=(1, 8), receipts=0, step=lambda *_: next(it))
+        with acquire_window_lease() as lease, self.assertRaisesRegex(RuntimeError, '红藤点击前复核未通过'):
+            run_activity(task, native, lease, SimpleNamespace(assert_clear=Mock()),
+                         'vine', lambda: player, ())
+        self.assertEqual(clicked, [])
+
+    def test_vine_stop_checks_scoped_journal_before_can_leave(self):
+        from src.daily_flow.activities import VineStop
+        task = SimpleNamespace(vine_cut_short=False, vine_free='共享额度用完', vine_claimed='1/2')
+        root = SimpleNamespace(
+            has_pending=lambda: False,
+            for_module=lambda m: SimpleNamespace(has_pending=lambda: m == 'vine'),
+            vine_shop=lambda: SimpleNamespace(has_pending=lambda: False),
+        )
+        with patch('src.daily_flow.activities._play', side_effect=VineStop('超时', expired=True)), \
+                patch('src.daily_flow.activities._can_leave') as can_leave:
+            result = run_activity(task, Mock(), Mock(), root, 'vine', Mock(), ())
+        can_leave.assert_not_called()
+        self.assertEqual(result, '超时')

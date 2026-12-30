@@ -1,7 +1,5 @@
 """历练星芒平滑对中：宿主机 LiveInput 和子会话 ChildInputBase 的星芒输入契约。"""
 import importlib.util
-import threading
-import time
 import unittest
 from types import SimpleNamespace
 import src.estate_live as live
@@ -77,9 +75,11 @@ class ChildTrainingInputTests(unittest.TestCase):
         self.assertTrue(seen)
         self.assertEqual(self.driver.point, None)
         absolute = [kw for cmd, kw in self.client.calls if cmd == "move"]
-        self.assertEqual(absolute[0], {"x": 40, "y": 540})
+        window = dict(hwnd=101, game_pid=88, width=1920, height=1080)
+        self.assertEqual(absolute[0], {"x": 40, "y": 540, "expected_window": window})
         relative = [kw for cmd, kw in self.client.calls if cmd == "move_relative"]
         self.assertTrue(relative)
+        self.assertTrue(all(kw["expected_window"] == window for kw in relative))
         self.assertTrue(all(0 < kw["dx"] <= 20 and kw["dy"] == 0 for kw in relative))
         self.assertEqual(self._inputs(), [])
 
@@ -96,9 +96,11 @@ class ChildTrainingInputTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertLessEqual(result[1], 1870)
         absolute = [kw for cmd, kw in self.client.calls if cmd == "move"]
-        self.assertEqual(absolute[0], {"x": 1880, "y": 540})
+        window = dict(hwnd=101, game_pid=88, width=1920, height=1080)
+        self.assertEqual(absolute[0], {"x": 1880, "y": 540, "expected_window": window})
         relative = [kw for cmd, kw in self.client.calls if cmd == "move_relative"]
         self.assertTrue(relative)
+        self.assertTrue(all(kw["expected_window"] == window for kw in relative))
         self.assertTrue(all(-20 <= kw["dx"] < 0 and kw["dy"] == 0 for kw in relative))
         self.assertEqual(self._inputs(), [])
 

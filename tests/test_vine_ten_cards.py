@@ -1,11 +1,7 @@
-"""#193 完整的 10/10 手牌：数量读数、推算牌位、点选、策略和张数变化。
+"""#193 完整的 10/10 手牌数量、牌位、点选、策略和张数变化。
 
-仅合成测试。没有十张牌的实机画面，牌位按 8、9、11 张的规律推算，这里只能证明：牌位与推算相符时正常读牌和点选，
-不符时不点击并说明偏差，不会点到相邻的牌。画面由清单内的模板拼成（tests.test_vine_discard.table），
+按实机默认规则测试。画面由清单内的模板拼成（tests.test_vine_discard.table），
 run_activity、vine.Player、FrameGate、策略均为真实实现，只有画面来源、文字识别、时钟和输入是替身。
-
-十张牌实机默认不启用（vine_rules.LIVE_HAND_COUNTS）。本文件把它打开，核对启用后的完整流程；
-默认状态见 tests/test_vine_ten_cards_live.py。
 """
 from contextlib import redirect_stderr, redirect_stdout
 import io
@@ -41,15 +37,8 @@ ELEVEN = ('aR', 'kG', 'qB', 'jY', 'tR', '9B', '8G', '7Y', '6R', '5B', '4G')
 SLOT_X = recog._slot_x
 
 
-def setUpModule():
-    for module, name in ((rules, 'LIVE_HAND_COUNTS'), (recog, 'LIVE_REST_COUNTS')):
-        enabled = patch.object(module, name, new=HAND_COUNTS)
-        enabled.start()
-        unittest.addModuleCleanup(enabled.stop)
-
-
 def shifted(offset=0, stretch=0., cards=TEN, raised=(), count=None):
-    """实际牌位与推算相差 offset 像素、每格再差 stretch 像素的画面，返回 (画面, 各牌实际位置)。"""
+    """实际牌位与预定位置相差 offset 像素、每格再差 stretch 像素的画面，返回 (画面, 各牌实际位置)。"""
     count = count or len(cards)
     def actual(n, i):
         return round(SLOT_X(count, i) + offset + stretch*i) if n == len(cards) else SLOT_X(n, i)
@@ -85,7 +74,7 @@ class LayoutTests(unittest.TestCase):
         twins = TEN[:1]+('jG', 'jG')+TEN[3:]
         self.assertEqual(read(table(twins, (2,)), 10), (twins, (2,)))
         for slot in (0, 4, 9):
-            self.assertEqual(read(bright(table(TEN, (slot,)), slot, 729, count=10), 10), (TEN, (slot,)))
+            self.assertIsNone(read(bright(table(TEN, (slot,)), slot, 729, count=10), 10))
             self.assertIsNone(read(move(table(TEN, (slot,)), slot, 14, up=True, count=10), 10))
         frame = table(TEN)
         x = SLOT_X(10, 3)
@@ -116,7 +105,7 @@ class LayoutTests(unittest.TestCase):
         # 拒绝时写明第几张和偏差，供维护者核对。
         self.assertRegex(recog.unread_reason(shifted(24)[0], 10), r'^第 1 张：.+，最近的牌角横向相差 \+24 像素$')
         self.assertRegex(recog.unread_reason(shifted(0, 4.)[0], 10), r'^第 \d+ 张：.+相差 \+2\d 像素$')
-        # 其他张数的牌位有实机依据，停止说明不写偏差。
+        # 其他张数的停止说明不写偏差。
         frame, _ = shifted(24, cards=NINE)
         self.assertRegex(recog.unread_reason(frame, 9), '^第 1 张：')
         self.assertNotIn('像素', recog.unread_reason(frame, 9))
@@ -165,24 +154,25 @@ class CountTests(unittest.TestCase):
         self.assertEqual(HAND_TEXTS, {'8/8': 8, '9/9': 9, '10/10': 10, '11/11': 11})
         self.assertIs(recog.HAND_COUNTS, rules.HAND_COUNTS)
         self.assertIs(activities.vine_rules, rules)
-        self.assertLessEqual({8, 9, 11}, set(rules.LIVE_HAND_COUNTS))
+        self.assertEqual(rules.LIVE_HAND_COUNTS, tuple(range(1, 12)))
 
     def test_only_the_whole_text_counts(self):
         state, _ = step(table(TEN), play(4), size='10/10')
         self.assertEqual((state['page'], state['hand_size'], state['cards'], state['click']),
                          ('hand', 10, TEN, (recog.card_center_x(10, 4), 965)))
         for text in ('1/10', '0/10', '7/10', '9/10', '10/11', '11/10', '10/1', '10/', '/10', '110/10', '10/100',
-                     '1O/10', '10', '', '12/12', '8/8'):
+                     '1O/10', '10', '', '7/7', '12/12', '8/8'):
             with self.subTest(text=text):
                 self.assertNotIn('click', step(table(TEN), play(4), size=text)[0])
 
-    def test_eight_is_still_only_accepted_by_its_template(self):
+    def test_eight_without_the_template_needs_text_and_layout(self):
         frame = table(EIGHT)
         real = hit_on(frame)
         def hit(name, *a, threshold=.90):
             return None if name == 'vine_size' else real(name, *a, threshold=threshold)
         self.assertEqual(step(frame, play(4))[0]['page'], 'hand')
-        self.assertNotIn('click', step(frame, play(4), size='8/8', hit=hit)[0])
+        self.assertNotIn('click', step(frame, play(4), hit=hit)[0])
+        self.assertEqual(step(frame, play(4), size='8/8', hit=hit)[0].get('cards'), EIGHT)
 
     def test_count_and_layout_must_agree(self):
         for cards, text in ((TEN, '9/9'), (TEN, '11/11'), (NINE, '10/10'), (ELEVEN, '10/10')):

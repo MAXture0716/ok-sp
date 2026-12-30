@@ -1,6 +1,7 @@
 """单帧观察的公共数据、OCR 文字框归一化和进度值解析。只依赖标准库。"""
 from dataclasses import dataclass
 import re
+from typing import NamedTuple
 from unicodedata import normalize
 
 ROAM, TRAIN, ESTATE = '城中漫游', '历练', '城市地产'
@@ -56,3 +57,18 @@ def parse_ratio(text):
         n, total = map(int, match.groups())
         if 0 <= n <= total and total:
             return n, total
+
+
+class Balance(NamedTuple):
+    amount: int
+    cap: int
+
+    def __str__(self):
+        return f'{self.amount}/{self.cap}'
+
+
+def parse_balance(text, digits=3):
+    """余额和上限两边都要读全。上限是整十数，使用补给后余额可能超过上限。"""
+    match = re.fullmatch(rf'([0-9]{{1,{digits}}})/([1-9][0-9]0)', text.strip())
+    if match:
+        return Balance(int(match[1]), int(match[2]))

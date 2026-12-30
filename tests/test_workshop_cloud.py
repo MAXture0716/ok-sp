@@ -25,6 +25,17 @@ class CloudTests(TestCase):
         self.addCleanup(self.folder.cleanup)
         self.client = Client(folder=self.folder.name)
 
+    @skipUnless(find_spec('requests'), '需要 requests')
+    def test_versions_only_treats_missing_or_gone_as_taken_down(self):
+        with TemporaryDirectory() as folder, patch('requests.request') as send:
+            client = Client(folder=folder)
+            response = send.return_value.__enter__.return_value
+            for status in (404, 410):
+                response.status_code = status
+                self.assertEqual(client.versions(18), ())
+            response.status_code = 503
+            self.assertRaises(ValueError, client.versions, 18)
+
     def test_listing(self):
         with patch.object(self.client, 'request', return_value={'items': [record(), {}, record(slug='aux')]}):
             (work,), user = self.client.listing()

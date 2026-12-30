@@ -3,6 +3,7 @@
 TITLE_OCR_THRESHOLD = 0.8
 TITLE_ENTRY_CENTER = (960, 660)
 TITLE_LOAD_TIMEOUT = 120.0
+YOUNG_PROCESS = 120  # 进程启动不到这么多秒时，认不出的画面按加载处理
 TITLE_BUTTON_TEXT = ('公告', '设置', '登出', '退出', '修复', '注销')
 
 
@@ -28,6 +29,7 @@ def title_screen(frame, task):
                          ('menu_anchor', (250, 255, 475, 355)),
                          ('menu_label', (490, 568, 632, 644)),
                          ('hud_tab', (1780, 1008, 1895, 1069)),
+                         ('hud_tab', (1780, 966, 1895, 1027)),
                          ('obtained', (874, 182, 1046, 284)),
                          ('close_text', (814, 932, 1106, 1030))):
             spec = Feature('sp_auto_' + key, tuple(value / size for value, size in
@@ -68,6 +70,52 @@ def title_screen(frame, task):
     if right_edge >= 2 and diagnostics >= 1 and (title >= 1 or right_edge >= 3):
         return 'title', boxes
     return 'other', boxes
+
+
+def global_title_target(boxes):
+    """按简中标题和侧栏识别。区服栏只核对布局，不匹配区服名称。"""
+    labels = set()
+    logo = None
+    server_labels = 0
+    prompts = []
+    for b in boxes:
+        raw_name = getattr(b, 'name', None)
+        if not isinstance(raw_name, str):
+            continue
+        name = ''.join(raw_name.split())
+        if not name:
+            continue
+        x, y = b.x + b.width / 2, b.y + b.height / 2
+        if name.upper() == 'CLICKTOSTART':
+            prompts.append(b)
+        elif 1800 < x < 1910 and 210 < y < 620 and name in ('公告', '设置', '登出', '修复'):
+            labels.add(name)
+        elif (860 < x < 1060 and 850 < y < 920 and 0 < b.width <= 360 and 0 < b.height <= 50):
+            server_labels += 1
+        elif 820 < x < 1100 and 400 < y < 560 and name in ('白银之城', '日银之城'):
+            if logo is not None:
+                return None, None
+            logo = b
+        elif b.x < 1650 and b.x + b.width > 270 and b.y < 975 and b.y + b.height > 140:
+            return None, None
+    if server_labels > 1 or len(labels) != 4 or logo is None:
+        return None, None
+    # 标题特效下大字「白」会被读成「日」。仅在区服栏和开始提示同时可见时接受，不能据此唤醒。
+    if ''.join(logo.name.split()) == '日银之城' and not (
+        360 <= logo.width <= 500 and 90 <= logo.height <= 170 and server_labels == 1 and prompts
+    ):
+        return None, None
+    if prompts:
+        # 区服条在提示下方；国内标题判定会把它当弹窗，独立检查提示范围。
+        if len(prompts) != 1:
+            return None, None
+        b = prompts[0]
+        if (float(getattr(b, 'confidence', None) or 0) >= .9 and b.x >= 640 and b.x + b.width <= 1280
+                and 580 < b.y and b.y + b.height < 840 and b.width >= 100 and b.height >= 12):
+            return 'confirm', (round(b.x + b.width / 2), round(b.y + b.height / 2))
+        return None, None
+    # 提示未出现时，仍需看到唯一的区服栏，避免把加载过程当作可唤醒的标题。
+    return ('wake', TITLE_ENTRY_CENTER) if server_labels else (None, None)
 
 
 def title_entry_snapshot(frame, task):

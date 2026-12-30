@@ -1,5 +1,6 @@
 """地产协助：用一个小状态机代替游戏走完整流程，再单独核对几条读画面的规则。不启动游戏，不发真实输入。"""
 from contextlib import ExitStack
+from dataclasses import replace
 from functools import cache
 import json
 from pathlib import Path
@@ -7,20 +8,22 @@ import sys
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 try:
     import numpy as np
     from src.daily_flow.actions import ActionGateway
     from src.daily_flow.contracts import ModuleResult, ModuleStatus
     from src.daily_flow.failure import note_cause
-    from src.daily_flow.journal import ActionJournal, _ACTION_CHECK
-    from src.daily_flow.modules import estate_assist as assist, estate_assist_ui as ui, gift_ui
+    from src.daily_flow.frame_gate import FrameGate, read_frame
+    from src.daily_flow.journal import ARCHIVE_DIR_NAME, ActionJournal, _ACTION_CHECK
+    from src.daily_flow import estate_runner, page_run
+    from src.daily_flow.modules import estate, estate_assist as assist, estate_assist_ui as ui, gift_ui
     from src.daily_flow.orchestrator import DailyOrchestrator
     from src.daily_flow.report import DailyReport
     from src.daily_flow.window_retry import INTERRUPTIONS, blocked, hard_stop
-    from src.estate import CITY, ESTATE, HOME, MENU, UNKNOWN
-    from src.estate_run import INCOME_STATE, REJECT
+    from src.estate import CITY, ESTATE, HOME, MENU, UNKNOWN, View
+    from src.estate_run import ESC, INCOME, INCOME_STATE, REJECT
     from tests.test_daily_flow_estate import load_task
 except ModuleNotFoundError as error:
     if error.name not in ('numpy', 'cv2'):
@@ -64,6 +67,7 @@ class Game:
         self.done, self.back, self.shown = done, (), 0.     # 哪几行完成了等着领；协助报告上的几行，什么时候弹出来的
         self.again, self.one_key = again, one_key   # 点「一键协助」以后到哪一页；那个按钮上的字
         self.trouble = None                     # (什么时候, 异常)，只出一次
+        self.shoot = None                       # 要试真的取帧时，从这里取画面
         self.late, self.tries = None, []        # (哪个点击, 第几次, 点击途中的哪一刻, 变化)；开始过的点击，没按下去的也算
         self.row, self.team = None, []
         self.clicks, self.escapes, self.sent = [], 0, []
@@ -221,6 +225,7 @@ class Fakes(unittest.TestCase):
         self.journal = ActionJournal(Path(folder.name) / 'daily.json', Path(folder.name) / 'estate.txt')
         self.own = self.journal.for_module('estate_assist')     # 协助的记录单独放，只锁自己
         self.info = {}
+        self.logs = []
         INTERRUPTIONS.clear()
         self.addCleanup(INTERRUPTIONS.clear)
 
@@ -248,7 +253,7 @@ class Fakes(unittest.TestCase):
             game.now += seconds
         native = self.native(game)
         task = NS(config={assist.ENABLED: True} if config is None else config, sleep=sleep, info_set=self.info.__setitem__,
-                  check_exit_policy=lambda: None,
+                  log_info=self.logs.append, check_exit_policy=lambda: None,
                   executor=NS(interaction=NS(foreground_input=lambda: native), method=NS(hwnd_window=native.hwnd_window)))
         return task, native, NS(assert_valid=lambda: None), ActionGateway(task, self.own)
 
@@ -259,9 +264,10 @@ class Fakes(unittest.TestCase):
             if game.trouble and game.trouble[0]():
                 (_, signal), game.trouble = game.trouble, None
                 raise signal()
-            return game.picture()
+            return game.shoot(run.gate, run.task, run.native, run.guard) if game.shoot else game.picture()
         patches = ExitStack()
-        for owner, names in ((assist, dict(monotonic=lambda: game.now, check_key_runtime=lambda task: None)),
+        for owner, names in ((assist, dict(monotonic=lambda: game.now)),
+                             (page_run, dict(check_key_runtime=lambda task: None)),
                              (assist.EstateAssistRun, dict(frame=frame)), (ui, dict(read=game.read)), (gift_ui, dict(read=game.read))):
             for name, stub in names.items():
                 patches.enter_context(patch.object(owner, name, stub))
@@ -293,6 +299,39 @@ class Fakes(unittest.TestCase):
 
 @unittest.skipIf(assist is None, '需要 NumPy 与 OpenCV')
 class DispatchTests(Fakes):
+    def test_loading_then_slow_city_confirmation_is_not_lost(self):
+        game = Game('召回', '召回')
+        game.page = 'estate'
+        task, native, lease, gateway = self.fakes(game)
+        run = assist.EstateAssistRun(task, native, lease, gateway)
+        loading = True
+
+        def place(frame):
+            nonlocal loading
+            if game.page == 'city':
+                game.now += 3
+                if loading:
+                    loading = False
+                    return None
+            return game.read_estate(task, frame, .75)[0].page
+
+        with self.patched(game), patch.object(run, 'place', place):
+            self.assertEqual(run.leave(), HOME)
+        self.assertEqual(game.escapes, 3)
+
+    def test_stuck_estate_reports_page_and_does_not_restart_escape_budget(self):
+        game = Game('召回', '召回')
+        original = game.esc
+        def stuck(guard):
+            if game.page != 'estate':
+                return original(guard)
+            guard()
+            game.escapes += 1
+        game.esc = stuck
+        result = self.play(game)
+        self.assertIn('最后确认：' + ESTATE, result.note)
+        self.assertEqual(game.escapes, 6)  # 打开主菜单一次，返回最多五次
+
     def test_everything_busy_ends_without_opening_the_overview(self):
         game = Game('召回', '召回')
         self.check(self.play(game), ModuleStatus.SKIPPED_NO_WORK, f'{NONE}；{NO_PLACE}')
@@ -350,12 +389,21 @@ class DispatchTests(Fakes):
         self.assertEqual(self.info['协助派遣'], '派人去了滨河公园；「仲夏夜宴会厅」没有站满人，没有派出')
 
     def test_a_state_that_is_not_known_is_left_alone(self):
-        for button, timed in (('领取', False), ('', False), ('协助', True), ('召回', False)):  # 别的字、没读到字、前后矛盾
+        for button, timed in (('领取', False), ('', False), ('协助', True), ('召回', False),
+                              ('￥协助', False), ('协助$', False)):  # 别的字、没读到字、前后矛盾、价格符号
             with self.subTest(button, timed=timed):
                 game = Game(button, '协助', total=3)
                 game.rows[0].timed = timed
                 self.check(self.play(game), ModuleStatus.PARTIAL,
                            f'{NONE}；协助派遣：派人去了仲夏夜宴会厅；「滨河公园」的状态没认出来，没有动', 1, 1)
+
+    def test_currency_symbol_row_buttons_never_open_pick_page(self):
+        for button in ('￥协助', '协助$'):
+            with self.subTest(button=button):
+                game = Game(button, '召回')
+                self.check(self.play(game), ModuleStatus.PARTIAL,
+                           f'{NONE}；协助派遣：没有空着的地产；「滨河公园」的状态没认出来，没有动', 0, 0)
+                self.assertNotIn('open', game.clicks)
 
     def test_nothing_is_sent_when_it_could_cost_something(self):
         for price in (('50', 1560, 900), ('消耗', 1500, 989)):      # 按钮上方，或就在按钮上
@@ -460,6 +508,67 @@ class ClaimTests(Fakes):
                 self.assertEqual(self.info, {'协助领取': claimed, '协助派遣': '没有空着的协助位'})
                 self.assertEqual(game.clicks, ['city', 'estate', 'claim', 'again', 'icon'])
                 self.assertEqual(([row.team for row in game.rows], game.sent), (teams, []))
+
+    def test_single_character_assist_claims_and_repeats_without_uncertain_lock(self):
+        for bg in (46, (40, 55, 70)):
+            with self.subTest(bg=bg):
+                game = Game('召回', '召回', done=(0,))
+                game.blank = np.full((1080, 1920, 3), bg, np.uint8)
+                game.rows[0].team = [50]
+                claimed = '已领取滨河公园，原来的人接着去了'
+                self.check(self.play(game), ModuleStatus.COMPLETED, f'协助领取：{claimed}；{NO_PLACE}', 2, 2)
+                self.assertEqual(game.clicks, ['city', 'estate', 'claim', 'again', 'icon'])
+                self.assertEqual(game.rows[0].team, [50])
+
+    def test_repeat_can_land_directly_on_a_full_overview(self):
+        game = Game('召回', '召回', '召回', total=3, done=(0, 1), again='overview')
+        result = self.play(game)
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 2))
+        self.assertEqual(game.clicks, ['city', 'estate', 'claim', 'again'])
+
+    def test_repeat_return_matches_overview_or_settled_estate(self):
+        run = assist.EstateAssistRun(NS(log_info=self.logs.append), None, None, None)
+        report = [NS(name=ESTATES[0])]
+        run.wait = Mock(side_effect=[report, report, True, ui.OVERVIEW, None])
+        run.submit = lambda *args: args[-1]()
+        run.claim()
+        back = run.wait.call_args_list[-2].args[0]
+        frame = object()
+        for page in (ui.OVERVIEW, ESTATE, ui.REPORT, ui.PICK, CITY, MENU, HOME, None):
+            for state in (ui.FREE, ui.FULL, ui.CLAIMABLE, ui.UNKNOWN):
+                with self.subTest(page=page, state=state), patch.object(ui, 'entrance', return_value=state):
+                    run.place = lambda _: page
+                    original = run.at(ui.OVERVIEW)(frame) or run.settled(frame) and ESTATE
+                    self.assertEqual(back(frame) or None, original or None)
+
+    def test_three_repeats_require_all_original_teams_and_diagnose_mismatch(self):
+        for swap in (None, [7, 8]):
+            with self.subTest(swap=swap):
+                game = Game('召回', '召回', '召回', total=3, done=(1, 0, 2), again='overview', swap=swap)
+                game.report = lambda: [(row, 165*i) for i, row in enumerate(game.back)]  # 三行同时出现
+                self.logs.clear()
+                result = self.play(game)
+                logs = self.logs
+                self.assertTrue(logs)
+                self.assertIn('一键协助核验 +0.0秒', logs[0])
+                self.assertTrue(any('看到协助总览' in line for line in logs))
+                self.assertEqual(game.clicks.count('again'), 1)
+                if swap:
+                    self.assertIs(result.status, ModuleStatus.UNCERTAIN)
+                    self.assertEqual(self.kept()[0], 'assist_again')
+                    self.assertIn('总览 3/3', logs[-1])
+                    self.assertIn('奖励和头像均吻合 2 处', logs[-1])
+                    self.assertIn('报告第3处奖励吻合、头像不符', logs[-1])
+                else:
+                    self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 2))
+                    self.assertIn('已连续确认原队伍计时', logs[-1])
+
+    def test_full_overview_alone_does_not_confirm_repeat(self):
+        game = Game('召回', '召回', '召回', total=3, done=(0, 1), again='overview', swap=[7, 8])
+        result = self.play(game)
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.UNCERTAIN, 1))
+        self.assertEqual(game.clicks, ['city', 'estate', 'claim', 'again'])
+        self.assertEqual(self.kept()[0], 'assist_again')
 
     def test_after_claiming_the_estate_that_is_still_free_gets_people(self):
         game = Game('召回', '协助', done=(0,))
@@ -670,6 +779,275 @@ class DailyTests(Fakes):
         self.assertIs(self.result(report).status, ModuleStatus.FAILED)
 
 
+class Town(Game if assist else object):
+    """两项都是真的时用的游戏：地产页带完整读数，记下依次到过哪些页面。"""
+
+    def __init__(self, *buttons, view='ready', **more):
+        self.pages, self.view = [], view
+        self.missing = 0                        # 停在地产页时，接下来几次看画面认不出来
+        super().__init__(*buttons, **more)
+
+    @property
+    def page(self):
+        return self.pages[-1]
+
+    @page.setter
+    def page(self, value):
+        self.pages.append(value)
+
+    def read_estate(self, task, frame, threshold):
+        if self.missing and self.page == 'estate':
+            self.missing -= 1
+            return NS(page=UNKNOWN), [], []
+        view, boxes, logs = super().read_estate(task, frame, threshold)
+        if view.page == ESTATE:
+            view = reading(self.view)
+            boxes = [NS(name=INCOME, center=lambda: (360, 112))]
+        else:
+            view = View(view.page)
+        return view, boxes, logs
+
+    def press(self, action):
+        """城市地产那一项的输入。"""
+        if action == ESC:
+            self.esc(lambda: None)
+        elif action == INCOME:
+            assert self.page == 'estate' and self.view == 'ready', '不该领取'
+            self.view = 'paid'
+        else:
+            self.click(action, (400, 588) if action == CITY else (522, 588))
+
+
+def reading(name):
+    """地产页的读数：可领、刚领完、冷却中、里程碑没读到。"""
+    ready = View(ESTATE, (33, 0), (1, 0), (90, 40), True, None, (10, 30), 1, False, False)
+    return {'ready': ready,
+            'paid': replace(ready, amount=(0, 0), balance=(123, 40), available=False, cooldown=299),
+            'cooling': replace(ready, amount=(0, 0), available=False, cooldown=150),
+            'vague': replace(ready, amount=(0, 0), available=False, cooldown=150, milestone_ready=None)}[name]
+
+
+THERE = ['world', 'menu', 'city', 'estate']
+HOMEWARD = ['city', 'menu', 'world']
+
+
+@unittest.skipIf(assist is None, '需要 NumPy 与 OpenCV')
+class HandoverTests(Fakes):
+    """城市地产和地产协助都是真的，由总调度挨着跑：只进一次、只退一次。"""
+
+    def daily(self, game, order=('estate', 'estate_assist', 'mail'), on=('estate', 'estate_assist', 'mail'), after=None, limit=0):
+        """按 order 的先后跑一轮，返回报告。after 在第一项做完时调用，用来换掉画面。"""
+        native = self.native(game)
+        task, _ = load_task()
+        native.confirmed = lambda action: setattr(native, 'pending', None)
+        native.pending = None
+
+        def send(action, _boxes):
+            native.pending = action if action == INCOME else None
+            game.press(action)
+        native.send = send
+        task.executor.interaction = NS(foreground_input=lambda: native, estate_input=lambda: native)
+        task.executor.method = NS(hwnd_window=native.hwnd_window)
+        task.info_set, task.check_exit_policy = self.info.__setitem__, lambda: None
+        task.wait_window_ready = lambda *_: True
+        task.sleep = lambda seconds: setattr(game, 'now', game.now + seconds)
+        task.recover_daily = self.recover = Mock(return_value=None)
+        task.config.update({'自动执行授权': True, assist.ENABLED: True, '城市地产': True, '邮件': True, '总超时（秒）': limit})
+        self.mail, self.options = [], {}
+        modules = [module for module in task.build_modules() if module.module_id in on]
+        for module in modules:
+            module.order = order.index(module.module_id)
+            if module.module_id == 'mail':
+                module.run = lambda *_, **__: self.mail.append(game.page) or ModuleResult(
+                    'mail', ModuleStatus.COMPLETED, '邮件', returned_home=True)
+                continue
+
+            def run(*args, real=module.run, name=module.module_id, **options):
+                self.options[name] = options
+                result = real(*args, **options)
+                if after and name == order[0]:
+                    after()
+                return result
+            module.run = run
+
+        def reader(_task, driver):
+            gate = FrameGate()
+
+            def next_image():
+                driver.check()
+                game.now += .1
+                if game.shoot:
+                    game.shoot(gate, _task, driver, driver.check)
+                next_image.frame, next_image.result = game.blank, game.read_estate(None, None, .75)
+                return next_image.result
+            return next_image
+        clock = lambda: game.now
+        with (self.patched(game), patch.object(estate.EstateModule, '_next_image', staticmethod(reader)),
+              patch.object(estate, 'monotonic', clock), patch.object(estate_runner, 'monotonic', clock)):
+            return DailyOrchestrator(task, modules, ActionGateway(task, self.journal), config=task.config, clock=clock).run()
+
+    def statuses(self, report):
+        return [module.status for module in report.modules]
+
+    def test_income_then_assist_enters_and_leaves_once(self):
+        for view in ('ready', 'cooling'):
+            with self.subTest(view):
+                game = Town('召回', '协助', view=view)
+                report = self.daily(game)
+                self.assertEqual(game.pages, THERE + ['overview', 'pick', 'overview', 'estate'] + HOMEWARD)
+                self.assertEqual(self.statuses(report), [
+                    ModuleStatus.COMPLETED if view == 'ready' else ModuleStatus.SKIPPED_COOLDOWN,
+                    ModuleStatus.COMPLETED, ModuleStatus.COMPLETED])
+                self.assertEqual((game.sent, self.mail), ([('仲夏夜宴会厅', [0, 1])], ['world']))
+                self.assertEqual((report.overall_status, report.returned_home), ('completed', True))
+                self.assertFalse(self.recover.called)
+
+    def test_assist_then_income_enters_and_leaves_once(self):
+        """玩家把先后换过来也一样。"""
+        for buttons, between in ((('召回', '召回'), []), (('召回', '协助'), ['overview', 'pick', 'overview', 'estate'])):
+            with self.subTest(buttons):
+                game = Town(*buttons)
+                report = self.daily(game, ('estate_assist', 'estate', 'mail'))
+                self.assertEqual(game.pages, THERE + between + HOMEWARD)
+                self.assertEqual((game.view, self.mail, report.overall_status), ('paid', ['world'], 'completed'))
+
+    def test_alone_or_apart_each_goes_home_by_itself(self):
+        for order, on, trips in ((('estate', 'mail', 'estate_assist'), None, 2), (('estate_assist', 'mail', 'estate'), None, 2),
+                                 (('estate', 'mail'), None, 1), (('estate_assist', 'mail'), None, 1),
+                                 (('estate',), None, 1), (('estate_assist',), None, 1)):
+            with self.subTest(order):
+                game = Town('召回', '召回')
+                report = self.daily(game, order, on or order)
+                self.assertEqual(game.pages, ['world'] + (THERE[1:] + HOMEWARD)*trips)
+                self.assertEqual((set(map(str, self.options.values())), report.returned_home), ({'{}'}, True))
+
+    def test_incomplete_income_goes_home_first(self):
+        game = Town('召回', '召回', view='vague')
+        report = self.daily(game)
+        self.assertEqual(game.pages, ['world'] + (THERE[1:] + HOMEWARD)*2)
+        self.assertEqual(self.statuses(report)[:2], [ModuleStatus.UNCONFIRMED, ModuleStatus.SKIPPED_NO_WORK])
+        self.assertNotIn('start_page', self.options['estate_assist'])
+
+    def test_assist_that_left_something_goes_home_first(self):
+        game = Town('召回', '看不清', total=3)
+        report = self.daily(game, ('estate_assist', 'estate', 'mail'))
+        self.assertIs(report.modules[0].status, ModuleStatus.PARTIAL)
+        self.assertEqual(game.pages.count('world'), 3)
+        self.assertNotIn('start_page', self.options['estate'])
+
+    def test_locked_assist_is_not_waited_for(self):
+        self.play(Game('召回', '协助', start='swallowed'))     # 留下一笔没核清的派遣
+        self.assertTrue(self.own.has_pending())
+        game = Town('召回', '召回')
+        report = self.daily(game)
+        self.assertEqual(game.pages, THERE + HOMEWARD)
+        self.assertIs(report.modules[1].status, ModuleStatus.SKIPPED_PENDING)
+        self.assertEqual(self.options, {'estate': {}})
+
+    def test_the_second_looks_again_and_walks_when_it_is_elsewhere(self):
+        for order in (('estate', 'estate_assist', 'mail'), ('estate_assist', 'estate', 'mail')):
+            with self.subTest(order):
+                game = Town('召回', '召回')
+                report = self.daily(game, order, after=lambda: setattr(game, 'page', 'world'))
+                self.assertEqual(game.pages, THERE + ['world'] + THERE[1:] + HOMEWARD)
+                self.assertEqual((self.options[order[1]], report.overall_status), ({'start_page': ESTATE}, 'completed'))
+
+    def test_the_assist_walks_again_when_the_page_is_not_recognised(self):
+        game = Town('召回', '召回')
+        report = self.daily(game, after=lambda: setattr(game, 'missing', 30))
+        self.assertEqual(game.pages, THERE + HOMEWARD + THERE[1:] + HOMEWARD)
+        self.assertEqual((game.missing, report.overall_status), (0, 'completed'))
+
+    def test_autofile_preserves_completed_shared_page_and_fresh_handover_guards(self):
+        self.journal.auto_file = True
+        game = Town('召回', '召回')
+        report = self.daily(game)
+        self.assertEqual(game.pages, THERE + HOMEWARD)
+        self.assertEqual(self.options['estate_assist'], {'start_page': ESTATE})
+        self.assertEqual(report.overall_status, 'completed')
+
+        game = Town('召回', '召回', view='vague')
+        report = self.daily(game)
+        self.assertIn(ModuleStatus.UNCONFIRMED, self.statuses(report))
+        self.assertNotIn('start_page', self.options['estate_assist'])
+
+        game = Town('召回', '召回')
+        report = self.daily(game, after=lambda: setattr(game, 'page', 'world'))
+        self.assertEqual(game.pages, THERE + ['world'] + THERE[1:] + HOMEWARD)
+        self.assertEqual(report.overall_status, 'completed')
+
+        self.play(Game('召回', '协助', start='swallowed'))
+        # 上轮有效旧记录可留档，但它在交接决策时仍是锁，不得跳过独立进页与新证据。
+        original = self.own.path.read_bytes()
+        self.assertTrue(self.own.has_pending())
+        game = Town('召回', '召回')
+        report = self.daily(game)
+        self.assertEqual(game.pages, ['world'] + (THERE[1:] + HOMEWARD)*2)
+        self.assertIs(report.modules[1].status, ModuleStatus.SKIPPED_NO_WORK)
+        self.assertEqual(self.options, {'estate': {}, 'estate_assist': {}})
+        self.assertFalse(self.own.path.exists())
+        folder = self.own.path.parent / ARCHIVE_DIR_NAME
+        result, = folder.glob('*.result.json')
+        archived = json.loads(result.read_text(encoding='utf8'))
+        self.assertEqual(archived['status'], '已归档，结果未核对')
+        self.assertEqual((folder / archived['archived_file']).read_bytes(), original)
+
+    def test_autofile_current_uncertain_income_never_hands_over_or_repeats(self):
+        self.journal.auto_file = True
+        game = Town('召回', '召回')
+        sent = []
+        original = game.press
+
+        def lost(action):
+            sent.append(action)
+            original(action)
+            if action == INCOME:
+                game.view = 'ready'  # 模拟提交未生效或迟到，不能确认冷却。
+        game.press = lost
+        report = self.daily(game)
+        self.assertEqual(sent.count(INCOME), 1)
+        self.assertEqual(game.pages, THERE)
+        self.assertIs(report.modules[0].status, ModuleStatus.UNCERTAIN)
+        self.assertEqual(self.statuses(report)[1:], [ModuleStatus.PENDING]*2)
+        self.assertNotIn('estate_assist', self.options)
+        self.assertTrue(report.pending)
+
+    def test_a_gap_right_after_the_handover_confirms_the_page_again(self):
+        """交接后第二眼没取到画面：恢复后重新用两张新画面确认。还在地产页就接着做，已经换了页就重新走进去。"""
+        for order, buttons, between in ((('estate', 'estate_assist', 'mail'), ('召回', '协助'), ['overview', 'pick', 'overview', 'estate']),
+                                        (('estate_assist', 'estate', 'mail'), ('召回', '召回'), [])):
+            for left in (False, True):
+                with self.subTest(order[0], left=left):
+                    game, seen = Town(*buttons), []
+
+                    def shoot(gate, task, native, guard):
+                        def capture():
+                            if left and seen == ['交接', '画面', '停顿', '画面']:
+                                game.page = 'world'     # 恢复后第一张还是地产页，下一张已经不是
+                            lost = seen == ['交接', '画面']
+                            if seen:
+                                seen.append('停顿' if lost else '画面')
+                            if lost:
+                                return None
+                            game.now += .1
+                            task.executor._last_frame_time = game.now
+                            return game.picture().copy()
+                        native.size = 1920, 1080
+                        return read_frame(gate, task, native, guard, capture=capture)
+
+                    game.shoot = shoot
+                    report = self.daily(game, order, after=lambda: seen.append('交接'))
+                    self.assertEqual(game.pages, THERE + (['world'] + THERE[1:] if left else []) + between + HOMEWARD)
+                    self.assertEqual((report.overall_status, self.mail, seen[2]), ('completed', ['world'], '停顿'))
+
+    def test_out_of_time_between_the_two_sends_nothing_more(self):
+        game = Town('召回', '召回')
+        report = self.daily(game, after=lambda: setattr(game, 'now', game.now + 1000), limit=900)
+        self.assertEqual((game.pages, self.mail), (THERE, []))
+        self.assertEqual(self.statuses(report)[1:], [ModuleStatus.PENDING]*2)
+        self.assertEqual((report.overall_status, report.returned_home), ('timed_out', False))
+
+
 @unittest.skipIf(assist is None, '需要 NumPy 与 OpenCV')
 class ReadingTests(unittest.TestCase):
     def read(self, function, *words, frame=None):
@@ -744,6 +1122,91 @@ class ReadingTests(unittest.TestCase):
         self.assertFalse(ui.alike(one, ui._cut(frame, 300, 100)))
         for pair in ((100, 200), (200, 100), (200, 200)):   # 200 那里没有人
             self.assertFalse(ui.alike(*(ui._cut(frame, x, 100) for x in pair)))
+
+    def test_nfkc_two_digit_counts_optional_colon_and_guards(self):
+        for words, state in (
+            ((('１／２', 1826, 207),), ui.FREE),
+            ((('10/12', 1826, 207),), ui.FREE),
+            ((('１０／１２', 1826, 207),), ui.FREE),
+            ((('10/10', 1826, 207),), ui.FULL),
+            ((('0/10', 1826, 207),), ui.FREE),
+            ((('0/0', 1826, 207),), ui.UNKNOWN),
+            ((('100/200', 1826, 207),), ui.UNKNOWN),
+            ((('12/10', 1826, 207),), ui.UNKNOWN),
+        ):
+            with self.subTest(badge=words):
+                self.assertEqual(self.read(ui.entrance, *words), state)
+        for limit_words, expected in (
+            ((('协助上限：10/12', 1740, 150),), ui.Count(10, 12)),
+            ((('已达到协助上限：１０／１０', 1740, 150),), ui.Count(10, 10)),
+            ((('协助上限10/12', 1740, 150),), ui.Count(10, 12)),
+            ((('10/12', 1820, 150), ('协助上限：', 1680, 150)), ui.Count(10, 12)),
+            ((('协助上限:0/0', 1740, 150),), None),
+            ((('协助上限:12/10', 1740, 150),), None),
+            ((('协助上限:100/10', 1740, 150),), None),
+            ((('协助上限:1/2消耗50', 1740, 150),), None),
+        ):
+            with self.subTest(limit=limit_words):
+                view = self.read(ui.overview, ('协助总览', 158, 78), *limit_words, ('滨河公园', 388, 232), ('协助', 1697, 320))
+                self.assertEqual(view and view.count, expected)
+
+    def test_page_split_reversed_icon_and_overview_row_redlines(self):
+        for words, expected in (
+            ((('协助', 130, 78), ('总览', 180, 78)), ui.OVERVIEW),
+            ((('总览', 180, 78), ('协助', 130, 78)), ui.OVERVIEW),
+            ((('|协助总览', 158, 78),), ui.OVERVIEW),
+            ((('协助', 920, 242), ('报告', 980, 242)), ui.REPORT),
+            ((('◎协助报告', 958, 242),), ui.REPORT),
+            ((('协助总览说明', 158, 78),), None),
+            ((('协助报告', 920, 242), ('详情', 1010, 242)), None),
+        ):
+            with self.subTest(page=words):
+                self.assertEqual(self.read(ui.page, *words), expected)
+        base = (('协助总览', 158, 78), ('协助上限:1/2', 1740, 150), ('滨河公园', 388, 248))
+        # 全角/带图标计时 + 16px 行漂移容差 + 按钮已知竖线噪点
+        ok_row = self.read(ui.overview, *base, ('|召回', 1697, 336), ('⏰０３：５９：５９', 1698, 272)).rows[0]
+        self.assertEqual(ok_row.state, ui.RUNNING)
+        for bar_btn in ('|协助', '丨协助', '｜协助'):
+            self.assertEqual(self.read(ui.overview, *base, (bar_btn, 1697, 320)).rows[0].state, ui.FREE)
+        for bad_time in ('11:99:99', '123:00:00'):
+            row = self.read(ui.overview, *base, ('召回', 1697, 320), (bad_time, 1698, 256)).rows[0]
+            self.assertEqual(row.state, ui.UNKNOWN)
+        for bad_btn in ('取消协助', '付费协助', '协助中', '50协助', '领取', '￥协助', '¥协助', '协助$', '$协助', '€协助'):
+            row = self.read(ui.overview, *base, (bad_btn, 1697, 320)).rows[0]
+            self.assertEqual(row.state, ui.UNKNOWN)
+        for bad_start in ('￥开始协助', '开始协助$'):
+            self.assertIsNone(self.read(ui.team, ('角色列表', 152, 58), (bad_start, 1623, 989)))
+        # 消费红线：支持拆框但不放松价格文字
+        self.assertTrue(self.read(ui.again, ('一键', 1180, 992), ('协助', 1240, 992)))
+        self.assertFalse(self.read(ui.again, ('50一键协助', 1214, 992)))
+        self.assertTrue(self.read(ui.free_of_charge, ('开始', 1580, 989), ('协助', 1660, 989)))
+        self.assertFalse(self.read(ui.free_of_charge, ('消耗开始协助', 1623, 989)))
+        self.assertFalse(self.read(ui.free_of_charge, ('开始协助', 1623, 989), ('50', 1560, 900)))
+
+    def test_report_single_portrait_zero_char_guard_formatted_numbers_and_bgra(self):
+        title, name = ('协助报告', 958, 242), ('滨河公园', 601, 307)
+        # 1) 单人协助（左槽或右槽仅 1 个头像）可识别，且 4 通道 BGRA 不崩溃
+        for slot_x in (1089, 1209):
+            with self.subTest(slot_x=slot_x):
+                frame = np.full((1080, 1920, 4), 20, np.uint8)
+                frame[290:325, 557:690, :3] = 255
+                frame[351-38:351+38, slot_x-38:slot_x+38, :3] = picture(slot_x)
+                rows = self.read(ui.report, title, name, ('2,000', 663, 330), ('x2000', 663, 330),
+                                 ('×2000', 663, 330), ('２，０００', 663, 330), frame=frame)
+                self.assertEqual(([r.name for r in rows], len(rows[0].faces)), (['滨河公园'], 1))
+        # 2) 0 人纯色亮底（含彩色纯色底）不能误判为有头像；总览彩色空槽无头像；空队 same_team((), ()) 为 False
+        for blank_color in (200, (180, 200, 220)):
+            bright_blank = np.full((1080, 1920, 3), blank_color, np.uint8)
+            self.assertEqual(self.read(ui.report, title, name, frame=bright_blank), ())
+        colored_empty = np.full((1080, 1920, 3), (40, 55, 70), np.uint8)
+        ov = self.read(ui.overview, ('协助总览', 158, 78), ('协助上限:1/2', 1740, 150),
+                       ('滨河公园', 388, 232), ('召回', 1697, 320), ('11:59:59', 1698, 256), frame=colored_empty)
+        self.assertEqual(ov.rows[0].faces, ())
+        self.assertFalse(ui.same_team((), ()))
+        # 3) 单人队与双人队不能混配
+        cut = lambda seed: picture(seed)[20:56, 20:56]
+        self.assertFalse(ui.same_team((cut(1),), (cut(1), cut(2))))
+        self.assertFalse(ui.same_team((cut(1), cut(2)), (cut(1),)))
 
 
 if __name__ == '__main__':

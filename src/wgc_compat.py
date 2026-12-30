@@ -1,5 +1,30 @@
 """兼容 OK 3.0.26 将 WGC 可用性误绑到无边框功能版本的判断。"""
+import logging
 import sys
+
+MIN_BUILD = 19041
+TOO_OLD_LABEL = '系统太旧，请更新'
+
+
+def windows_build():
+    """读取 OK 的 Windows 内部版本号；非 Windows 或未读取到时返回 None。"""
+    try:
+        from ok.util import win32_window
+        build = getattr(win32_window, 'WINDOWS_BUILD_NUMBER', None)
+    except Exception:
+        return None
+    if isinstance(build, int) and not isinstance(build, bool) and build > 0:
+        return build
+    return None
+
+
+def too_old_reason(build=None):
+    """系统低于 WGC 最低要求时返回提示语，否则返回空字符串。"""
+    if build is None:
+        build = windows_build()
+    if isinstance(build, int) and not isinstance(build, bool) and 0 < build < MIN_BUILD:
+        return f'需要 Windows 10 2004（{MIN_BUILD}）或更新的版本，现在是 {build}'
+    return ''
 
 
 def _probe():
@@ -16,7 +41,13 @@ def install():
     build = win32_window.WINDOWS_BUILD_NUMBER
     # 当前捕获实现使用的光标控制属性从 19041 起存在。
     # 20348 起的系统保留上游判断；更早的系统仍不启用此适配。
-    if not 19041 <= build < 20348:
+    if reason := too_old_reason(build):
+        if getattr(win32_window, '_oksp_wgc_too_old_logged', None) != build:
+            win32_window._oksp_wgc_too_old_logged = build
+            logger = getattr(win32_window, 'logger', None) or logging.getLogger('ok')
+            logger.warning(f'WGC 截图不可用（Windows build {build}）：{reason}')
+        return
+    if not MIN_BUILD <= build < 20348:
         return
     original = win32_window.windows_graphics_available
     if getattr(original, '_oksp_win10_wgc', False) is True:

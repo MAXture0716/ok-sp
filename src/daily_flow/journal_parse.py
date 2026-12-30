@@ -44,6 +44,7 @@ _OPERATIONS = {
                       ('weekly_reward', '告别与焚毁', 'weekly_claim_confirm')},
     'hotel': {('hotel_reward', 'result', '单倍领取'), ('hotel_reward', 'result', '双倍领取')},
     'hotel_perks': {('activate', '会员特权', '激活')},
+    'hotel_refresh': {('refresh', kind + '选择', '刷新') for kind in ('催化剂', '礼宾卡', '纪念品')},
     'riding': {('riding_reward', 'result', 'riding_claim')},
     'street': {('street_reward', 'result', 'street_claim')},
     'vine': {('vine_reward', 'result', 'vine_claim')},
@@ -62,9 +63,15 @@ def record_kind(record):
         return COFFEE
     module, action = record['module_id'], record['action_id']
     page, target = record['expected_page'], record['target_key']
+    if (module == 'exploration' and page == 'prism_ready' and target == 'left'
+            and action.startswith('grip-') and action[5:]):
+        return module
     if module in _CLAIMS and re.fullmatch(module + r'-[1-9]\d{0,4}', action) and (page, target) in _CLAIMS[module]:
         return module
     if (action, page, target) in _OPERATIONS.get(module, ()):
+        return module
+    if (module == 'exploration' and page == 'lockbox' and target in ('w', 's', 'a', 'd')
+            and action.startswith('dial-') and action[5:]):
         return module
     if module == 'exploration' and action.startswith('open-') and action[5:] and page == 'world' and target.strip():
         return module

@@ -4,8 +4,9 @@
 「客房寻珍」和几种「提示」对齐：左右居中，上下在正中偏上 1 像素。"""
 from time import monotonic
 
+from src.daily_flow import reconnect
 from src.daily_flow.key_runtime import check_key_runtime
-from src.daily_flow.modules.bounty_ui import find, read
+from src.daily_flow.ocr import find, read
 from src.resolution import BASE, normalize_frame, supported_size
 
 TITLE_AREA, TEXT_AREA = (445, 302, 600, 350), (290, 501, 1630, 551)
@@ -20,14 +21,14 @@ class _Changed(Exception):
     """按下前画面已经变了，这一下不点。"""
 
 
-def dialog_buttons(frame):
-    """两个按钮的底色都对。直接看原始画面，不缩放。
+def dialog_buttons(frame, row=ROW):
+    """两个按钮的底色都对。直接看原始画面，不缩放。row 是按钮那一行的高度，弹窗里多放奖励时会低一些。
 
     实测：黑底最亮 26，光标停在上面时变成约 41；金底上有一道光来回走，最暗时 172。"""
     k = frame.shape[0] / BASE[1]
 
     def spot(x):
-        return frame[round((ROW-4)*k):round((ROW+4)*k), round((x-4)*k):round((x+4)*k), :3].max(axis=2)
+        return frame[round((row-4)*k):round((row+4)*k), round((x-4)*k):round((x+4)*k), :3].max(axis=2)
     return all(spot(x).max() < 90 for x in DARK) and all(spot(x).min() > 130 for x in GOLD)
 
 
@@ -49,9 +50,11 @@ def _same(point, other):
 
 
 def _driver(task):
-    """任务正在用的键鼠，都登记在这里。只读画面、只往后台发消息时没有；正在走路、出招或点别的东西（busy）时不能用。"""
+    """任务正在用的键鼠，都登记在这里。只读画面、旧版后台战斗时没有；正在走路、出招或点别的东西（busy）时不能用。"""
     drivers = [driver for driver in task.executor.method.hwnd_window.visible_monitors
-               if hasattr(driver, 'click_client') and not getattr(driver, 'is_background', False)]
+               if hasattr(driver, 'click_client') and (not getattr(driver, 'is_background', False)
+                                                       or getattr(driver, 'sync_cursor', False) is True
+                                                       or getattr(driver, 'window_pos', False) is True)]
     return drivers[0] if drivers and not any(driver.busy for driver in drivers) else None
 
 
@@ -61,6 +64,8 @@ def next_frame(task, capture):
     连续两张都认出来、光标停到「取消」上以后再看一张还是它，才按下。任务正按着键或点到一半时，弹窗的画面原样交给它，
     由它照自己的规则松开或作罢，之后取的下一张再点。"""
     frame = capture()
+    if reconnect.waiting():
+        return frame
     point = cancel_button(frame, task)
     driver = point and _driver(task)
     if not driver:

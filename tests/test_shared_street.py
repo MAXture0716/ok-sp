@@ -93,6 +93,21 @@ class SharedStreetTests(sim.Records):
         self.assertEqual(self.run_hunt.claimed, [20])
         self.assertFalse(self.pending.has_pending())
 
+    def test_changed_cap_cannot_confirm_the_exact_price(self):
+        self.street.silent, self.street.trips, self.street.cap = True, 117, 350
+        original = self.street.on_claim
+
+        def change(point):
+            original(point)
+            self.street.cap = 300
+
+        self.street.on_claim = change
+        with self.assertRaisesRegex(RuntimeError, '不重试'):
+            self.claim()
+        self.assertEqual((self.street.trips, self.budget.spent), (97, 0))
+        self.assertTrue(self.pending.has_pending())
+        self.assertTrue(self.budget.pending)
+
     def test_refused_charge_confirmation_keeps_both_records(self):
         with patch.object(self.budget, 'confirm_charge', return_value=False), self.assertRaisesRegex(RuntimeError, '不重试'):
             self.claim()

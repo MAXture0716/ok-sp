@@ -32,6 +32,7 @@ from src.daily_flow.journal import (
     DEFAULT_PENDING_PATH,
     LEGACY_ESTATE_PENDING_PATH,
 )
+from src.daily_flow import roam_topup
 from src.daily_flow.report import DailyReport
 from src.daily_flow.resume_budget import (
     SHARED_BUDGET_ENABLED_KEY, SHARED_BUDGET_LIMIT_KEYS, BudgetSnapshot, snapshot_shared_budget,
@@ -42,12 +43,12 @@ from src.daily_flow.window_retry import INTERRUPTIONS
 DIGEST_OPTION_KEYS = (
     '自动历练', '历练目标', '日常筹备', '潜质探索', '行装整顿', '手法积累', '重案回顾',
     '领取倍率', '本轮精力预算（0仅单场）', '预留精力（0不预留）', '体力药上限（每次运行，0不用）',
-    '保存执行报告', '总超时（秒）',
+    '保存执行报告', '总超时（秒）', roam_topup.ENABLED_KEY, roam_topup.WOLF, roam_topup.HOTEL,
 )
 
 # 主任务消费授权与跨任务共享预算白名单键（对齐 gift_plan / training_run / #435 reward_budget）
 SPENDING_DIGEST_OPTION_KEYS = (
-    '允许消耗精力领奖',
+    '允许消耗精力领奖', roam_topup.IDLE, roam_topup.ENERGY,
     '每日送礼', '每天送几个人', '每人送几件', '礼物不够就去买', '先买哪种',
     '古董币至少留多少', '最多花多少古董币', '只送给这些人', '不送这些人', '不喜欢的也送',
     '跨任务共享预算', '共享精力上限', '共享精力预留', '共享空闲行程上限', '共享空闲行程预留',
@@ -170,10 +171,15 @@ def training_plan_digest_options(config: Mapping | None) -> dict[str, object]:
     if not isinstance(config, Mapping):
         return {}
     from src.daily_flow import consumption_plan as plan
+    options: dict[str, object] = {}
+    if config.get(plan.AUTO) is True and config.get(plan.GOAL) is True:
+        options.update({plan.GOAL: True, plan.ONLY: config.get(plan.ONLY) is True})
+    # 只开足迹补满时也要核对手选清单，但不启用日常历练的培养选项。
+    if roam_topup.ENERGY in roam_topup.allowed(config):
+        config = {**config, plan.AUTO: True}
     if not plan.new_plan_active(config):
-        return {}
-    mode = config.get(plan.TRAIN_MODE_KEY)
-    options: dict[str, object] = {plan.TRAIN_MODE_KEY: mode}
+        return options
+    options[plan.TRAIN_MODE_KEY] = config.get(plan.TRAIN_MODE_KEY)
     entries = plan.training_count_entries_from_config(config)
     if entries is None:
         options[plan.TRAIN_COUNT_PLAN_KEY] = str(config.get(plan.TRAIN_COUNT_PLAN_KEY, ''))
@@ -260,6 +266,9 @@ def plan_order_and_digest(
     keys = (*DIGEST_OPTION_KEYS, *SPENDING_DIGEST_OPTION_KEYS) if include_spending_keys else DIGEST_OPTION_KEYS
     options: dict[str, object] = {}
     for key in keys:
+        # 旧设置补入默认值后，关闭补满的断点仍可沿用。
+        if key in roam_topup.DEFAULTS and not roam_topup.enabled(config):
+            continue
         if key not in config:
             continue
         ok, safe_val = _safe_digest_value(config.get(key))
@@ -317,9 +326,9 @@ def _snapshot_report(report: DailyReport, extra_modules: Iterable[ModuleResult] 
     """
     existing_ids = {m.module_id for m in report.modules}
     sanitized: list[ModuleResult] = []
-    for mod in (*extra_modules, *report.modules):
-        if mod in extra_modules and mod.module_id in existing_ids:
-            continue
+    # 构建时跳过的项会原样插回报告。只过滤补充项，不能把报告里的同一结果一起过滤掉。
+    missing = (m for m in extra_modules if m.module_id not in existing_ids)
+    for mod in (*missing, *report.modules):
         status = mod.status
         if status is ModuleStatus.SKIPPED_PENDING:
             status = ModuleStatus.UNCERTAIN
@@ -342,6 +351,7 @@ def _snapshot_report(report: DailyReport, extra_modules: Iterable[ModuleResult] 
         returned_home=report.returned_home,
         returned_menu=report.returned_menu,
         pending=report.pending,
+        initial_locks=report.initial_locks,
         notes=[],
         locks=safe_locks,
     )
@@ -590,6 +600,12 @@ def create_recorder_for_task(
             legacy_path=folder / LEGACY_ESTATE_PENDING_PATH.name,
         )
 
+    def _extra_modules():
+        yield from getattr(task, '_build_skips', ())
+        # 模块还没有结果时也保留本轮选好的目标。已有结果时由快照优先取结果。
+        for module in getattr(task, '_planned_modules', ()):
+            yield ModuleResult(module.module_id, ModuleStatus.PENDING, module.title)
+
     return RuntimeCheckpointRecorder(
         active_store,
         order,
@@ -599,7 +615,7 @@ def create_recorder_for_task(
         budget_supplier=lambda: getattr(task, 'shared_budget', None),
         budget_config=config,
         journal_supplier=_resolve_journal,
-        extra_modules_supplier=lambda: getattr(task, '_build_skips', ()),
+        extra_modules_supplier=_extra_modules,
         on_error=_warn,
         persist=persist,
     )

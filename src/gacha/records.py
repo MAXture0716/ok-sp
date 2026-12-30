@@ -5,12 +5,13 @@
 没读全的卡池另放在 partial 里，接不上的分段留着。读全后只清掉核对过的组。
 """
 import json
-import os
+import os  # 兼容既有测试 patch('src.gacha.records.os.replace')
 import re
 import time
 from functools import wraps
 from pathlib import Path
 
+from src.atomic_io import atomic_write_json
 from src.gacha import GachaError
 
 FOLDER = Path(__file__).resolve().parents[2]/'configs'/'gacha'
@@ -110,15 +111,9 @@ class Store:
     def _write(self, uid, pulls, partial):
         """先写临时文件再换名，写到一半断电也不会损坏原来的。"""
         path = self._path(uid)
-        temporary = path.with_suffix('.saving')
         data = {'uid': uid, 'savedAt': int(time.time()*1000), 'pulls': pulls}
-        text = json.dumps(data | {'partial': partial} if partial else data, ensure_ascii=False, separators=(',', ':'))
-        self.folder.mkdir(parents=True, exist_ok=True)
-        with open(temporary, 'w', encoding='utf-8') as file:
-            file.write(text)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, path)
+        payload = data | {'partial': partial} if partial else data
+        atomic_write_json(path, payload, ensure_ascii=False, separators=(',', ':'), suffix='.saving', fsync=True)
 
     @unnamed('kept')
     def delete(self, uid):

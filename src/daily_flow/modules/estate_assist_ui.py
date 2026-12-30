@@ -4,8 +4,9 @@
 from dataclasses import dataclass, field
 import re
 from typing import Any
+from unicodedata import normalize
 
-from src.daily_flow.modules.gift_ui import find, read
+from src.daily_flow.modules.gift_ui import read
 
 CLAIMABLE, FREE, RUNNING, FULL, UNKNOWN = '可领', '空闲', '进行中', '已满', '未知'
 OVERVIEW, PICK = '协助总览', '角色列表'      # 左上角的页名
@@ -75,9 +76,46 @@ class Team:
     faces: tuple = field(default=(), compare=False, repr=False)
 
 
+_TITLE_EDGE_RE = re.compile(r'^[^0-9A-Za-z\u4e00-\u4e27\u4e29-\u9fff]+|[^0-9A-Za-z\u4e00-\u4e27\u4e29-\u9fff]+$')
+_BUTTON_BARS = '|丨｜'
+_COUNT_RE = re.compile(r'[xX×+]?\d[\d,]*', re.ASCII)
+_ROW_TIME_RE = re.compile(r'(?<![0-9:])[0-9]{1,2}:[0-5][0-9]:[0-5][0-9](?![0-9:])', re.ASCII)
+
+
+def _norm(text):
+    return ''.join(normalize('NFKC', text).split())
+
+
+def _read(frame, task, area):
+    return [(norm, point) for text, point in read(frame, task, area) if (norm := _norm(text))]
+
+
+def _join_x(items):
+    return ''.join(text for text, _ in sorted(items, key=lambda item: item[1][0]))
+
+
+def _lines(items, gap=14):
+    lines = []
+    for text, (x, y) in sorted(items, key=lambda item: (item[1][1], item[1][0])):
+        if lines and abs(y - lines[-1][0]) <= gap:
+            lines[-1][1].append((x, text))
+        else:
+            lines.append([y, [(x, text)]])
+    return [''.join(text for _, text in sorted(words)) for _, words in lines]
+
+
 def _cut(frame, x, y):
     """头像或奖励正中的一小块。派出后「协助开始」的动画会盖到头像边上，取大了就对不准。"""
     return frame[y-18:y+18, x-18:x+18, :3].copy()
+
+
+def _textured(patch):
+    return patch.std(axis=(0, 1)).max() > 10
+
+
+def _portrait(frame, x, y):
+    patch = _cut(frame, x, y)
+    return patch if patch.max() > 170 and _textured(patch) else None
 
 
 def alike(one, other):
@@ -87,20 +125,20 @@ def alike(one, other):
 
 
 def same_team(one, other):
-    return len(one) == len(other) and all(map(alike, one, other))
+    return bool(one) and len(one) == len(other) and all(map(alike, one, other))
 
 
 def page(frame, task):
     """协助总览、选人页或协助报告，其他画面为 None。协助总览的页名上方还有一行「城市地产」。"""
     for area, names in ((TITLE_AREA, (OVERVIEW, PICK)), (REPORT_AREA, (REPORT,))):
-        texts = [text for text, _ in read(frame, task, area)]
+        texts = {_TITLE_EDGE_RE.sub('', line) for line in _lines(_read(frame, task, area))}
         if name := next((name for name in names if name in texts), None):
             return name
     return None
 
 
 def _count(frame, task, area, label):
-    m = re.search(label + r'(\d)/(\d)$', ''.join(text for text, _ in read(frame, task, area)))
+    m = re.search(label + r'([0-9]{1,2})/([0-9]{1,2})$', _join_x(_read(frame, task, area)))
     return Count(int(m[1]), int(m[2])) if m else None
 
 
@@ -111,7 +149,7 @@ def badge(frame, task):
 
 def finished(frame, task):
     """协助图标左边有没有写「协助完成，可领取奖励」。平时那里只有地图。"""
-    return any('协助完成' in text for text, _ in read(frame, task, HINT_AREA))
+    return any('协助完成' in line for line in _lines(_read(frame, task, HINT_AREA)))
 
 
 def entrance(frame, task):
@@ -119,55 +157,58 @@ def entrance(frame, task):
     if finished(frame, task):
         return CLAIMABLE
     count = badge(frame, task)
-    if count is None or count.busy > count.total:
+    if count is None or count.total <= 0 or count.busy > count.total:
         return UNKNOWN
     return FREE if count.busy < count.total else FULL
 
 
 def overview(frame, task):
     """协助总览的次数和每一行。停在别的页签时没有次数，和没读全一样为 None。"""
-    count = _count(frame, task, LIMIT_AREA, '协助上限[：:]') if page(frame, task) == OVERVIEW else None
-    if count is None:
+    count = _count(frame, task, LIMIT_AREA, '协助上限[：:]?') if page(frame, task) == OVERVIEW else None
+    if count is None or count.total <= 0 or count.busy > count.total:
         return None
-    names, buttons, rows = read(frame, task, NAMES_AREA), read(frame, task, BUTTONS_AREA), []
+    names, buttons, rows = _read(frame, task, NAMES_AREA), _read(frame, task, BUTTONS_AREA), []
     for i in range(ROWS):
         down = round(ROW_STEP*i)
-        at = lambda texts, y: ''.join(text for text, point in texts if abs(point[1] - y - down) < 12)
+        at = lambda texts, y: _join_x(item for item in texts if abs(item[1][1] - y - down) < 20)
         if name := at(names, NAME_Y):
-            rows.append(Row(name, at(buttons, BUTTON_Y), bool(re.fullmatch(r'\d+:\d\d:\d\d', at(buttons, TIME_Y))),
-                            (BUTTON_X, BUTTON_Y + down), _cut(frame, ROW_REWARD[0], ROW_REWARD[1] + down),
-                            tuple(_cut(frame, x, y + down) for x, y in ROW_FACES)))
+            faces = tuple(patch for x, y in ROW_FACES if _textured(patch := _cut(frame, x, y + down)))
+            rows.append(Row(name, at(buttons, BUTTON_Y).strip(_BUTTON_BARS),
+                            bool(_ROW_TIME_RE.search(at(buttons, TIME_Y))),
+                            (BUTTON_X, BUTTON_Y + down), _cut(frame, ROW_REWARD[0], ROW_REWARD[1] + down), faces))
     return Overview(count, tuple(rows)) if rows else None
 
 
 def running(view, done):
-    """协助报告里的这两个人是不是又在同一处地产计时。同一个地名在两页上可能读得不一样，用第一件奖励认地产。"""
+    """协助报告里的这些人是不是又在同一处地产计时。同一个地名在两页上可能读得不一样，用第一件奖励认地产。"""
     return any(row.state == RUNNING and alike(row.reward, done.reward) and same_team(row.faces, done.faces)
                for row in view.rows)
 
 
 def report(frame, task):
-    """协助报告的每一行。后面地图上的地名会暗暗地透出来，奖励的数量也在这一列，所以只认亮着的、旁边有两个头像的名字。"""
+    """协助报告的每一行。后面地图上的地名会暗暗地透出来，奖励的数量也在这一列，所以只认亮着的、旁边至少有一个头像的名字。"""
     if page(frame, task) != REPORT:
         return ()
-    lit, rows = lambda x, y: _cut(frame, x, y).max() > 170, []
-    for name, (x, y) in read(frame, task, DONE_AREA):
-        faces = [(left, y + down) for left, down in DONE_FACES]
-        if not name.isdigit() and all(lit(*point) for point in ((x, y), *faces)):
-            rows.append(Done(name, _cut(frame, DONE_REWARD[0], y + DONE_REWARD[1]), tuple(_cut(frame, *point) for point in faces)))
+    rows = []
+    for name, (x, y) in _read(frame, task, DONE_AREA):
+        if _COUNT_RE.fullmatch(name) or _cut(frame, x, y).max() <= 170:
+            continue
+        faces = tuple(patch for left, down in DONE_FACES if (patch := _portrait(frame, left, y + down)) is not None)
+        if faces:
+            rows.append(Done(name, _cut(frame, DONE_REWARD[0], y + DONE_REWARD[1]), faces))
     return tuple(rows)
 
 
 def again(frame, task):
     """「一键协助」按钮上只有这四个字。多出来的字可能是价格，不点。"""
-    return [text for text, _ in read(frame, task, AGAIN_AREA)] == ['一键协助']
+    return _join_x(_read(frame, task, AGAIN_AREA)) == '一键协助'
 
 
 def cards(frame, task):
     """看得全的角色卡，照游戏的顺序，有额外收益的提到前面。说明看不懂的不算。"""
     bonus, plain = [], []
     for y in range(CARD_Y, CARD_Y + CARD_DY*CARD_ROWS, CARD_DY):
-        for text, point in sorted(read(frame, task, (235, y+NOTE_Y-25, 1310, y+NOTE_Y+25)), key=lambda item: item[1]):
+        for text, point in sorted(_read(frame, task, (235, y+NOTE_Y-25, 1310, y+NOTE_Y+25)), key=lambda item: item[1]):
             if '收益' in text:
                 (plain if '没有' in text else bonus).append((CARD_X + CARD_DX*round((point[0]-CARD_X)/CARD_DX), y))
     return tuple(bonus + plain)
@@ -180,7 +221,11 @@ def _taken(frame, x, y):
 
 def team(frame, task):
     """选人页右边的协助小队。不在选人页时为 None。"""
-    if page(frame, task) != PICK or find(frame, task, START_AREA, '开始协助') is None:
+    if page(frame, task) != PICK:
+        return None
+    buttons = _read(frame, task, START_AREA)
+    if (_join_x(buttons).strip(_BUTTON_BARS) != '开始协助'
+            and sum(text.strip(_BUTTON_BARS) == '开始协助' for text, _ in buttons) != 1):
         return None
     return Team(sum(_taken(frame, *slot) for slot in SLOTS), bool(frame[966:1012, 1440:1520, 2].mean() > 150),
                 _cut(frame, *REWARD), tuple(_cut(frame, *slot) for slot in SLOTS))
@@ -188,4 +233,4 @@ def team(frame, task):
 
 def free_of_charge(frame, task):
     """按钮上只有「开始协助」，它和奖励之间也没有别的字。多出来的字可能是价格，不点。"""
-    return [text for text, _ in read(frame, task, START_AREA)] == ['开始协助'] and not read(frame, task, PRICE_AREA)
+    return _join_x(_read(frame, task, START_AREA)) == '开始协助' and not _read(frame, task, PRICE_AREA)

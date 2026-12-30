@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 try:
     import numpy as np
@@ -18,6 +18,17 @@ from src.tasks import ScreenReadTask as module
 
 @unittest.skipIf(np is None, '需要 NumPy')
 class ScreenReadPrivacyTests(unittest.TestCase):
+    def test_unmasked_frame_is_neither_read_nor_shown(self):
+        task = Mock(config={'最低置信度（%）': 60, '同时预览截图': True})
+        task.next_frame.return_value = np.full((720, 1280, 3), 40, np.uint8)
+        task.ocr.return_value = []
+        og = Mock(config={'blur_area': lambda w, h: []}, global_config=None)
+        with patch.object(module, 'og', og):
+            module.ScreenReadTask.run(task)
+        task.ocr.assert_not_called()
+        og.my_app.ready.emit.assert_not_called()
+        task.log_error.assert_not_called()  # 框架会附上当前帧
+
     def test_ocr_and_preview_receive_blurred_frame(self):
         # 合成 1920x1080 帧，UID 区域填满高亮标记；原始帧不得被改写。
         frame = np.full((1080, 1920, 3), 40, np.uint8)
@@ -60,6 +71,16 @@ class ScreenReadPrivacyTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, '需要 NumPy')
 class PreviewTaskPrivacyTests(unittest.TestCase):
+    def test_unmasked_frame_is_neither_saved_nor_shown(self):
+        task = Mock(config={'保存到截图目录': True})
+        task.next_frame.return_value = np.full((720, 1280, 3), 40, np.uint8)
+        og = Mock(config={}, global_config=None)
+        with patch.object(preview_module, 'og', og):
+            preview_module.PreviewTask.run(task)
+        task.screenshot.assert_not_called()
+        og.my_app.ready.emit.assert_not_called()
+        task.log_error.assert_not_called()
+
     def test_preview_receives_blurred_frame(self):
         frame = np.full((1080, 1920, 3), 40, np.uint8)
         uid = (30, 1045, 240, 1078)

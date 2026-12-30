@@ -1,5 +1,6 @@
 """进程内的单一窗口租约，供任务输入、切换与待核记录归档共用。"""
-from threading import Lock
+from contextlib import ExitStack
+from threading import Lock, get_ident
 
 
 class LeaseBusy(RuntimeError):
@@ -12,12 +13,15 @@ class WindowLeaseManager:
     def __init__(self):
         self._lock = Lock()
         self._owner = None
+        self._thread = None
+        self._cleanup = ExitStack()
 
     def acquire(self) -> 'WindowLease':
         if not self._lock.acquire(blocking=False):
             raise LeaseBusy('已有任务正在操作游戏窗口，本次未执行。')
         owner = object()
         self._owner = owner
+        self._thread = get_ident()
         return WindowLease(self, owner)
 
     @property
@@ -25,10 +29,21 @@ class WindowLeaseManager:
         """是否有任务正在操作游戏窗口。只读，供界面和切换保护判断。"""
         return self._lock.locked()
 
+    def before_release(self, callback) -> bool:
+        """只给当前线程持有的租约注册收尾操作，执行时窗口仍独占。"""
+        if self._thread != get_ident():
+            return False
+        self._cleanup.callback(callback)
+        return True
+
     def _release(self, owner) -> None:
         if self._owner is owner:
-            self._owner = None
-            self._lock.release()
+            self._thread = None
+            try:
+                self._cleanup.close()
+            finally:
+                self._owner = None
+                self._lock.release()
 
 
 class WindowLease:

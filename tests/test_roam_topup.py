@@ -1,297 +1,436 @@
-"""城中漫游智能补足迹离线测试（#377）。"""
-from dataclasses import replace
-from types import SimpleNamespace
+"""一键日常补足迹的离线回放。"""
+import json
+from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
-from src.daily_flow.daily_plan import TIERS, Candidate, Snapshot
-from src.daily_flow.roam_topup import (
-    TopupStep,
-    advise_topup,
-    make_extras_runner,
-    run_topup_loop,
-)
-
-ALL_FREE = {'claim', 'gift', 'estate', 'mail', 'extra_bounty', 'extra_street'}
-SAFE_FREE_CONFIGS = {
-    'extra_street': {'领取次数': 0},
-    'gift': {'礼物不够就去买': False},
-}
+from src.daily import DONE, TODO, Item
+from src.daily_flow import daily_checkpoint_runtime, daily_presets, extras, reward_budget, roam_topup as top
+from src.daily_flow.contracts import ModuleResult, ModuleStatus
+from src.daily_flow.failure import Kind
+from src.daily_flow.modules import energy_refill, roam_list, training_run as training
+from src.daily_flow.report import DailyReport
+from src.daily_flow.roam_runner import Topup
+from src.daily_flow.roam_topup import ENERGY, HOTEL, IDLE, WOLF
+from src.daily_flow.window_retry import INTERRUPTIONS
 
 
-class RoamTopupTests(unittest.TestCase):
-    def test_80_points_two_free_tasks_stops_immediately_after_first_reaches_100(self):
-        """验收样例：80 点时有两个可做免费任务，第一项核验后已到 100，不再为补分执行第二项，只领礼盒。"""
-        c1 = Candidate('task:bounty', 20, 'extra_bounty')
-        c2 = Candidate('task:street', 20, 'extra_street')
-        s0 = Snapshot('2026-12-26', 80, (c1, c2), frozenset(), frozenset({20, 40, 60, 80}))
-        s1_claimable = Snapshot(
-            '2026-12-26', 80,
-            (Candidate('row:悬赏完成', 20, 'claim', claimable=True), c2),
-            frozenset(), frozenset({20, 40, 60, 80}),
-        )
-        s2_reached = Snapshot('2026-12-26', 100, (c2,), frozenset({100}), frozenset({20, 40, 60, 80}))
-        s3_done = Snapshot('2026-12-26', 100, (c2,), frozenset(), TIERS)
+def row(name, value, state=TODO):
+    return Item(name, value, '前往', state, '任务')
 
-        # 只读试算先验证不执行任何操作（按 daily_order.EXTRAS 默认顺序，自动刷狼人在自动悬赏之前）
-        dry = run_topup_loop(lambda: s0, registered=ALL_FREE, authorized=ALL_FREE, enabled=ALL_FREE,
-                             task_configs=SAFE_FREE_CONFIGS, dry_run=True)
-        self.assertEqual(dry.outcome, 'dry_run')
-        self.assertEqual(dry.executed_tasks, ())
-        self.assertEqual(dry.suggested_order, ('task:street',))
 
-        # 逐步执行 + 每步重读核验
-        timeline = [s0]
-        ran = []
+W = row('揭发并击败敌人1次', '0/1 · 足迹 +40')
+H = row('通关1次希尔伯特旅馆', '0/1 · 足迹 +80')
+I = row('累计消耗10点空闲行程', '0/10 · 足迹 +30')
+E = row('累计消耗150点精力', '60/150 · 足迹 +60')
 
-        def run_task(step):
-            ran.append(step.key)
-            timeline.append(s1_claimable)
-            return True, False, '狼人完成'
 
-        def run_claim(step):
-            if step.key == 'row:悬赏完成':
-                timeline.append(s2_reached)
-            elif step.key == 'gift:100':
-                timeline.append(s3_done)
-            return True, False
+class TopupTests(unittest.TestCase):
+    def setUp(self):
+        INTERRUPTIONS.clear()
+        self.addCleanup(INTERRUPTIONS.clear)
+        self.config = {**top.DEFAULTS, top.ENABLED_KEY: True, '城中漫游/足迹': True,
+                       training.TARGET: '日常筹备', '日常筹备': '实战锻炼',
+                       training.ALLOW: True, training.RATE: training.SINGLE,
+                       training.RESERVE: 30, energy_refill.LIMIT: 4}
+        self.calls, self.locked, self.saved = [], set(), []
+        self.started = set()
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹'))
+        self.gateway = NS(journal=NS(for_module=lambda k: NS(has_pending=lambda: k in self.locked)))
+        self.home = self.enterContext(patch.object(extras, 'go_home'))
+        self.daily = NS(config=self.config, _started_extras=self.started, check_runtime=lambda: None,
+                        check_exit_policy=lambda: None, shared_budget=None, info_set=lambda *a: None,
+                        executor=NS(onetime_tasks=[]), topup_training=self.train, claim_again=self.claim)
+        self.mode = ''
+        for key in (WOLF, HOTEL, IDLE):
+            def run(task, key=key):
+                self.calls.append(key)
+                self.settings = task.config
+                if self.mode == '异常':
+                    raise RuntimeError()
+                if self.mode == '手动':
+                    INTERRUPTIONS.hard_stop = 'F10'
+                reason = '抓到 0 个' if key == WOLF and self.mode == '没人' else '已完成'
+                if self.mode == '行程不足':
+                    reason = '已核验领取 0/1，消耗 0 点空闲行程；剩余 10/300，已点击「退出」'
+                task.outcome = NS(kind=Kind.FINISHED, pending=self.mode == '待核验', quiet=True, reason=reason)
+            task = type(extras.TASKS[top.LABELS[key]], (), dict(run=run, check_exit_policy=lambda t: None))()
+            task.config = {'抓几个就停': 7, '领取次数': 6, '刷取次数': 3, '自动领取宝箱奖励': True, '自动点会员特权': True,
+                           '消耗模式': '全部', '部分领取次数': 8, '其他设置': '保留'}
+            self.daily.executor.onetime_tasks.append(task)
+            self.saved.append(task)
 
-        report = run_topup_loop(
-            lambda: timeline[-1],
-            registered=ALL_FREE,
-            authorized=ALL_FREE,
-            enabled=ALL_FREE,
-            task_configs=SAFE_FREE_CONFIGS,
-            run_claim=run_claim,
-            run_task=run_task,
-            dry_run=False,
-        )
-        self.assertEqual(report.outcome, 'completed')
-        self.assertEqual(ran, ['task:street'])  # 绝不执行第二个免费任务 task:bounty
-        self.assertEqual(report.executed_tasks, ('自动刷狼人',))
-        self.assertEqual(report.claimed_rows, ('row:悬赏完成',))
-        self.assertEqual(report.claimed_tiers, (100,))
-        self.assertEqual((report.start_points, report.end_points, report.remaining_deficit), (80, 100, 0))
-        self.assertIn('80 → 100', report.summary())
+    def train(self, settings, report):
+        self.calls.append(ENERGY)
+        self.settings = settings
+        return ''
 
-    def test_already_100_with_unclaimed_gift_only_claims_gift(self):
-        """已满 100 但礼盒未领时，只领礼盒，不额外补做任何任务。"""
-        extra = Candidate('task:bounty', 20, 'extra_bounty')
-        s0 = Snapshot('2026-12-26', 100, (extra,), frozenset({100, 80}), frozenset({20, 40, 60}))
-        s1 = Snapshot('2026-12-26', 100, (extra,), frozenset({80}), frozenset({20, 40, 60, 100}))
-        s2 = Snapshot('2026-12-26', 100, (extra,), frozenset(), TIERS)
-        state = [s0]
-        tasks_called = []
+    def claim(self, config, report, *, topup, roam_only):
+        self.assertTrue(roam_only)
+        self.calls.append('领')
+        page = next(self.pages, None)
+        self.assertIsNotNone(page, f'多执行了一次：{self.calls}')
+        total, rows = page
+        topup.total = total
+        topup.steps = {step.key: step for item in rows if (step := top.step(item))}
 
-        def run_claim(step):
-            if step.key == 'gift:100':
-                state.append(s1)
-            elif step.key == 'gift:80':
-                state.append(s2)
-            return True, False
+    def play(self, total, rows, *pages):
+        def saved():
+            return json.dumps([self.config, *(t.config for t in self.saved)], ensure_ascii=False).encode()
+        before = saved()
+        self.pages = iter(pages)
+        runner = Topup(self.daily, self.config, self.gateway)
+        if total is not None:
+            with patch.object(roam_list, 'scan', return_value=rows):
+                runner.inspect(total, None)
+        runner.run(self.report)
+        self.assertEqual(saved(), before)
+        return self.report.notes[-1] if self.report.notes else ''
 
-        report = run_topup_loop(
-            lambda: state[-1],
-            registered=ALL_FREE,
-            authorized=ALL_FREE,
-            enabled=ALL_FREE,
-            run_claim=run_claim,
-            run_task=lambda step: (tasks_called.append(step), (True, False, ''))[1],
-            dry_run=False,
-        )
-        self.assertEqual(report.outcome, 'completed')
-        self.assertEqual(tasks_called, [])
-        self.assertEqual(report.claimed_tiers, (100, 80))
+    def test_catch_and_stop_at_100(self):
+        line = self.play(80, [W, H], (120, [H]))
+        self.assertEqual(self.calls, [WOLF, '领'])
+        self.assertEqual((self.settings['抓几个就停'], self.settings['领取次数']), (1, 0))
+        self.assertIn('80 → 120，抓了一个狼人', line)
 
-    def test_spending_disabled_by_default_and_respects_budget_callback_and_scheduled_queue(self):
-        """消费项默认关闭且在 #374 预算接口未接入前被拦截；已排队任务不重复派发；旅馆被排除。"""
-        free_scheduled = Candidate('task:bounty', 20, 'extra_bounty')
-        paid_coffee = Candidate('task:coffee', 20, 'extra_coffee', cost=(('idle_trip', 20),))
-        hotel = Candidate('task:hotel', 20, 'extra_hotel')
-        snap = Snapshot(
-            '2026-12-26', 80, (free_scheduled, paid_coffee, hotel),
-            balances=(('idle_trip', 100),),
-        )
-        caps = ALL_FREE | {'extra_coffee', 'extra_hotel'}
+    def test_unconfirmed_roam_does_not_start_same_round_topup(self):
+        self.report.mark_unconfirmed('roam')
+        self.assertIn('足迹本轮结果未确认', self.play(80, [W]))
+        self.assertEqual(self.calls, [])
 
-        # 1. 默认 allow_spend=False，且 bounty 已在用户原计划里：不重复派发、不花资源、不拉旅馆
-        adv = advise_topup(snap, registered=caps, authorized=caps, enabled=caps, scheduled=('自动悬赏',))
-        self.assertEqual(adv.status, 'insufficient')
-        self.assertIsNone(adv.next_step)
-        reasons = dict(adv.skipped_reasons)
-        self.assertIn('已在用户原计划队列中', reasons['task:bounty'])
-        self.assertIn('默认关闭', reasons['task:coffee'])
-        self.assertIn('旅馆独立维护', reasons['task:hotel'])
+    def test_one_hotel(self):
+        self.play(50, [W, H], (130, [W]))
+        self.assertEqual(self.calls, [HOTEL, '领'])
+        self.assertEqual(self.settings['刷取次数'], 1)
+        self.assertFalse(self.settings['自动领取宝箱奖励'])
+        self.assertFalse(self.settings['自动点会员特权'])   # 会员印章跨局留着，不能替玩家花
+        self.assertEqual(self.settings['其他设置'], '保留')
 
-        # 2. allow_spend=True 但未提供 #374 budget_checker：仍然拦截消费项
-        adv_no_budget = advise_topup(snap, registered=caps, authorized=caps, enabled=caps,
-                                     scheduled=('自动悬赏',), allow_spend=True, budget_checker=None)
-        self.assertEqual(adv_no_budget.status, 'insufficient')
-        self.assertIn('#374', dict(adv_no_budget.skipped_reasons)['task:coffee'])
+    def test_no_wolf_then_hotel(self):
+        self.mode = '没人'
+        self.play(80, [H, W], (160, [W]))
+        self.assertEqual(self.calls, [WOLF, HOTEL, '领'])
 
-        # 3. 接入 #374 预算回调：拒绝时拦截，允许时才纳入建议
-        adv_denied = advise_topup(snap, registered=caps, authorized=caps, enabled=caps,
-                                  scheduled=('自动悬赏',), allow_spend=True,
-                                  budget_checker=lambda _: (False, '空闲行程预算不足'))
-        self.assertEqual(adv_denied.status, 'insufficient')
-        self.assertEqual(dict(adv_denied.skipped_reasons)['task:coffee'], '空闲行程预算不足')
+    def test_failed_wolf_returns_home_then_hotel(self):
+        def fail(task):
+            self.calls.append(WOLF)
+            task.outcome = NS(kind=Kind.PARTIAL, quiet=True, pending=False, reason='没走到目标点')
 
-        adv_ok = advise_topup(snap, registered=caps, authorized=caps, enabled=caps,
-                              scheduled=('自动悬赏',), allow_spend=True,
-                              budget_checker=lambda _: (True, '预算充足'))
-        self.assertEqual(adv_ok.status, 'recommend_paid')
-        self.assertEqual(adv_ok.next_step.key, 'task:coffee')
+        with patch.object(type(self.saved[0]), 'run', fail):
+            self.assertIn('没走到目标点', self.play(80, [W]))
+            self.assertFalse(self.report.round_stopped)
+            self.home.assert_called_with(self.daily, False)
+            self.calls.clear()
+            self.play(80, [W, H], (160, [W]))
+        self.assertEqual(self.calls, [WOLF, HOTEL, '领'])
+        self.assertFalse(self.report.round_stopped)
 
-    def test_exit_guards_unconfirmed_no_progress_unverified_claim_pending_and_takeover(self):
-        c1 = Candidate('task:bounty', 20, 'extra_bounty')
-        c2 = Candidate('task:street', 20, 'extra_street')
+    def test_both_needed_and_never_spend(self):
+        self.config[IDLE] = True
+        self.play(10, [I, H, W], (50, [I, H]), (130, [I]))
+        self.assertEqual(self.calls, [WOLF, '领', HOTEL, '领'])
 
-        # 1. 读数不清直接退出
-        bad = Snapshot('2026-12-26', 80, (c1,), known=False)
-        rep = run_topup_loop(lambda: bad, registered=ALL_FREE, authorized=ALL_FREE, enabled=ALL_FREE, dry_run=False)
-        self.assertEqual(rep.outcome, 'unconfirmed')
+    def test_one_idle_round(self):
+        self.config.update({IDLE: True, WOLF: False, HOTEL: False})
+        self.play(90, [W, H, I], (120, [H]))
+        self.assertEqual(self.calls, [IDLE, '领'])
+        self.assertEqual((self.settings['消耗模式'], self.settings['部分领取次数']), ('部分', 1))
 
-        # 2. 存在待核验锁直接退出
-        s0 = Snapshot('2026-12-26', 80, (c1,))
-        rep_p = run_topup_loop(lambda: s0, registered=ALL_FREE, authorized=ALL_FREE, enabled=ALL_FREE,
-                               pending_check=lambda: True, dry_run=False)
-        self.assertEqual(rep_p.outcome, 'uncertain')
+    def test_energy_three_rounds_and_reserve(self):
+        self.config[ENERGY] = True
+        self.play(60, [E], (120, []))
+        self.assertEqual(self.calls, [ENERGY, '领'])
+        estimate = training.estimate(self.settings, daily=True)
+        self.assertEqual((estimate.max_runs, estimate.max_energy, estimate.reserve), (3, 90, 30))
+        self.assertEqual(self.settings[energy_refill.LIMIT], 0)
 
-        # 3. 人工接管立即退出
-        rep_t = run_topup_loop(lambda: s0, registered=ALL_FREE, authorized=ALL_FREE, enabled=ALL_FREE,
-                               takeover_check=lambda: True, dry_run=False)
-        self.assertEqual(rep_t.outcome, 'stopped')
+    def test_plan_target_and_whole_double_rounds(self):
+        from src.daily_flow import consumption_plan as plan
+        self.config.update({ENERGY: True, plan.TRAIN_MODE_KEY: plan.MODE_ALL, training.RATE: training.DOUBLE,
+                            plan.TRAIN_ALL_PLAN_KEY: plan.training_all_to_config(['燃烧实验'])})
+        self.play(60, [E], (120, []))
+        self.assertEqual(training.training_options.selected(self.settings, daily=True), '燃烧实验')
+        self.assertEqual(training.estimate(self.settings, daily=True).max_runs, 2)
+        self.assertEqual(self.settings[training.BUDGET], 120)
 
-        # 4. 进度不变时不循环点击同一候选，尝试完后明确报剩余缺口退出
-        calls = []
-        s_two = Snapshot('2026-12-26', 80, (c1, c2))
-        rep_np = run_topup_loop(
-            lambda: s_two,
-            registered=ALL_FREE,
-            authorized=ALL_FREE,
-            enabled=ALL_FREE,
-            task_configs=SAFE_FREE_CONFIGS,
-            run_task=lambda step: (calls.append(step.key), (True, False, '无新进展'))[1],
-            dry_run=False,
-        )
-        self.assertEqual(calls, ['task:street', 'task:bounty'])  # 每项最多试一次，绝不循环
-        self.assertEqual(rep_np.outcome, 'partial')
-        self.assertEqual(rep_np.remaining_deficit, 20)
+    def test_topup_needs_manual_target_even_when_daily_goal_has_no_fallback(self):
+        from src.daily_flow import consumption_plan as plan
+        opts = training.training_options
+        self.config.update({ENERGY: True, opts.AUTO: True, opts.GOAL: True, opts.ONLY: True,
+                            opts.DEFAULT_GROUP: opts.CHOOSE, plan.TRAIN_MODE_KEY: plan.MODE_ALL,
+                            plan.TRAIN_COUNT_PLAN_KEY: '[]', plan.TRAIN_ALL_PLAN_KEY: '[]'})
+        self.assertTrue(plan.training_plan(self.config).ok)
+        self.assertIn('历练目标', self.play(60, [E]))
+        self.assertFalse(self.calls)
 
-        # 5. 领取后新画面未核验到账（预测分值不能当作到账）立刻停手不重试
-        claim_snap = Snapshot('2026-12-26', 80, (Candidate('row:送礼', 20, 'claim', claimable=True),))
-        claim_calls = []
-        rep_unv = run_topup_loop(
-            lambda: claim_snap,  # 画面没变
-            registered=ALL_FREE,
-            authorized=ALL_FREE,
-            enabled=ALL_FREE,
-            run_claim=lambda step: (claim_calls.append(step.key), (True, False))[1],
-            dry_run=False,
-        )
-        self.assertEqual(claim_calls, ['row:送礼'])
-        self.assertEqual(rep_unv.outcome, 'uncertain')
-        self.assertEqual(rep_unv.verified_steps, 0)
+    def test_topup_uses_first_manual_target_and_preserves_daily_goal(self):
+        from src.daily_flow import consumption_plan as plan
+        opts = training.training_options
+        self.config.update({ENERGY: True, opts.AUTO: True, opts.GOAL: True, opts.ONLY: True,
+                            plan.TRAIN_MODE_KEY: plan.MODE_ALL, training.RATE: plan.RATE_AUTO,
+                            plan.TRAIN_ALL_PLAN_KEY: plan.training_all_to_config(['燃烧实验', '实战锻炼'])})
+        self.play(60, [E], (120, []))
+        self.assertEqual(self.calls, [ENERGY, '领'])
+        self.assertEqual(opts.selected(self.settings, daily=True), '燃烧实验')
+        self.assertFalse(self.settings[opts.GOAL])
+        self.assertFalse(self.settings[opts.ONLY])
+        self.assertEqual((self.settings[training.BUDGET], self.settings[energy_refill.LIMIT]), (90, 0))
 
-    def test_make_extras_runner_reuses_366_extras_run_one(self):
-        step = advise_topup(
-            Snapshot('2026-12-26', 80, (Candidate('task:bounty', 20, 'extra_bounty'),)),
-            registered=ALL_FREE, authorized=ALL_FREE, enabled=ALL_FREE,
-        ).next_step
-        bounty_task = type('BountyTask', (), {'config': {}})()
-        daily = SimpleNamespace(executor=SimpleNamespace(onetime_tasks=[bounty_task]))
-        runner = make_extras_runner(daily, allow_spend=False)
-        with patch('src.daily_flow.extras.run_one',
-                   return_value=(ModuleResult('extra_bounty', ModuleStatus.COMPLETED, '自动悬赏',
-                                              EvidenceLevel.LIVE_PARTIAL, note='完成'), True)) as mocked:
-            ok, pending, note = runner(step)
-        mocked.assert_called_once()
-        self.assertEqual((ok, pending, note), (True, False, '完成'))
+    def test_no_target_or_permission(self):
+        self.config[ENERGY] = True
+        self.config[training.ALLOW] = False
+        self.assertIn('允许消耗精力领奖', self.play(60, [E]))
+        self.config[training.ALLOW] = True
+        self.config['日常筹备'] = ''
+        self.assertIn('历练目标', self.play(60, [E]))
+        self.assertFalse(self.calls)
 
-    def test_review_406_unknown_cost_and_paid_local_configs_blocked_when_spend_disabled(self):
-        """#406 审查复现：区分已确认免费与费用未知；红藤缺费用、狼人开付费领奖、送礼自动买、速清全部行程在关消费时一律不执行，保留只读建议。"""
-        caps = ALL_FREE | {'extra_vine', 'extra_idle', 'unknown_mod'}
-        snap = Snapshot(
-            '2026-12-26', 80,
-            (
-                Candidate('task:vine_nocost', 20, 'extra_vine', cost=()),         # 红藤缺费用
-                Candidate('task:street_paid', 20, 'extra_street', cost=()),       # 狼人开启付费领奖
-                Candidate('task:gift_autobuy', 20, 'gift', cost=()),              # 送礼默认/开启自动购买
-                Candidate('task:idle_all', 20, 'extra_idle', cost=()),            # 速清全部行程
-                Candidate('task:unknown', 20, 'unknown_mod', cost=()),            # 未在支持列表，费用未知
-            ),
-            balances=(('idle_trip', 100), ('coin', 50000)),
-        )
-        paid_configs = {
-            'extra_vine': {'领取次数': 1},
-            'extra_street': {'领取次数': 2},
-            'gift': {'礼物不够就去买': True},
-            'extra_idle': {'消耗模式': '全部'},
-        }
+    def test_unknown_closed_or_incomplete(self):
+        self.play(None, [W])
+        self.play(90, [])
+        self.play(90, [row(W.name, '1/1 · 足迹 +40', DONE), row(H.name, '0/1'), row(W.name, '0/2 · 足迹 +40')])
+        self.assertFalse(self.calls)
+        self.home.assert_not_called()
 
-        # 1. 筛选阶段：allow_spend=False 时全部不得进入免费池，仅保留只读建议与跳过原因
-        adv = advise_topup(snap, registered=caps, authorized=caps, enabled=caps,
-                           allow_spend=False, task_configs=paid_configs)
-        self.assertEqual(adv.status, 'insufficient')
-        self.assertIsNone(adv.next_step)
-        reasons = dict(adv.skipped_reasons)
-        self.assertIn('费用未知', reasons['task:vine_nocost'])
-        self.assertIn('付费领奖', reasons['task:street_paid'])
-        self.assertIn('自动购买', reasons['task:gift_autobuy'])
-        self.assertIn('速清', reasons['task:idle_all'])
-        self.assertIn('费用未知', reasons['task:unknown'])
+    def test_pending_and_timeout(self):
+        self.config[IDLE] = True
+        self.locked.add('coffee')
+        self.play(90, [I])
+        self.locked.add('roam')
+        self.play(90, [H])
+        self.locked.clear()
+        self.report.finish('timed_out')
+        self.play(90, [H])
+        self.assertFalse(self.calls)
 
-        # 2. 缺少本机配置时，条件免费项（狼人/送礼）按费用未知拦截，不得伪装免费
-        adv_no_cfg = advise_topup(
-            Snapshot('2026-12-26', 80, (Candidate('task:street', 20, 'extra_street'), Candidate('task:gift', 20, 'gift'))),
-            registered=caps, authorized=caps, enabled=caps, allow_spend=False, task_configs=None,
-        )
-        self.assertEqual(adv_no_cfg.status, 'insufficient')
-        self.assertIsNone(adv_no_cfg.next_step)
-        no_cfg_reasons = dict(adv_no_cfg.skipped_reasons)
-        self.assertIn('费用未知', no_cfg_reasons['task:street'])
-        self.assertIn('费用未知', no_cfg_reasons['task:gift'])
+    def test_stops_in_way(self):
+        for self.mode in ('手动', '异常', '待核验'):
+            with self.subTest(mode=self.mode):
+                INTERRUPTIONS.clear()
+                self.calls.clear()
+                self.report.round_stopped = False
+                self.play(90, [W, H])
+                self.assertEqual(self.calls, [WOLF])
+        self.assertTrue(self.report.pending)
 
-        # 3. 派发前二次核查：make_extras_runner 读取实时本机任务配置，allow_spend=False 时拒绝派发付费/未知任务
-        street_paid_task = type('StreetHuntTask', (), {'config': {'领取次数': 2}})()
-        vine_task = type('VineTask', (), {'config': {'领取次数': 1}})()
-        idle_task = type('CoffeeIdleTask', (), {'config': {'消耗模式': '全部'}})()
-        daily = SimpleNamespace(executor=SimpleNamespace(onetime_tasks=[street_paid_task, vine_task, idle_task]))
-        runner = make_extras_runner(daily, allow_spend=False)
+    def test_no_change_or_row_still_open(self):
+        for after in (50, 60):
+            self.calls.clear()
+            self.assertIn('没有变化', self.play(50, [W, H], (after, [W, H])))
+            self.assertEqual(self.calls, [HOTEL, '领'])
 
-        with patch('src.daily_flow.extras.run_one') as mocked:
-            for step in (
-                TopupStep('task', 'task:street', 20, free=True, task_label='自动刷狼人', capability='extra_street'),
-                TopupStep('task', 'task:vine', 20, free=True, task_label='红藤秘弈', capability='extra_vine'),
-                TopupStep('task', 'task:idle', 20, free=True, task_label='速清空闲行程', capability='extra_idle'),
-            ):
-                ok, pending, note = runner(step)
-                self.assertFalse(ok)
-                self.assertFalse(pending)
-                self.assertTrue(note)
-        mocked.assert_not_called()
+    def test_shared_cap_and_reserve(self):
+        self.config[IDLE] = True
+        shared = self.daily.shared_budget = reward_budget.SharedBudget({reward_budget.TRIP_LIMIT: 10})
+        self.assertIn('共享额度', self.play(90, [I]))
+        shared.idle_trip = reward_budget.ResourceBudget(80, 15)
+        self.assertTrue(shared.idle_trip.begin('a', 20, balance=50, authorized=20))
+        self.assertTrue(shared.idle_trip.confirm('a', balance=30, verified=True))
+        self.assertIn('预留', self.play(90, [I]))
+        self.assertFalse(self.calls)
 
-        # 4. 仅当本机配置明确为免费（狼人领取次数=0、送礼关闭自动补买）时才允许进入免费池
-        adv_safe = advise_topup(
-            Snapshot('2026-12-26', 80, (Candidate('task:gift', 20, 'gift'), Candidate('task:street', 20, 'extra_street'))),
-            registered=caps, authorized=caps, enabled=caps, allow_spend=False, task_configs=SAFE_FREE_CONFIGS,
-        )
-        self.assertEqual(adv_safe.status, 'recommend_free')
-        self.assertEqual(adv_safe.next_step.key, 'task:gift')
+    def test_hotel_in_session_has_priority(self):
+        self.saved[1].outcome = NS(kind=Kind.VERIFIED)
+        self.play(80, [W, H], (160, [W]))
+        self.assertEqual(self.calls, [HOTEL, '领'])
+
+    def test_idle_permission_removed_during_run(self):
+        self.config[IDLE] = True
+        idle = self.saved[2]
+
+        def run(task):
+            self.config[IDLE] = False
+            try:
+                task.check_runtime()
+            finally:
+                self.config[IDLE] = True
+            self.fail('关闭授权后不应继续速清')
+
+        with patch.object(type(idle), 'run', run):
+            self.play(90, [I])
+        self.assertTrue(self.report.round_stopped)
+        self.assertFalse(self.calls)
+
+    def test_idle_too_short(self):
+        self.mode = '行程不足'
+        self.config[IDLE] = True
+        self.assertIn('空闲行程不够', self.play(90, [I]))
+        self.assertEqual(self.calls, [IDLE])
+
+    def test_extra_already_started(self):
+        self.started.add('HotelTask')
+        self.play(80, [W, H])
+        self.assertFalse(self.calls)
+        self.play(80, [W], (120, []))
+        self.assertEqual(self.calls, [WOLF, '领'])
+
+    def test_classify_by_text_and_gift_step(self):
+        self.assertEqual(top.step(row('累计消耗45点精力', '15/45 · 足迹 +20')), top.Step(ENERGY, 30, 20))
+        self.assertIsNone(top.step(row('收取邮件', '0/1 · 足迹 +30')))
+        step = top.Step(IDLE, 5, 10)
+        self.assertIsNone(top.choose(20, [step]))
+        self.assertEqual(top.choose(30, [step]), step)
+
+    def test_read_to_first_tick_and_return(self):
+        dim = row('登录游戏', '1/1 · 足迹 +20', DONE)
+        pages = iter([(E, H, I), (H, I, W), (I, W, dim), (E, H, I)])
+        moves = []
+        rows = roam_list.collect(lambda: next(pages), moves.append, lambda _: False)
+        self.assertEqual(rows, (E, H, I, W, dim))
+        self.assertEqual(moves, [False, False, True, True])
+        pages = iter([(E, H, I), (H, I, W), (H, I, W)])
+        rows = roam_list.collect(lambda: next(pages), moves.append, lambda seen: W in seen)
+        self.assertIn('任务列表没读清', self.play(80, rows))
+        self.assertFalse(self.calls or self.report.round_stopped)
+
+    def test_wrong_page_takeover_and_scroll_limit(self):
+        reader = MagicMock()
+        reader.read_page = None
+        reader.driver.gateway.journal.assert_clear = lambda: None
+        reader.return_value = (E, H, I)
+        with patch('src.daily_flow.player_input.PlayerInput') as person:
+            person.return_value.__enter__.return_value.any_input = False
+            reader.driver.native._scroll_once.return_value = 0
+            self.assertFalse(roam_list.scan(reader, 50, lambda rows: False))
+            self.assertFalse(INTERRUPTIONS.hard_stop)
+            self.assertIsNone(reader.read_page)
+            reader.driver.native._scroll_once.assert_called_once()
+            def hit(name, *args, **kwargs):
+                return name != 'roam_claim'
+
+            reader.side_effect = lambda: reader.read_page(None, reader.task, hit, False, False, '')
+            with patch.object(roam_list, '_footprint_total', return_value=50), \
+                 patch.object(roam_list, 'read_rows', side_effect=ValueError):
+                self.assertFalse(roam_list.scan(reader, 50, lambda rows: False))
+            self.assertFalse(INTERRUPTIONS.hard_stop)
+            person.return_value.__enter__.return_value.any_input = True
+            with self.assertRaises(RuntimeError):
+                roam_list.scan(reader, 50, lambda rows: False)
+            self.assertTrue(INTERRUPTIONS.hard_stop)
+            reader.driver.native._scroll_once.assert_called_once()
+
+    def test_bound_and_stop_once_found(self):
+        pages = [tuple(row(str(i+j), '0/1 · 足迹 +20') for j in range(3)) for i in range(13)]
+        moves = []
+        read = iter([*pages, pages[0]])
+        self.assertEqual(len(roam_list.collect(lambda: next(read), moves.append, lambda _: False)), 15)
+        self.assertEqual(moves, [False]*12 + [True]*12)
+        pages = iter([(E, H, I), (H, I, W), (E, H, I)])
+        moves.clear()
+        self.assertIn(W, roam_list.collect(lambda: next(pages), moves.append, lambda rows: W in rows))
+        self.assertEqual(moves, [False, True])
+
+    def test_live_row_fields_and_dim_tick(self):
+        import numpy as np
+        frame = np.zeros((1080, 1920, 3), dtype='uint8')
+        frame[336:395, 1250] = 255
+        frame[504:563, 1250] = 90
+        for x, dy in ((1480, 20), (1510, 40), (1570, 0), (1600, -30)):
+            frame[533+dy-3:533+dy+4, x-3:x+4] = 60
+        def lines(values):
+            return [[(text, .99) for text in values]]
+        ocr = MagicMock()
+        ocr.ocr.side_effect = [lines([E.name, '进度 60/150', '+60', '前往']),
+                               lines([H.name, '进度1/1', '+80', ''])]
+        self.assertEqual(roam_list.read_rows(frame, ocr), (E, Item(H.name, '1/1 · 足迹 +80', DONE, DONE, '任务')))
+
+    def test_roam_list_syncs_colon_dash_plus_and_rejects_contradictory_rows(self):
+        import numpy as np
+        frame = np.zeros((1080, 1920, 3), dtype='uint8')
+        frame[336:395, 1250] = 255
+        frame[504:563, 1250] = 90
+        for x, dy in ((1480, 20), (1510, 40), (1570, 0), (1600, -30)):
+            frame[533+dy-3:533+dy+4, x-3:x+4] = 60
+
+        def lines(values):
+            return [[(text, .99) for text in values]]
+
+        ocr = MagicMock()
+        # 全角冒号、花纹横线 -+20 归一化为 +20，确保下游 roam_topup.step() 可直接匹配。
+        ocr.ocr.side_effect = [lines(['累计消耗 150 点精力', '进度：60/150', '-+60', '前往']),
+                               lines(['通关1次希尔伯特旅馆。', '进度:1/1', '－＋80', ''])]
+        parsed = roam_list.read_rows(frame, ocr)
+        self.assertEqual(parsed, (
+            Item('累计消耗150点精力', '60/150 · 足迹 +60', '前往', TODO, '任务'),
+            Item('通关1次希尔伯特旅馆。', '1/1 · 足迹 +80', DONE, DONE, '任务'),
+        ))
+        self.assertEqual(top.step(parsed[0]), top.Step(ENERGY, 90, 60))
+
+        # 反例：非法的加分/进度、满进度但按钮冲突（领取/前往）、异常 OCR 返回都必须拒绝。
+        for bad in (
+            lines([E.name, '进度:60/150', '-60', '前往']),
+            lines([E.name, '进度:60/150', '--+60', '前往']),
+            lines([E.name, '进度:60/150', '+0', '前往']),
+            lines([E.name, '进度:60/150', '+1000', '前往']),
+            lines([E.name, '进度:2/1', '+20', '前往']),
+            lines([E.name, '进度:0/0', '+20', '前往']),
+            [], None, [None], [[('only_two', .99), ('items', .99)]],
+        ):
+            ocr.ocr.side_effect = [bad, lines([H.name, '进度1/1', '+80', '领取'])]
+            self.assertEqual(roam_list.read_rows(frame, ocr), (), bad)
+
+    def test_topup_name_normalization_keeps_spending_and_goal_redlines(self):
+        # 允许空格、全角数字、末尾标点和旅馆书名号，step 与 _suggestion 同步。
+        for name, val, expected in (
+            ('揭发并击败敌人 1 次', '0/1 · 足迹 +40', top.Step(WOLF, 1, 40)),
+            ('通关 1 次希尔伯特旅馆。', '0/1 · 足迹 +80', top.Step(HOTEL, 1, 80)),
+            ('通关1次「希尔伯特旅馆」', '0/1 · 足迹 +80', top.Step(HOTEL, 1, 80)),
+            ('累计消耗 10 点空闲行程', '0/10 · 足迹 +30', top.Step(IDLE, 10, 30)),
+            ('累计消耗１５０点精力', '60/150 · 足迹 +60', top.Step(ENERGY, 90, 60)),
+        ):
+            self.assertEqual(top.step(row(name, val)), expected, name)
+            self.assertIsNotNone(top._suggestion(name), name)
+
+        # 红线：绝不做非锚定子串匹配，绝不误匹配其他货币或目标数不一致的任务。
+        for bad_name, val in (
+            ('累计消耗10点空闲行程并购买礼包', '0/10 · 足迹 +30'),
+            ('不通关1次希尔伯特旅馆', '0/1 · 足迹 +80'),
+            ('活动：累计消耗150点精力', '60/150 · 足迹 +60'),
+            ('累计消耗150点玛那', '0/150 · 足迹 +40'),
+            ('累计消耗10点古董币', '0/10 · 足迹 +40'),
+            ('累计消耗100点活跃', '0/100 · 足迹 +40'),
+            ('累计消耗150精力药', '0/150 · 足迹 +40'),
+            ('揭发并击败敌人1次', '0/2 · 足迹 +40'),
+        ):
+            self.assertIsNone(top.step(row(bad_name, val)), bad_name)
+            if bad_name != '揭发并击败敌人1次':
+                self.assertIsNone(top._suggestion(bad_name), bad_name)
+
+    def test_preset_digest_and_preview(self):
+        self.assertFalse(top.DEFAULTS[top.ENABLED_KEY])
+        self.assertFalse(top.allowed({'城中漫游/足迹': True}))
+        digest = daily_checkpoint_runtime.plan_order_and_digest
+        old = {'城中漫游/足迹': True}
+        self.assertEqual(digest(old), digest({**old, **top.DEFAULTS}))
+        self.config.update({IDLE: True, ENERGY: True})
+        self.assertEqual(top.preview(self.config), (150, 20))
+        data = daily_presets.capture(self.config)
+        self.assertIn('20 点空闲行程', daily_presets.preview(data))
+        self.assertIn('150 点精力', daily_presets.preview(data))
+        for key in top.DEFAULTS:
+            other = {**self.config, key: not self.config[key]}
+            self.assertNotEqual(digest(self.config), digest(other))
+            updates = daily_presets.changes(other, data, daily_presets.daily_order.KEYS)
+            if key in (IDLE, ENERGY):
+                self.assertNotIn(key, updates)
+            else:
+                self.assertEqual(updates[key], self.config[key])
+        old = {**data, 'options': {k: v for k, v in data['options'].items() if k in daily_presets.OPTIONS}}
+        self.assertFalse(daily_presets.changes(self.config, old, daily_presets.daily_order.KEYS)[top.ENABLED_KEY])
 
     def test_result_view_footprint_advice_from_roam_observation_and_unconfirmed_reasons(self):
         from src.daily import DONE, READY, ROAM, TODO, UNKNOWN, Item, Observation
         from src.daily_flow.roam_topup import advise_from_observation
 
-        # 1. 清晰读出 60/100 缺口：优先列免费项、标清条件免费与消费项未启用、排除旅馆
+        # 1. 清晰读出 60/100 缺口：只列能加足迹的任务和对应开关
         obs_deficit = Observation(
             ROAM,
             (
                 Item('领取城市地产收益', '0/1 · 足迹 +20', '前往', TODO, '任务'),
                 Item('向任意角色送出1份礼物', '0/1 · 足迹 +20', '前往', TODO, '任务'),
-                Item('消耗120点精力', '0/1 · 足迹 +40', '前往', TODO, '任务'),
-                Item('完成一次希尔伯特旅馆', '0/1 · 足迹 +20', '前往', TODO, '任务'),
+                Item('累计消耗120点精力', '0/1 · 足迹 +40', '前往', TODO, '任务'),
+                Item('通关1次希尔伯特旅馆', '0/1 · 足迹 +20', '前往', TODO, '任务'),
                 Item('足迹 100 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
                 Item('足迹 80 档', '足迹合计 60', '足迹不足', TODO, '奖励'),
                 Item('足迹 60 档', '足迹合计 60', '勾选模板', DONE, '奖励'),
@@ -306,16 +445,16 @@ class RoamTopupTests(unittest.TestCase):
         self.assertEqual((adv.status, adv.current_points, adv.deficit), ('deficit_advice', 60, 40))
         joined = '\n'.join(adv.suggestions)
         self.assertIn('优先免费项：城市地产', joined)
-        self.assertIn('条件免费参考：每日送礼', joined)
-        self.assertIn('消费项未启用：自动历练', joined)
-        self.assertNotIn('旅馆', joined)
-        self.assertIn('#374', adv.note)
+        self.assertIn('每日送礼', joined)
+        self.assertIn('补满可用精力', joined)
+        self.assertIn('旅馆', joined)
+        self.assertIn('足迹自动补满', adv.note)
 
         # 2. 有待领取已完成任务时，优先建议先领取再重算
         obs_claim = Observation(
             ROAM,
             (
-                Item('收取邮件', '1/1 · 足迹 +20', '领取', READY, '任务'),
+                Item('登录游戏', '1/1 · 足迹 +20', '领取', READY, '任务'),
                 *obs_deficit.items[4:],
             ),
             '模板 + OCR',
@@ -395,11 +534,11 @@ class RoamTopupTests(unittest.TestCase):
         self.assertTrue(adv_gap.confirmed)
         self.assertEqual((adv_gap.status, adv_gap.current_points, adv_gap.deficit), ('deficit_advice', 60, 40))
         sug_text = '\n'.join(adv_gap.suggestions)
-        self.assertIn('自动悬赏', sug_text)
+        self.assertNotIn('自动悬赏', sug_text)
         self.assertNotIn('城市地产', sug_text)
         self.assertNotIn('邮件', sug_text)
-        self.assertNotIn('旅馆', sug_text)
-        self.assertIn('#374', adv_gap.note)
+        self.assertIn('旅馆', sug_text)
+        self.assertIn('足迹自动补满', adv_gap.note)
 
         # 2. 一键日常未启用/未读清/缺读数/数值冲突 -> 明确原因，不推测进度
         rep_no_roam = DailyReport.create()
@@ -432,7 +571,10 @@ class RoamTopupTests(unittest.TestCase):
             rendered = view.toPlainText()
             self.assertIn('足迹缺口建议（只读）', rendered)
             self.assertIn('当前足迹 60/100，还差 40 足迹', rendered)
-            self.assertIn('消费补做当前未启用', rendered)
+            self.assertIn('足迹自动补满', rendered)
+            self.assertIn('补满可刷狼人', rendered)
+            self.assertIn('补满可打旅馆', rendered)
+            self.assertNotIn('自动悬赏', rendered)
 
             view.show_observation(rep_no_roam.to_observation())
             app.processEvents()
@@ -468,6 +610,127 @@ class RoamTopupTests(unittest.TestCase):
             view.show_observation(roam_unknown)
             app.processEvents()
             self.assertIn('足迹总数未读清', view.toPlainText())
+
+    def test_topup_failure_surfaces_real_reason_and_advice_in_roam_headline(self):
+        from src.daily_flow import minimap_lock
+        from src.daily_flow.failure import Failure, known_cause
+        from src.daily_flow.report import report_failure, result_rows
+        from src.daily_flow.roam_topup import advise_from_observation
+
+        roam_note = ('还差 30 足迹，可见区域没有可领取的项目，已查到末尾，初始 0，足迹 70，'
+                     '距 100 档还差 30，礼盒已领 3/5，已回到主菜单，继续下一项')
+        for raw, expect_reason, expect_advice in (
+            (minimap_lock.STOP, '未确认小地图锁定状态', '锁定玩家视角'),
+            (minimap_lock.MANUAL, '小地图已锁定方向', '锁定玩家视角'),
+        ):
+            with self.subTest(raw=raw[:10]):
+                cause = known_cause(raw)
+                self.report = DailyReport.create().finish('partial')
+                self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+                outcome = Failure('自动刷狼人（实验）', '启动阶段', cause.kind, cause.reason, cause.action)
+                with patch.object(type(self.saved[0]), 'run', lambda task: setattr(task, 'outcome', outcome)):
+                    self.play(70, [W])
+                top_fail = report_failure(self.report)
+                headline = top_fail.headline()
+                obs = self.report.to_observation()
+                self.assertEqual(obs.headline, headline)
+                self.assertIn(f'还差 30 足迹，刷狼人没做成：{expect_reason}', headline)
+                self.assertIn(expect_advice, top_fail.suggestion())
+                self.assertNotIn('可见区域没有可领取的项目', headline)
+                self.assertNotIn('手动完成任务', top_fail.suggestion())
+                row_text = dict(result_rows(self.report))['结果 · 城中漫游/足迹']
+                self.assertIn(f'还差 30 足迹，刷狼人没做成：{expect_reason}', row_text)
+                self.assertLessEqual(len(row_text.partition('：')[2]), 80)
+                adv = advise_from_observation(obs)
+                self.assertTrue(adv.confirmed)
+                self.assertEqual((adv.current_points, adv.deficit), (70, 30))
+                self.assertNotIn('child_suggestion', self.report.as_dict()['modules'][0])
+
+        # 子任务已被改写过的展示原因也要保留子任务自己的建议。
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        hotel_fail = Failure('希尔伯特旅馆', '启动阶段', Kind.NOT_SUBMITTED, '难度 1 还没有配队',
+                             '打开「旅馆自动选人」；或在登记页选中这一档，点「配置阵容」配好队伍后再启动')
+        with patch.object(type(self.saved[1]), 'run', lambda task: setattr(task, 'outcome', hotel_fail)):
+            self.play(50, [H])
+        top_fail = report_failure(self.report)
+        self.assertIn('还差 50 足迹，打旅馆没做成：难度 1 还没有配队', top_fail.headline())
+        self.assertIn('打开「旅馆自动选人」', top_fail.suggestion())
+
+        # 补满前被设置/列表/缺补法拦住、或超长原因遵守现有 80 字上限。
+        self.config.update({ENERGY: True, training.ALLOW: False})
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        self.play(60, [E])
+        top_fail = report_failure(self.report)
+        self.assertIn('还差 40 足迹，补做历练没做成：未打开「允许消耗精力领奖」', top_fail.headline())
+        self.assertIn('允许消耗精力领奖', top_fail.suggestion())
+
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        self.play(70, [])
+        top_fail = report_failure(self.report)
+        self.assertIn('还差 30 足迹，足迹补满没做成：任务列表没读清', top_fail.headline())
+        self.assertIn('城中漫游', top_fail.suggestion())
+
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        self.play(70, [row('收取邮件', '0/1 · 足迹 +30')])
+        top_fail = report_failure(self.report)
+        self.assertIn('还差 30 足迹，足迹补满没做成：没有允许的补法', top_fail.headline())
+        self.assertIn('足迹自动补满', top_fail.suggestion())
+
+        long_reason = '，'.join(['小地图定位校验超时', '画面一直没有稳定下来'] * 5)
+        long_fail = Failure('自动刷狼人（实验）', '启动阶段', Kind.TIMEOUT, long_reason, '回到大世界后再启动')
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        with patch.object(type(self.saved[0]), 'run', lambda task: setattr(task, 'outcome', long_fail)):
+            self.play(70, [W])
+        top_fail = report_failure(self.report)
+        brief_reason = top_fail.brief().partition('：')[2]
+        self.assertEqual(len(brief_reason), 80)
+        self.assertTrue(brief_reason.endswith('…'))
+        self.assertIn(long_reason, self.report.to_observation().detail)
+        self.assertLessEqual(len(dict(result_rows(self.report))['结果 · 城中漫游/足迹'].partition('：')[2]), 80)
+
+    def test_roam_headline_unchanged_when_topup_disabled_succeeded_or_unneeded(self):
+        from src.daily_flow.report import report_failure
+
+        roam_note = ('还差 30 足迹，可见区域没有可领取的项目，已查到末尾，初始 0，足迹 70，'
+                     '距 100 档还差 30，礼盒已领 3/5，已回到主菜单，继续下一项')
+        # 1. 没开补满：保持原样
+        no_topup = DailyReport.create().finish('partial')
+        no_topup.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        self.assertEqual(
+            report_failure(no_topup).headline(),
+            '一键日常 · 城中漫游/足迹｜部分完成：还差 30 足迹，可见区域没有可领取的项目，已查到末尾｜建议：需要时手动完成任务补足足迹',
+        )
+
+        # 2. 补满做成了：roam 变为已完成，保持原样
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+
+        def claim_done(config, report, *, topup, roam_only):
+            self.claim(config, report, topup=topup, roam_only=roam_only)
+            report.modules.append(ModuleResult('roam', ModuleStatus.COMPLETED, '城中漫游/足迹',
+                                               note='初始 70，足迹 110，已达 100 档，礼盒已领 5/5'))
+
+        self.daily.claim_again = claim_done
+        self.play(70, [W], (110, []))
+        self.assertEqual(
+            report_failure(self.report).headline(),
+            '一键日常 · 本轮结束｜已核验：已核验 1 项，无可领或冷却中 0 项｜建议：无需操作',
+        )
+
+        # 3. 补满根本不用做（已达 100）：保持原样
+        self.report = DailyReport.create().finish('completed')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.COMPLETED, '城中漫游/足迹',
+                                                note='初始 0，足迹 100，已达 100 档，礼盒已领 5/5'))
+        self.assertEqual(self.play(100, [W]), '')
+        self.assertEqual(
+            report_failure(self.report).headline(),
+            '一键日常 · 本轮结束｜已核验：已核验 1 项，无可领或冷却中 0 项｜建议：无需操作',
+        )
 
 
 if __name__ == '__main__':

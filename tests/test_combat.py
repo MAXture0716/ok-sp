@@ -211,6 +211,46 @@ class CombatReadTests(unittest.TestCase):
         self.assertEqual(combat.any_ultimate(image, 0, 0), (False, True))
         self.assertEqual(combat.any_skill(image, 0, 0), (False, True))
 
+    def test_skill_patches_match_clipped_bgr_and_original_sector_means(self):
+        rng = np.random.default_rng(37)
+        frame = rng.integers(0, 256, (1080, 1920, 4), dtype=np.uint8)
+        for source in (frame, frame[:, :, :3], frame[:, :, :3].copy()):
+            for x, y in ((1694, 975), (68, 68), (1851, 1011), (0, 0), (1922, 1081)):
+                rows = np.clip(np.arange(y-68, y+69), 0, 1079)
+                cols = np.clip(np.arange(x-68, x+69), 0, 1919)
+                expected = source[np.ix_(rows, cols)][:, :, :3].astype(np.float32)
+                patch = combat._icon(source, x, y, 68)
+                np.testing.assert_array_equal(patch, expected)
+                np.testing.assert_array_equal(combat._darkest(patch), expected.min(2))
+                for a, b, bins in ((43, 50, combat._HALO), (61, 67, combat._OUTER)):
+                    mask = (combat._FAR >= a) & (combat._FAR < b)
+                    sectors = combat._SECTOR[mask]
+                    high = expected.max(2)
+                    means = np.bincount(sectors, high[mask], 16)/np.bincount(sectors, minlength=16)
+                    np.testing.assert_array_equal(combat._ring_mean(high, bins), means)
+
+    def test_ready_ultimate_with_thin_lines_or_a_pale_ring(self):
+        import cv2
+        def draw(ground, ring, disc, line, spot, arc=360):
+            image = np.full((1080, 1920, 3), ground, np.uint8)
+            cv2.ellipse(image, (1694, 975), (47, 47), 0, 0, arc, ring, 8)
+            cv2.circle(image, (1694, 975), 41, disc, -1)
+            for x in (-14, 0, 14):
+                cv2.rectangle(image, (1694+x-3, 975-9), (1694+x+3, 975+9), (line,)*3, -1)
+            cv2.rectangle(image, (1694-6, 975-6), (1694+6, 975+5), (spot,)*3, -1)
+            return image
+        thin = dict(ground=(110, 110, 120), ring=(240, 220, 90), disc=(180, 160, 82), line=160, spot=250)
+        pale = dict(ground=(60, 110, 100), ring=(222, 205, 205), disc=(160, 130, 125), line=250, spot=250)
+        for look in (thin, pale):
+            with self.subTest(look=look):
+                self.assertEqual(combat.any_ultimate(draw(**look), 0, 0), (True, False))
+                # 圈没转满，或者圆盘里还没有图案，都不能按
+                self.assertFalse(combat.any_ultimate(draw(**look, arc=230), 0, 0)[0])
+                plain = dict(look, line=look['disc'][2], spot=look['disc'][2])
+                self.assertFalse(combat.any_ultimate(draw(**plain), 0, 0)[0])
+                # 整片画面一起变亮时没有光环
+                self.assertFalse(combat.any_ultimate(draw(**dict(look, ground=look['ring'])), 0, 0)[0])
+
     def test_skill_button_is_compared_with_its_key_when_the_screen_is_tinted(self):
         import cv2
         def draw(icon, letter, ground=40, ring=40, dx=0, beam=()):
@@ -246,14 +286,85 @@ class CombatReadTests(unittest.TestCase):
                 count += decision.next_action(dict(state), {'技能 E': True}, tick*.1) == 'skill_ready'
             self.assertEqual(count, expected)
 
-    def draw_lights(self):
+    def draw_lights(self, color=(18, 119, 250)):
+        import cv2
         x, y = 1694+self.dx, 975
-        yy, xx = np.ogrid[-45:46, -45:46]
-        radius = xx**2+yy**2
-        region = self.image[y-45:y+46,x-45:x+46]
-        region[(36**2 < radius) & (radius < 43**2)] = (18, 119, 250)
-        region[radius < 14**2] = 240
-        self.image[856:892, 1790+self.dx:1824+self.dx] = 240
+        cv2.circle(self.image, (x, y), 50, color, -1)
+        cv2.circle(self.image, (x, y), 40, tuple(int(c*.4) for c in color), -1)
+        cv2.circle(self.image, (x, y), 14, (240, 240, 240), -1)
+        cv2.circle(self.image, (1805+self.dx, 882), 36, (40, 40, 40), -1)
+        cv2.circle(self.image, (1805+self.dx, 882), 14, (240, 240, 240), -1)
+
+    def draw_e(self, ground, dx=0, dy=0, *, cap=True, bottom=True):
+        import cv2
+        x, y = 1758+dx, 887+dy
+        area = self.image[y-5:y+26, x-8:x+28]
+        area[:] = ground
+        key = area[5:26, 8:28]
+        if cap:
+            key[1:21, 1:20] = 135
+            key[3:19, 2:18] = 40
+        key[5:17, 7:9] = 205
+        key[5:7, 7:15] = 205
+        key[10:12, 7:13] = 205
+        if bottom:
+            key[15:17, 7:14] = 205
+        area[:] = cv2.GaussianBlur(area, (3, 3), .65)
+
+    def test_e_on_different_grounds_keeps_the_offset_in_both_layouts(self):
+        self.markers.remove('e_key')
+        for ground in (20, 110, 230):
+            for layout, dx, dy in ((0, -4, 2), (60, 65, -3)):
+                with self.subTest(ground=ground, layout=layout):
+                    self.image.fill(ground)
+                    self.draw_e(ground, dx, dy)
+                    self.assertEqual(combat.fight_icon.e_key(self.image), (1768+dx, round(897.5+dy)))
+                    self.assertEqual(self.detect()['layout'], layout)
+        self.markers.remove('shift')
+        self.assertEqual(self.detect()['page'], 'unknown')
+
+    def test_e_needs_the_cap_bottom_stroke_and_one_position(self):
+        self.markers.remove('e_key')
+        self.draw_e(20, cap=False)
+        self.assertIsNone(combat.fight_icon.e_key(self.image))
+        self.draw_e(20, bottom=False)  # F
+        self.assertIsNone(combat.fight_icon.e_key(self.image))
+        self.draw_e(230, 30)
+        self.assertIsNone(combat.fight_icon.e_key(self.image))
+        self.draw_e(230)
+        self.draw_e(230, 60)
+        self.assertEqual(self.detect()['page'], 'unknown')
+
+    def test_training_and_player_try_the_whole_key_first(self):
+        from unittest.mock import patch
+
+        def hit(name, *box, threshold):
+            return (1, 1) if name.removeprefix('combat_') in self.markers else None
+
+        with patch.object(combat.fight_icon, 'e_key', new=lambda frame: self.fail('整键已认出')):
+            self.assertTrue(combat.training_visible(self.image, hit))
+            self.assertEqual(self.detect()['page'], 'combat')
+        self.markers.remove('e_key')
+        self.draw_e(230, 60)
+        self.assertTrue(combat.training_visible(self.image, hit))
+        self.markers.remove('clock')
+        self.assertFalse(combat.training_visible(self.image, hit))
+
+    def test_weekly_and_hotel_share_the_reading_until_the_room_is_clear(self):
+        from unittest.mock import patch
+        from src.daily_flow.modules import hotel_fight, weekly_review_runner
+
+        self.markers.remove('e_key')
+        self.draw_e(230)
+        features = SimpleNamespace(check_size=lambda frame: True, feature_exists=lambda name: True)
+        task = SimpleNamespace(config={}, executor=SimpleNamespace(feature_set=features))
+        self.player = weekly_review_runner.WeeklyPlayer(task, self.image)
+        self.assertEqual(self.detect()['page'], 'combat')
+        self.player = hotel_fight.RoomPlayer()
+        with patch.object(hotel_fight, 'source_size', new=lambda: (1280, 720)):
+            self.assertEqual(self.detect()['page'], 'combat')
+            with patch.object(combat.fight_icon, 'cleared', new=lambda frame: True):
+                self.assertEqual(self.detect()['page'], 'unknown')
 
     def test_partial_and_noncombat_frames_cannot_request_actions(self):
         self.draw_lights()
@@ -269,16 +380,17 @@ class CombatReadTests(unittest.TestCase):
         self.assertEqual(self.detect()['page'], 'unknown')
 
     def test_confirmed_objective_end_outweighs_remaining_combat_hud(self):
+        options = {'大招 Q': True, '技能 E': True}
         self.draw_lights()
-        self.assertTrue(self.detect()['ultimate_ready'])
+        self.assertTrue(self.detect(options)['ultimate_ready'])
         self.markers.remove('clock')  # 打完时倒计时先消失，其余战斗画面还在
         self.markers.add('objective_done')
-        result = self.detect()
+        result = self.detect(options)
         self.assertEqual(result['page'], 'settlement')
         self.assertFalse(any(result[k] for k in ('ultimate_ready', 'skill_ready', 'parry', 'dodge')))
         self.markers.remove('objective_done')
         self.markers.add('objective_done_2')
-        self.assertEqual(self.detect()['page'], 'settlement')
+        self.assertEqual(self.detect(options)['page'], 'settlement')
 
     def test_done_marks_are_compared_only_after_the_countdown_is_gone(self):
         self.draw_lights()
@@ -309,27 +421,70 @@ class CombatReadTests(unittest.TestCase):
         self.assertIsNone(fight_icon.full(self.image, SimpleNamespace(ocr=None)))
 
     def test_both_layouts_and_alt_icon(self):
+        import cv2
+        options = {'大招 Q': True, '技能 E': True}
         for self.dx in (0, 60):
-            self.image.fill(0)
-            self.draw_lights()
-            read = self.detect()
-            self.assertTrue(read['ultimate_ready'] and read['skill_ready'])
-            self.assertFalse(read['parry'] or read['dodge'])
-            self.markers.add('q_alt')
-            self.assertFalse(self.detect()['ultimate_ready'])
-            self.markers.remove('q_alt')
+            for color in ((18, 119, 250), (240, 60, 200), (230, 200, 40)):  # 非 quick 模式支持任意角色光环色
+                self.image.fill(0)
+                self.draw_lights(color)
+                # 开关关闭时不触发技能读取
+                off = self.detect()
+                self.assertFalse(off['ultimate_ready'] or off['skill_ready'])
+                read = self.detect(options)
+                self.assertTrue(read['ultimate_ready'] and read['skill_ready'])
+                self.assertFalse(read['parry'] or read['dodge'])
+            # 大招演出后/冷却中的无光环图案应判为暗态，不触发 Q
+            self.image.fill(40)
+            cv2.circle(self.image, (1694+self.dx, 975), 40, (50, 50, 50), -1)
+            cv2.circle(self.image, (1694+self.dx, 975), 14, (240, 240, 240), -1)
+            dim = self.detect(options)
+            self.assertFalse(dim['ultimate_ready'])
+            self.assertTrue(dim['ultimate_dim'])
 
     def test_brightness_alone_cannot_trigger(self):
-        self.draw_lights()
-        self.markers.remove('q_lit')
-        self.assertFalse(self.detect()['ultimate_ready'])
-        self.markers.add('q_lit')
-        self.image[930:1021, 1649:1739] = 0
-        self.image[959:991, 1678:1710] = 240
-        self.image[972:973,1734] = (2,120,240)
-        self.assertFalse(self.detect()['ultimate_ready'])
+        options = {'大招 Q': True, '技能 E': True}
+        self.image.fill(255)
+        read = self.detect(options)
+        self.assertFalse(read['ultimate_ready'] or read['skill_ready'])
         self.image.fill(0)
-        self.assertFalse(self.detect()['skill_ready'])
+        self.image[959:991, 1678:1710] = 240
+        self.image[972:973, 1734] = (2, 120, 240)
+        self.assertFalse(self.detect(options)['ultimate_ready'])
+        self.image.fill(0)
+        self.assertFalse(self.detect(options)['skill_ready'])
+
+    def test_modal_dialog_blocks_read_and_second_look(self):
+        from src.daily_flow import mode_prompt
+        options = {combat.OPTIONAL['parry']: True}
+        self.markers.update(('parry_icon', 'parry_text'))
+        frame = self.image.copy()
+        modal = self.image.copy()
+        for x in mode_prompt.DARK:
+            modal[mode_prompt.ROW-6:mode_prompt.ROW+6, x-6:x+6] = (20, 20, 20)
+        for x in mode_prompt.GOLD:
+            modal[mode_prompt.ROW-6:mode_prompt.ROW+6, x-6:x+6] = (180, 210, 240)
+        self.assertTrue(mode_prompt.dialog_buttons(modal))
+
+        def make_hit():
+            def hit(name, x, y, r, b, threshold=.90, scale=1.0):
+                key = name.removeprefix('combat_')
+                if key in self.markers and scale == 1.0:
+                    return (1768, 897) if key == 'e_key' else ((x+r)//2, (y+b)//2)
+            hit.scaled = True
+            return hit
+
+        first = self.player.step(frame, SimpleNamespace(ocr=None, config=options), make_hit(), 1.0)
+        self.assertEqual((first['page'], first['parry']), ('combat', True))
+        blocked = self.player.step(modal, SimpleNamespace(ocr=None, config=options), make_hit(), 1.05)
+        self.assertEqual((blocked['page'], blocked['clock']), ('unknown', False))
+        self.assertEqual(self.player.reject, '弹窗')
+
+    def test_patch_small_frame_and_interrupt_without_clock(self):
+        small = np.full((720, 1280, 3), 50, dtype=np.uint8)
+        patch = combat._patch(small, 1694, 975, 68)
+        self.assertEqual(patch.shape, (137, 137, 3))
+        decision = combat.Decision()
+        decision.interrupt(None, sighted=('parry',))
 
     def test_prompts_are_opt_in_and_unambiguous(self):
         self.markers.update(('parry_prompt','dodge_prompt'))
@@ -776,3 +931,94 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(pair, (device, 'left'))
         native.move.assert_called_once_with(960, 540)
         self.assertEqual(guard.call_count, 3)
+
+    def test_timed_mode_switch_requires_consecutive_frames_without_misfire(self):
+        from unittest.mock import Mock, patch
+        from src.daily_flow.actions import acquire_window_lease
+
+        def run_sequence(states, *, spacings=None):
+            window = SimpleNamespace(hwnd=8)
+            driver = SimpleNamespace(hwnd_window=window, target=8, size=(1920, 1080), check=Mock())
+            features = SimpleNamespace(check_size=lambda _: True, feature_exists=lambda _: True)
+            sentinel = lambda: True
+            features._draw_boxes_enabled = sentinel
+            executor = SimpleNamespace(feature_set=features, method=SimpleNamespace(hwnd_window=window),
+                                       check_enabled=Mock(), _last_frame_time=1.0)
+            task = SimpleNamespace(executor=executor, info_set=Mock(),
+                                   config={self.c.ATTACK: True, '总超时（秒）': 90})
+            now = [0.]
+            step_dt = iter(spacings or ())
+            def next_frame():
+                executor._last_frame_time += 1
+                now[0] += next(step_dt, .05)
+                return SimpleNamespace(shape=(1080, 1920, 3))
+            task.next_frame = next_frame
+            task.sleep = lambda _: None
+            starts = []
+            hold = SimpleNamespace(button='left', seconds=.1, check=Mock(), stop=Mock(),
+                                   start=lambda *_: (starts.append(round(now[0], 3)), True)[1])
+            it = iter(states)
+            with acquire_window_lease() as lease, patch('time.monotonic', side_effect=lambda: now[0]), \
+                    patch.object(self.c, 'AttackHold', return_value=hold), \
+                    patch.object(self.c.Player, 'step', side_effect=lambda *_: next(it)):
+                msg = self.c.run_combat(task, driver, lease, SimpleNamespace(assert_clear=Mock()))
+            self.assertIs(features._draw_boxes_enabled, sentinel)
+            return msg, starts
+
+        timed = dict(self.frame, timed=True, layout=0, ultimate_ready=False, skill_ready=False)
+        single = dict(timed, timed=False)
+        done = {'page': 'settlement', 'label': '已识别目标完成'}
+        # 1~2 帧倒计时漏认不中止、且期间不发送任何按键，恢复后继续战斗
+        msg, starts = run_sequence([timed, timed, single, single, timed, timed, done])
+        self.assertIn('已识别目标完成', msg)
+        self.assertEqual(starts, [0.1, 0.3])
+        # 连续 3 帧目标类型一致变化才中止，且变化期间不按键
+        msg, starts = run_sequence([timed, timed, single, single, single])
+        self.assertEqual(msg, '战斗目标类型发生变化，停止当前场次')
+        self.assertEqual(starts, [0.1])
+        # 多秒冻帧（3s 后再 4s）不能被 steady 豁免并配对旧帧
+        msg, starts = run_sequence([timed, timed, timed, timed, done], spacings=[.05, .05, 3.0, 4.0, .05])
+        self.assertIn('已识别目标完成', msg)
+        self.assertEqual(starts, [0.1])
+
+    def test_mode_mismatch_frames_do_not_keep_a_handoff_fight_alive(self):
+        from unittest.mock import Mock, patch
+        from src.daily_flow.actions import acquire_window_lease
+
+        class HandPlayer(self.c.Player):
+            handoff = staticmethod(lambda frame, task: None)
+            gave_up = '交回外层复核'
+
+        window = SimpleNamespace(hwnd=8)
+        driver = SimpleNamespace(hwnd_window=window, target=8, size=(1920, 1080), check=Mock())
+        features = SimpleNamespace(check_size=lambda _: True, feature_exists=lambda _: True)
+        executor = SimpleNamespace(feature_set=features, method=SimpleNamespace(hwnd_window=window),
+                                   check_enabled=Mock(), _last_frame_time=1.0)
+        task = SimpleNamespace(executor=executor, info_set=Mock(), sleep=lambda _: None,
+                               config={self.c.ATTACK: True, '总超时（秒）': 900})
+        now = [0.]
+
+        def next_frame():
+            executor._last_frame_time += 1
+            now[0] += .2
+            return SimpleNamespace(shape=(1080, 1920, 3))
+        task.next_frame = next_frame
+        timed = dict(self.frame, timed=True, layout=0, ultimate_ready=False, skill_ready=False)
+        single = dict(timed, timed=False)
+        frames = iter([timed, timed] + [single, {'page': 'unknown'}] * 400)
+        hold = SimpleNamespace(button='left', seconds=.1, check=Mock(), stop=Mock(), start=lambda *_: True)
+        with acquire_window_lease() as lease, patch('time.monotonic', side_effect=lambda: now[0]), \
+                patch.object(self.c, 'AttackHold', return_value=hold), \
+                patch.object(self.c, 'frame_hit', return_value=lambda *a, **kw: None), \
+                patch.object(self.c.Player, 'step', side_effect=lambda *_: next(frames)):
+            msg = self.c.run_combat(task, driver, lease, SimpleNamespace(assert_clear=Mock()), player=HandPlayer)
+        self.assertEqual(msg, '交回外层复核')
+        self.assertLess(now[0], 14)
+
+    def test_local_prompt_cannot_fire_when_its_switch_is_off(self):
+        # 本地预警区域只为开启的选项生成；即使状态里带出提示，关闭的选项也不会派发按键。
+        decision = self.c.Decision()
+        state = dict(self.frame, timed=True, layout=0, parry=True, ultimate_ready=False, skill_ready=False)
+        config = {self.c.ATTACK: True, self.c.OPTIONAL['parry']: False}
+        actions = [decision.next_action(dict(state), config, t*.05) for t in range(6)]
+        self.assertNotIn('parry', actions)

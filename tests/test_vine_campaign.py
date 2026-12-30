@@ -70,6 +70,21 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(self.inputs.count(('activity_challenge',(1680,940))),1)
         self.assertEqual(self.players[-1].chapter,(2,3))
 
+    def test_stale_frame_invalidates_round_button(self):
+        self.native.release_all = lambda: setattr(self.native, 'point', None)
+        for refused in (2, 3):  # 连续确认中，或光标移到按钮上之后
+            with self.subTest(refused=refused):
+                self.executor._last_frame_time = 0
+                times = iter(n if n != refused else n-1 for n in range(1, 10))
+
+                def capture():
+                    self.executor._last_frame_time = next(times)
+                    return np.zeros((1080,1920,3), np.uint8)
+
+                self.task.next_frame = capture
+                self.simulate([self.start]*2 + [self.done])
+                self.assertFalse(self.inputs)
+
     def test_consecutive_failure_limit_and_new_run(self):
         result = self.simulate([self.start]*2 + [self.end]*3 + [self.start]*2 + [self.end]*3)
         self.assertIn('重挑战', result)
@@ -141,7 +156,7 @@ class CampaignTests(unittest.TestCase):
             handle.assert_not_called()
             local.archive_vine_shop_after_new_game.assert_not_called()
             self.assertIn(('activity_shop',(1209,968)),self.inputs)
-            self.simulate([stage]*3+[hand]*2+[shop]*4)
+            self.simulate([stage]*3+[hand]*2+[shop]*5)
             local.archive_vine_shop_after_new_game.assert_called_once()
             handle.assert_called_once()
 
@@ -289,7 +304,7 @@ class RewardReasonCampaignTests(unittest.TestCase):
         from src.daily_flow.modules.vine_reward import Reward
         title = '竞秘成功' if won else '竞秘失败'
         point = (1330, 989) if won else (1306, 988)
-        return Reward('ready', title, 240, point), Reward('paid', title, 235)
+        return Reward('ready', title, 240, 300, point), Reward('paid', title, 235, 300)
 
     def test_win_and_loss_recover_brief_missing_reading_and_claim_once(self):
         for won in (True, False):
@@ -305,7 +320,8 @@ class RewardReasonCampaignTests(unittest.TestCase):
 
     def test_win_and_loss_show_specific_unsent_reason(self):
         from dataclasses import replace
-        from src.daily_flow.modules.vine_reward import REASONS, REREADS
+        from src.daily_flow.modules import vine_reward
+        self.enterContext(patch.object(vine_reward, 'monotonic', new=lambda: len(self.frames)))
         for won in (True, False):
             before, after = self.ready(won)
             for samples, code, extra in (
@@ -313,14 +329,15 @@ class RewardReasonCampaignTests(unittest.TestCase):
                     (['price'], 'price', ''),
                     ([after], 'claimed', ''),
                     (['round_win'], 'round_win', ''),
-                    ([before, replace(before, energy=245)], 'unstable', ''),
+                    ([before, replace(before, energy=245)]*4, 'unstable', '已等待 5 秒'),
                     ([None], 'unknown', ''),
-                    (['price_missing']*(REREADS+3), 'price_missing', f'已重读 {REREADS} 次新画面')):
+                    (['price_missing']*6, 'price_missing', '已等待 5 秒')):
                 with self.subTest(won=won, code=code):
                     self.inputs.clear()
+                    self.frames.clear()
                     outcome, _ = self.run_reads(won, samples)
                     self.assertIn('红藤领奖未提交', outcome)
-                    self.assertIn(REASONS[code], outcome)
+                    self.assertIn(vine_reward.REASONS[code], outcome)
                     self.assertIn(extra, outcome)
                     self.assertIn('已核验领取 0/1', outcome)
                     self.assertNotIn('奖励或行程未确认', outcome)

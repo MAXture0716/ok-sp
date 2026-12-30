@@ -58,12 +58,6 @@ def read_guarded(retry, check, read):
     return retry.read(capture)
 
 
-def target_uncovered(native, point):
-    probe = getattr(type(native), 'preflight_click', None)
-    if probe is not None:
-        probe(native, point)
-
-
 class InterruptionLog:
     """记录本步骤里窗口是否被暂时遮挡或失焦，以及是否有人为停手。只记录，不发送输入。"""
 

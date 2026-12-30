@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from src.daily_flow.idle_balance import Balance
 from src.daily_flow.modules import coffee, coffee_business, coffee_idle, coffee_reward
 
 
@@ -19,7 +20,22 @@ def cup_states(rounds=1):
     return states
 
 
+class IncomeReadingTest(TestCase):
+    def test_wide_gap_inside_eleven_is_not_the_edge_of_the_icon(self):
+        frame, boxes = np.zeros((1080, 1920, 3), np.uint8), []
+        for left, right in ((1730, 1767), (1791, 1795), (1813, 1835), (1840, 1862)):  # 图标、1、15、8
+            frame[48:74, left:right] = 240
+        with patch.object(coffee_idle, 'read_region_words', lambda f, t, *box: boxes.append(box) or ('1158',)):
+            self.assertEqual(coffee_idle._income(frame, None), 1158)
+        self.assertLess(boxes[0][0], 1791)
+        self.assertGreater(boxes[0][0], 1767)
+
+
 class IdlePlayerTest(TestCase):
+    def setUp(self):
+        amounts = iter((60, 180, 360, 600, 1000))
+        self.enterContext(patch.object(coffee_idle, '_income', lambda *_: next(amounts)))
+
     def test_counts_exactly_five_cups_then_escapes(self):
         p = coffee_idle.IdlePlayer()
         states = cup_states(1)
@@ -97,6 +113,16 @@ class IdlePlayerTest(TestCase):
             p.after_click(state, task)
             self.assertEqual(p.ending, 'reward')
 
+    def test_error_box_leaves_pause_button_visible_but_blocks_exit(self):
+        player = coffee_idle.IdlePlayer()
+        player.ending = 'pause'
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        task = NS(ocr=lambda **kwargs: [NS(name='退出经营')])
+        frame[390:724, 540:1290] = 245
+        self.assertNotIn('click', player.step(frame, task, None))
+        frame[390:724, 540:1290] = 0
+        self.assertEqual(player.step(frame, task, None)['page'], 'idle_leave')
+
     def test_exit_click_retry_has_a_limit_and_keeps_waiting_for_dialog(self):
         p = coffee_idle.IdlePlayer()
         p.ending = 'escape'
@@ -145,6 +171,126 @@ class IdlePlayerTest(TestCase):
         self.assertEqual(state, {'page': 'end', 'click': (1131, 640), 'label': '确认结束经营'})
 
 
+class IncomeTest(TestCase):
+    def setUp(self):
+        self.player = coffee_idle.IdlePlayer()
+        self.reads = []
+        self.task = NS(info_set=Mock(), ocr=self.ocr)
+        self.frame = np.zeros((1080, 1920, 3), np.uint8)
+        self.frame[44:78, 1741:1788] = 240
+        self.frame[47:74, 1807:1863] = 240
+
+    def ocr(self, frame, **kwargs):
+        self.reads.append(self.amount)
+        self.assertLess(frame.shape[1], 240)
+        return [] if self.amount is None else [NS(name=str(self.amount))]
+
+    def step(self, page, amount=None, cards=()):
+        self.amount = amount
+        state = {'page': page, 'cards': cards}
+        with patch.object(coffee.Player, 'step', lambda *args: state):
+            return self.player.step(self.frame.copy(), self.task, lambda *args: None)['page']
+
+    def test_spoiled_third_cup_and_fourth_delivery(self):
+        self.step('beans', 0)
+        for page, amount, cups in (('brew', 60, 1), ('brew', 180, 2), ('extras', 180, 2),
+                                   ('brew', 360, 3), ('foam', 600, 4)):
+            self.step(page)
+            self.assertEqual(self.step('beans', amount), 'beans')
+            self.assertEqual(self.player.cups_completed, cups)
+            self.step('beans', amount)
+        self.assertEqual(self.reads, [60, 180, 180, 360, 600])
+        self.task.info_set.assert_any_call('已完成杯数', '3/5（营收 360）')
+
+    def test_waits_for_goal_after_five_deliveries(self):
+        for amount in (40, 100, 200, 400, 600, 999):
+            self.step('brew')
+            self.assertEqual(self.step('beans', amount), 'beans')
+        self.step('extras')
+        self.assertEqual(self.step('beans', '1,000'), 'idle_escape')
+        self.assertEqual(self.player.cups_completed, 7)
+
+    def test_eight_cup_limit(self):
+        for cup in range(1, 9):
+            self.step('foam')
+            self.assertEqual(self.step('beans', cup * 100), 'beans' if cup < 8 else 'idle_escape')
+
+    def test_two_misses_need_brew_or_foam_and_do_not_prove_goal(self):
+        self.player.cups_completed = 4
+        for page, cups in (('extras', 4), ('brew', 5), ('foam', 6)):
+            self.step(page)
+            self.step('unknown')
+            self.assertEqual(self.step('beans', '6,00'), 'transition')
+            self.assertEqual(self.step('beans'), 'beans')
+            self.assertEqual(self.player.cups_completed, cups)
+            self.step('beans')
+        self.assertEqual(len(self.reads), 6)
+
+    def test_new_frame_can_correct_a_miss(self):
+        self.step('brew')
+        self.step('beans', 60)
+        self.step('brew')
+        self.assertEqual(self.step('beans'), 'transition')
+        self.step('beans', 60)
+        self.assertEqual(self.player.cups_completed, 1)
+
+    def test_lower_reading_does_not_make_old_income_count_twice(self):
+        for amount in (180, 80, 180):
+            self.step('brew')
+            self.step('beans', amount)
+        self.assertEqual(self.player.cups_completed, 1)
+
+    def test_spoiled_order_gets_its_own_first_press(self):
+        def next_step():
+            state = {'page': 'beans', 'label': '下一步', 'cards': ('wine', 'nut')}
+            with patch.object(coffee.Player, 'step', lambda *_: state):
+                return self.player.step(self.frame, self.task, None)
+
+        next_step()
+        self.step('extras')
+        self.step('beans', 0, ('wine', 'nut'))
+        self.assertIn('keys', next_step())
+        self.task.info_set.assert_any_call('咖啡速清操作', '咖啡豆与杯型·下一步短按空格 1/2')
+        self.assertEqual(self.player.cups_completed, 0)
+
+    def test_new_order_after_transition_when_intermediate_pages_were_missed(self):
+        self.step('beans', 0, ('fruit',))
+        self.step('transition')
+        self.step('unknown')
+        self.step('beans', 60, ('fruit', 'medium'))
+        self.assertEqual(self.player.cups_completed, 1)
+
+    def test_error_box_on_beans_is_not_a_cup_transition(self):
+        self.step('beans', 0, ('fruit', '?'))
+        self.frame[390:724, 540:1290] = 245
+        self.frame[337:352, 1446:1471] = 220
+        self.frame[211:239, 1535:1563] = 245
+        self.frame[974:1003, 1644:1721] = 220
+        marks = {'coffee_beans': (1485, 162), 'coffee_cups': (1484, 380),
+                 'coffee_fruit': (204, 273), 'coffee_next': (1668, 988)}
+
+        def hit(name, *args, **kwargs):
+            return marks.get(name)
+
+        for _ in range(3):
+            state = self.player.step(self.frame, self.task, hit)
+            self.assertEqual(state, {'page': 'unknown'})
+            self.assertEqual(self.player.cups_completed, 0)
+        self.frame[390:724, 540:1290] = 0
+        self.amount = 60
+        self.assertEqual(self.player.step(self.frame, self.task, hit)['keys'], ('space',))
+        self.assertEqual(self.player.cups_completed, 0)
+        self.assertEqual(self.reads, [])
+
+    def test_finish_rereading_even_if_the_card_was_unclear(self):
+        self.step('beans', 0, ('wine', 'nut'))
+        self.step('transition')
+        self.step('beans', None, ('wine', '?'))
+        self.step('beans', 0, ('wine', 'nut'))
+        self.assertEqual(self.reads, [None, 0])
+        self.assertEqual(self.player.cups_completed, 0)
+
+
 class IdleTaskFlowTest(TestCase):
     def run_idle(self, energy, rounds, first_leave_click_fails=False, partial=None):
         from src.daily_flow.activities import run_activity
@@ -172,12 +318,12 @@ class IdleTaskFlowTest(TestCase):
         task._energy = energy
 
         def claim(task_, *args):
-            task_._coffee_last_energy = task_._energy - coffee_reward.COST
+            task_._coffee_last_energy = Balance(task_._energy - coffee_reward.COST, 300)
             task_._energy -= coffee_reward.COST
             return coffee_reward.COST
 
         def reward_read(frame, task_, hit):
-            return coffee_reward.Reward('ready', task_._energy, coffee_reward.COST, (1298, 990), 0)
+            return coffee_reward.Reward('ready', task_._energy, 300, coffee_reward.COST, (1298, 990), 0)
 
         native = NS(hwnd_window=win, target=1, size=(1920, 1080), point=None,
                     check=Mock(), click_client=Mock(), send_reward_esc=Mock(), activity_keys=Mock())
@@ -203,10 +349,12 @@ class IdleTaskFlowTest(TestCase):
                 return {'page': 'end', 'click': (1131, 640)}
             return {'page': 'transition'}
 
+        amounts = iter([60, 180, 360, 600, 1000] * rounds)
         with patch.object(coffee.Player, 'step', fake_step), \
+             patch.object(coffee_idle, '_income', lambda *_: next(amounts)), \
              patch.object(coffee_business, 'end_step', side_effect=end_step), \
              patch('src.daily_flow.activities.unique_hit', return_value=None), \
-             patch.object(coffee_reward, 'balance', side_effect=lambda *a: task._energy), \
+             patch.object(coffee_reward, 'balance', side_effect=lambda *a: Balance(task._energy, 300)), \
              patch.object(coffee_idle, 'skip_point', return_value=(622, 990)), \
              patch.object(coffee_reward, 'read_reward', reward_read), \
              patch.object(coffee_reward, 'claim_once', side_effect=claim):
@@ -216,6 +364,7 @@ class IdleTaskFlowTest(TestCase):
 
     def test_five_cups_then_exit_and_final_exit(self):
         status, native, task = self.run_idle(31, 1)
+        task.info_set.assert_any_call('当前操作', '已完成 5 杯，退出经营')
         labels = [call.args[0] for call in native.click_client.call_args_list]
         self.assertEqual(labels, ['activity_idle_leave', 'activity_idle_confirm', 'activity_result', 'activity_workshop_exit'])
         self.assertEqual(native.click_client.call_args_list[-2].args[1], (705, 990))
@@ -269,13 +418,16 @@ class IdleTaskFlowTest(TestCase):
     def test_skip_requires_balance_and_exact_button(self):
         hit = Mock(return_value=(622, 990))
         with patch.object(coffee_reward, 'result_view', return_value={'layout': 'three'}), \
-             patch.object(coffee_reward, 'balance', return_value=19), \
+             patch.object(coffee_reward, 'balance', return_value=Balance(19, 350)), \
              patch.object(coffee_idle, 'read_region_words', return_value=('跳过并退出',)) as words:
-            self.assertEqual(coffee_idle.skip_point(None, None, hit, 19), (622, 990))
-            self.assertIsNone(coffee_idle.skip_point(None, None, hit, 18))
-            self.assertIsNone(coffee_idle.skip_point(None, None, hit, 20))
+            self.assertEqual(coffee_idle.skip_point(None, None, hit, Balance(19, 350)), (622, 990))
+            self.assertIsNone(coffee_idle.skip_point(None, None, hit, Balance(18, 350)))
+            self.assertIsNone(coffee_idle.skip_point(None, None, hit, Balance(19, 300)))
+            self.assertTrue(coffee_idle._same_balance(Balance(406, 350), Balance(405, 350), True))
+            self.assertFalse(coffee_idle._same_balance(Balance(406, 300), Balance(405, 350), True))
+            self.assertIsNone(coffee_idle.skip_point(None, None, hit, Balance(20, 350)))
             words.return_value = ('领取奖励',)
-            self.assertIsNone(coffee_idle.skip_point(None, None, hit, 19))
+            self.assertIsNone(coffee_idle.skip_point(None, None, hit, Balance(19, 350)))
 
     def test_workshop_exit_requires_its_own_prompt_and_buttons(self):
         dialog = [('装饰', '结束经营'), ('是否退出咖啡工坊?',), ('返回',), ('退出',)]
@@ -321,7 +473,7 @@ class ClaimBudgetTest(TestCase):
         native.click_client = lambda action, point, guard: guard()
         with patch.object(coffee_idle, 'skip_point', side_effect=[(618, 990), (618, 990), None]):
             with self.assertRaisesRegex(RuntimeError, '停止点击'):
-                coffee_idle.finish(Mock(), native, NS(assert_clear=Mock()), Mock(), Mock(), Mock(), skip_energy=19)
+                coffee_idle.finish(Mock(), native, NS(assert_clear=Mock()), Mock(), Mock(), Mock(), skip_energy=Balance(19, 350))
         native.send_reward_esc.assert_not_called()
 
     def test_idle_task_only_allows_fifteen_claims(self):
@@ -374,11 +526,37 @@ class NextStepSpaceTest(TestCase):
         self.assertIn("keys", first)
         self.assertEqual(second, {"page": "extras"})
         with patch.object(coffee_idle, "monotonic", return_value=100.6):
+            self.assertNotIn("keys", self._step(p, state))
+        with patch.object(coffee_idle, "monotonic", return_value=101.1):
             third = self._step(p, state)
         self.assertIn("keys", third)
         with patch.object(coffee_idle, "monotonic", return_value=101.3):
+            self.assertNotIn("click", self._step(p, state))
+        with patch.object(coffee_idle, "monotonic", return_value=102.2):
             fourth = self._step(p, state)
         self.assertEqual(fourth, state)
+
+    def test_first_press_works_without_confirming_unselected_syrup(self):
+        player = coffee_idle.IdlePlayer()
+        order = ('wine', 'large', 'nut')
+        beans = {'page': 'beans', 'label': '下一步', 'cards': order}
+        with patch.object(coffee_idle, 'monotonic', lambda: 10):
+            self.assertIn('keys', self._step(player, beans))
+        with patch.object(coffee_idle, 'monotonic', lambda: 10.6):
+            self.assertNotIn('keys', self._step(player, beans))
+        with patch.object(coffee_idle, 'monotonic', lambda: 10.8):
+            syrup = {'page': 'extras', 'label': '榛果糖浆', 'click': (1651, 503), 'cards': order}
+            self.assertEqual(self._step(player, syrup), syrup)
+            self.assertIn('keys', self._step(player, dict(beans, page='extras')))
+
+    def test_same_page_with_different_order_does_not_get_second_press(self):
+        for page in ('beans', 'extras'):
+            player = coffee_idle.IdlePlayer()
+            state = {'page': page, 'label': '下一步', 'cards': ('wine', 'nut')}
+            with patch.object(coffee_idle, 'monotonic', lambda: 10):
+                self.assertIn('keys', self._step(player, state))
+            with patch.object(coffee_idle, 'monotonic', lambda: 12):
+                self.assertNotIn('keys', self._step(player, dict(state, cards=('wine', 'sugar'))))
 
     def test_new_cup_resets_next_step_space_tries(self):
         p = coffee_idle.IdlePlayer()
@@ -393,3 +571,69 @@ class NextStepSpaceTest(TestCase):
         with patch.object(coffee_idle, "monotonic", return_value=200.3):
             got = self._step(p, state)
         self.assertIn("keys", got)
+
+
+class IdleStageGuardTest(TestCase):
+    def test_non_last_stage_returns_transition_instead_of_misclicking(self):
+        p = coffee_idle.IdlePlayer()
+        wrong_stage = {'page': 'list', 'click': (1667, 932), 'label': '苦中亦有甜 · 开始制作', 'level': 3}
+        for wanted in ({'page': 'transition'}, {'page': 'unknown'}, {}):
+            with self.subTest(wanted=wanted), \
+                 patch.object(coffee.Player, 'step', return_value=dict(wrong_stage)), \
+                 patch.object(coffee_business, 'business', return_value=wanted):
+                got = p.step(None, NS(), Mock())
+            self.assertEqual(got, {'page': 'transition'})
+            self.assertNotIn('click', got)
+        # 即便 super() 认为是末关，business 发现左栏不一致返回 transition 时也不能点
+        last_stage = {'page': 'list', 'click': (1667, 932), 'label': '理论与实践 · 开始制作', 'level': coffee_business.LAST}
+        with patch.object(coffee.Player, 'step', return_value=dict(last_stage)), \
+             patch.object(coffee_business, 'business', return_value={'page': 'transition'}):
+            self.assertEqual(p.step(None, NS(), Mock()), {'page': 'transition'})
+
+    def test_propagates_locked_last_stuck_except_during_reward_wait(self):
+        stuck = {'page': 'stuck', 'label': '未确认「理论与实践」已解锁'}
+        wrong_stage = {'page': 'list', 'click': (1667, 932), 'level': 3}
+        p = coffee_idle.IdlePlayer()
+        with patch.object(coffee.Player, 'step', return_value=dict(wrong_stage)), \
+             patch.object(coffee_business, 'business', return_value=stuck):
+            self.assertEqual(p.step(None, NS(), Mock()), stuck)
+        # 确认结束等待结算页期间，列表闪回不得传播 stuck 或点击开始
+        p.ending = 'reward'
+        with patch.object(coffee.Player, 'step', return_value=dict(wrong_stage)), \
+             patch.object(coffee_business, 'business', side_effect=AssertionError('等待结算时不应调 business')):
+            self.assertEqual(p.step(None, NS(), Mock()), {'page': 'transition'})
+
+    def test_4k_ocr_parity_prevents_select_transition_oscillation_and_split_dialogs(self):
+        frame = np.zeros((1080, 1920, 4), np.uint8)
+        frame[101:142, 113:234, :3] = 220
+        frame[912:952, 1613:1725, :3] = 220
+        for i in range(len(coffee_business.STAGES)):
+            y = round(270 + 106.67 * i)
+            frame[y - 38:y + 6, 280:337, :3] = 220
+            for x in (97, 132, 168):
+                frame[y - 12:y + 12, x - 13:x + 13, 1] = 230
+                frame[y - 12:y + 12, x - 5:x + 5, 1] = 60
+        y_last = round(270 + 106.67 * coffee_business.LAST)
+        frame[y_last - 42:y_last - 2, 50:58, 1] = 245
+
+        words = {104: ('咖啡', '工坊'), 64: ('日常', '营业'), 526: ('理论', '与实践', '20'), 1560: ('开始', '制作')}
+        task = NS(config={}, ocr=Mock())
+        p = coffee_idle.IdlePlayer()
+        with patch.object(coffee, 'read_region_words', side_effect=lambda f, t, x, *_: words.get(x, ())), \
+             patch.object(coffee_business, '_read', side_effect=lambda f, t, x, *_: words.get(x, ())):
+            got = p.step(frame, task, lambda *a, **k: None)
+        self.assertEqual((got['page'], got['level'], got['click']), ('list', coffee_business.LAST, (1667, 932)))
+        # 暂停/退出工坊/结束关卡/营业失败拆词同样认得出
+        with patch.object(coffee_business, '_read', return_value=('退出', '经营')):
+            self.assertEqual(coffee_business.end_step(None, NS(), 'pause')['page'], 'leave')
+        with patch.object(coffee_business, '_read', side_effect=[('装饰', '结束', '经营'), ('是否退出', '咖啡工坊？'), ('返', '回'), ('退', '出')]):
+            self.assertEqual(coffee_business.end_step(None, NS(), 'workshop')['page'], 'workshop_exit')
+        with patch.object(coffee_business, '_read', side_effect=[('结束', '经营', '是否结束当前', '的日常营业关卡?'), ('取', '消'), ('确', '认')]):
+            self.assertEqual(coffee_business.end_step(None, NS(), 'leave')['page'], 'end')
+        p2 = coffee_idle.IdlePlayer()
+        p2.ending = 'reward'
+        fail_map = {858: ('营业', '失败'), 615: ('退', '出'), 1110: ('重新', '挑战')}
+        with patch.object(coffee_idle, 'read_region_words', side_effect=lambda f, t, x, *_: fail_map.get(x, ())):
+            failed = p2.step(np.zeros((1080, 1920, 4), np.uint8), NS(ocr=Mock()),
+                             lambda name, *a, **k: (705, 989) if name == 'coffee_exit' else None)
+        self.assertEqual((failed['page'], failed['click']), ('campaign_exit', (705, 989)))

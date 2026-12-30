@@ -82,6 +82,7 @@ class StartCase(base.ExecutorLoopTests):
                        patch.object(StartController, '_start_gpu_driver_post_processing_check'),
                        patch.object(BaseTask, 'ocr', lambda task, **kwargs: boxes(SCENES[self.scene] or ())),
                        patch.object(rt, 'find_launcher', return_value='D:/Game/Launcher.exe'),
+                       patch.object(rt, '_launcher_conflict', return_value=None),
                        patch.object(child_title, 'task_start_page',
                                     lambda frame, task: self.scene if self.scene in ('home', 'menu') else None),
                        patch('ok.device.capture_methods.child_session.INFO_TTL', -1),  # 等窗口的时间是模拟的

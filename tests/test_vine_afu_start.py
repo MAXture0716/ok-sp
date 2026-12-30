@@ -27,9 +27,7 @@ RULES = {
     5: '手牌上限+2，可收买知情者的数量上限-1',
     6: '开局时，牌组中有26张月亮牌和26张羽毛牌',
 }
-RULE_BOX = (240, 427, 611, 514)
 STATUS_BOX = (1500, 972, 1840, 1016)
-STAGE_RULE_BOX = (455, 900, 817, 978)
 ROOM_BOX = (1464, 255, 1565, 285)
 BUTTON = (1680, 940)
 
@@ -41,7 +39,7 @@ def carousel(role=2, status=None, button=BUTTON, score=1.0, rules=None):
         marks['vine_challenge'] = (button, score)
     if role == 1:
         marks['vine_rose'] = (360, 390)
-    texts = {RULE_BOX: RULES[role] if rules is None else rules,
+    texts = {vine.CAROUSEL_RULE_BOX: RULES[role] if rules is None else rules,
              STATUS_BOX: f'已通关 0/{total}' if status is None else status}
     return dict(marks=marks, texts=texts)
 
@@ -59,7 +57,7 @@ def stage(role=2, *, resume=False, rules_anchor=True, room=True, rules=None):
                       'vine_stage_resume': (1777, 988)})
     else:
         marks['vine_stage_begin'] = (1668, 988)
-    texts = {STAGE_RULE_BOX: RULES[role] if rules is None else rules}
+    texts = {vine.STAGE_RULE_BOX: RULES[role] if rules is None else rules}
     if room:
         texts[ROOM_BOX] = '房间效果'
     return dict(marks=marks, texts=texts)
@@ -208,6 +206,33 @@ class StepSafetyTests(_Step):
     def test_title_alone_without_button_or_rules_keeps_plain_unknown(self):
         state = self.read(dict(marks={'vine_title': (158, 63)}, texts={}))
         self.assertEqual(state, {'page': 'unknown'})
+
+    def test_stage_reads_complete_rule_lines(self):
+        def read_lines(frame, task, box):
+            if box[:3] != (455, 900, 817):
+                return ''
+            # 边沁第三行在 965～990，旧框只读到 978。按相同行距再留一行。
+            return ''.join(line for line, bottom in zip(lines, (933, 961, 990, 1018)) if bottom <= box[3])
+
+        with patch.object(vine, '_text', new=read_lines):
+            for role, rule in RULES.items():
+                lines = (rule[:14], rule[14:28], rule[28:]) if role == 4 else (rule[:10], rule[10:])
+                with self.subTest(role=role):
+                    state = vine.Player().step(self.frame, self.task, hit_from(stage(role)['marks']))
+                    self.assertEqual((state['page'], state.get('label'), state.get('click')),
+                                     ('stage', '开始竞秘', (1668, 988)))
+                    if role != 1:
+                        self.assertEqual(state['chapter'], (role, 3))
+
+            lines = ('回合结束时，', '根据剩余出牌与弃牌次数，', '获得对应数量的秘密线索；', '不再获得额外线索')
+            state = vine.Player().step(self.frame, self.task, hit_from(stage(4)['marks']))
+            self.assertEqual(state.get('chapter'), (4, 3))
+
+    def test_stage_rejects_cut_or_misread_third_line(self):
+        for rule in (RULES[4][:28], RULES[4].replace('不再', '不更')):
+            state = self.read(stage(4, rules=rule))
+            self.assertEqual(state.get('unconfirmed'), '角色')
+            self.assertNotIn('click', state)
 
     def test_stage_started_directly_with_unread_rules_does_not_blame_rose_art(self):
         state = self.read(stage(rules=''))
@@ -530,7 +555,7 @@ class ReviewFixFlowTests(_Flow):
 
     def test_title_like_frames_after_begin_are_not_entry_gaps(self):
         # 点「开始竞秘」后牌局载入中，画面一度像角色页标题加乱码：不属于入口上下文，按原等待。
-        loading = dict(marks={'vine_title': (158, 63)}, texts={RULE_BOX: '乱码'})
+        loading = dict(marks={'vine_title': (158, 63)}, texts={vine.CAROUSEL_RULE_BOX: '乱码'})
         self.script(([carousel()], 'activity_challenge'), ([stage()], 'activity_stage'),
                     ([loading] * 30 + [NOTICE], None))
         result = self.run_flow()
@@ -539,7 +564,7 @@ class ReviewFixFlowTests(_Flow):
         self.assertEqual(self.keys(), ['activity_challenge', 'activity_stage'])
 
     def test_title_like_frames_after_resume_are_not_entry_gaps(self):
-        loading = dict(marks={'vine_title': (158, 63)}, texts={RULE_BOX: '乱码'})
+        loading = dict(marks={'vine_title': (158, 63)}, texts={vine.CAROUSEL_RULE_BOX: '乱码'})
         self.script(([carousel(status='进行中：难度I 4/9')], 'activity_challenge'),
                     ([stage(resume=True)], 'activity_stage'), ([loading] * 30 + [NOTICE], None))
         result = self.run_flow()

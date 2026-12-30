@@ -17,6 +17,7 @@ from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import pc_ui
 from src.daily_flow.modules.menu_rewards import ACHIEVEMENT, REPUTATION, SECOND, AchievementModule, ReputationModule
 from src.daily_flow.modules.pc_ui import page
+from src.daily_flow.modules.reward_types import UNREAD
 from src.daily_flow.modules.reward_ui import CLOSE, ESC, HOME, MENU, OVERLAY, PC, NativeReader, Profile, Snapshot, Target
 from src.daily_flow.report import display_reason
 from src.daily_flow.window_retry import INTERRUPTIONS, hard_stop
@@ -74,6 +75,14 @@ class MenuRun(unittest.TestCase):
         self.assertEqual(records, [key for key in self.sent if key != ESC])
         return result
 
+    def test_shared_menu_exit_retries_once(self):
+        rep = self.play(ReputationModule, FIRST, level(), FIRST, FIRST, WORLD)
+        self.assertEqual(self.sent, ['rep_entry', ESC, ESC, ESC])
+        self.assertTrue(rep.returned_home)
+        ach = self.play(AchievementModule, FIRST, OTHER, GONE, OTHER, FIRST, FIRST, WORLD)
+        self.assertEqual(self.sent, ['menu_arrow', 'achievement_entry', ESC, 'menu_back', ESC, ESC])
+        self.assertTrue(ach.returned_home)
+
     def test_nothing_and_menu_handover(self):
         rep = self.play(ReputationModule, WORLD, FIRST, level(), FIRST, keep=True)
         self.assertEqual(self.sent, [ESC, 'rep_entry', ESC])
@@ -108,14 +117,50 @@ class MenuRun(unittest.TestCase):
         self.assertEqual(self.sent, ['rep_entry', 'rep_level', 'rep_claim', CLOSE, ESC])
         self.assertEqual(result.verified_actions, 1)
 
+    def test_locked_level_on_open_is_no_work(self):
+        locked = page(REPUTATION, payload=('locked', 38, 39))
+        result = self.play(ReputationModule, FIRST, locked, FIRST, keep=True)
+        self.assertEqual(result.status, ModuleStatus.SKIPPED_NO_WORK)
+        self.assertIn('没有可领的声望奖励', result.note)
+        self.assertTrue(result.returned_menu)
+        self.assertEqual(result.verified_actions, 0)
+        self.assertEqual(self.sent, ['rep_entry', ESC])
+        self.assertFalse(self.journal.has_pending())
+
+    def test_page_standing_on_the_promotion_badge_picks_the_level_first(self):
+        """刚升过危情等级时，打开就停在徽章那一行：先点当前等级，再照常判断。等级和主菜单对不上就不点。"""
+        def badge(number):
+            return page(REPUTATION, (Target('rep_level', (1798, 698)),), ('badge', number, None, number))
+        result = self.play(ReputationModule, FIRST, badge(38), level(), FIRST, keep=True)
+        self.assertEqual((result.status, self.sent), (ModuleStatus.SKIPPED_NO_WORK, ['rep_entry', 'rep_level', ESC]))
+        result = self.play(ReputationModule, FIRST, badge(38), level(ready=True), GOT, level(), WORLD)
+        self.assertEqual((result.verified_actions, self.sent), (1, ['rep_entry', 'rep_level', 'rep_claim', CLOSE, ESC]))
+        self.assertFalse(self.journal.has_pending())
+        result = self.play(ReputationModule, FIRST, badge(37))
+        self.assertEqual((result.status, self.sent), (ModuleStatus.FAILED, ['rep_entry']))
+
+    def test_locked_level_must_match_menu_level(self):
+        result = self.play(ReputationModule, FIRST, page(REPUTATION, payload=('locked', 37, 39)))
+        self.assertEqual(result.status, ModuleStatus.FAILED)
+        self.assertEqual(self.sent, ['rep_entry'])
+        self.assertFalse(self.journal.has_pending())
+
+    def test_locked_level_cannot_confirm_a_claim(self):
+        locked = page(REPUTATION, payload=('locked', 38, 39))
+        result = self.play(ReputationModule, FIRST, level(ready=True), GOT, locked)
+        self.assertEqual(result.status, ModuleStatus.UNCERTAIN)
+        self.assertEqual(self.sent, ['rep_entry', 'rep_claim', CLOSE])
+        self.assertEqual(result.verified_actions, 0)
+        self.assertTrue(self.journal.has_pending())
+
     def test_wrong_selection_or_higher_level_stops(self):
         result = self.play(ReputationModule, FIRST, level(lower=39))
         self.assertEqual(self.sent, ['rep_entry'])
         self.assertIsNotNone(known_cause(result.note))
         result = self.play(ReputationModule, FIRST, level(lower=36), level(37, True))
         self.assertEqual(self.sent, ['rep_entry', 'rep_level'])
-        self.assertEqual(result.status, ModuleStatus.UNCERTAIN)
-        self.assertTrue(self.journal.has_pending())
+        self.assertEqual(result.status, ModuleStatus.FAILED)
+        self.assertFalse(self.journal.has_pending())
 
     def test_late_close_and_both_achievement_receipts(self):
         for after in (GONE, page(ACHIEVEMENT, payload=('grey',))):
@@ -198,7 +243,7 @@ class MenuVision(unittest.TestCase):
 
         self.task = SimpleNamespace(ocr=ocr, info_set=lambda *_: None)
 
-        def find(frame, features, spec, threshold):
+        def find(frame, features, spec, threshold, **part):
             name = spec.name.removeprefix('sp_auto_')
             if name == 'menu_arrow' and frame.strides[1] < 0:
                 name = 'right'
@@ -212,8 +257,39 @@ class MenuVision(unittest.TestCase):
         read_page = readers[mode].page_reader(mode) if mode in readers else None
         return pc_ui.read_pc(self.frame, self.task, None, mode, read_page=read_page)
 
+    def test_menu_level_filters_moving_pattern_before_ocr(self):
+        self.marks.update(menu_anchor=True, events_entry=True, rep_entry=True)
+        crop = self.frame[168:257, 880:1040]
+        for brightness in (60, 100):
+            crop[:] = brightness
+            crop[10:75, 35:125] = 240
+            with patch.object(self.task, 'ocr', return_value=[box('43', 80, 44)]) as ocr:
+                self.assertEqual(self.read().payload, (43,))
+                digits = ocr.call_args.kwargs['frame']
+                self.assertEqual(digits.shape, crop.shape)
+                self.assertFalse(digits[:, :30].any())
+                self.assertGreater(digits[30, 80].min(), 200)
+                self.assertEqual(crop[0, 0, 0], brightness)
+
+    def test_resized_labels_still_need_level_and_no_conflicting_button(self):
+        self.marks.update(menu_anchor=True, events_entry=True)
+        find = pc_ui.unique_hit
+
+        def resized(frame, features, spec, threshold, **options):
+            if spec.name in ('sp_auto_rep_entry', 'sp_auto_achievement_total'):
+                return options.get('scale') == 1.025 and threshold >= .84
+            return find(frame, features, spec, threshold, **options)
+
+        with patch.object(pc_ui, 'unique_hit', resized):
+            self.assertIsNone(self.read().target('rep_entry'))
+            self.words[89, 160] = [box('42', 80, 44)]
+            self.assertEqual(self.read().payload, (42,))
+            self.marks.clear()
+            self.assertEqual(self.ach(), GONE)
+            self.assertEqual(self.ach(box('全部领取', 1500, 900), box('购买', 1100, 780)).page, UNREAD)
+
     def test_menu_requires_page_and_target(self):
-        self.marks.update(menu_anchor=True, menu_label=True, rep_entry=True, right=(239, 518))
+        self.marks.update(menu_anchor=True, events_entry=True, rep_entry=True, right=(239, 518))
         self.words[89, 160] = [box('38', 80, 44)]
         self.assertEqual(self.read().target('rep_entry').point, (960, 210))
         self.assertEqual(self.read('achievement').target('menu_arrow').point, (1680, 518))
@@ -223,7 +299,7 @@ class MenuVision(unittest.TestCase):
         self.assertIsNone(self.read('achievement').target('menu_arrow'))
         self.marks.update(menu_arrow=(240, 516), achievement_entry=(1467, 453))
         self.assertEqual(self.read('achievement'), Snapshot())
-        del self.marks['menu_label']
+        del self.marks['events_entry']
         self.assertEqual(self.read('achievement'), OTHER)
 
     def test_run_and_recovery_use_the_same_menu_reader(self):
@@ -243,7 +319,7 @@ class MenuVision(unittest.TestCase):
             return self.frame.copy()
 
         def menu():
-            self.marks = dict(menu_anchor=True, menu_label=True, rep_entry=True, right=(239, 518))
+            self.marks = dict(menu_anchor=True, events_entry=True, rep_entry=True, right=(239, 518))
 
         def enter(key, point, guard):
             native.sent.append((key, point))
@@ -276,6 +352,14 @@ class MenuVision(unittest.TestCase):
         self.frame[960:1020, 1380:1700] = bright
         return self.read()
 
+    def test_reputation_label_needs_exact_text_when_template_misses(self):
+        self.rep('已领取', bright=40)
+        del self.marks['rep_current']
+        self.words[100, 342] = [box('当前声望等级', 171, 50)]
+        self.assertEqual(self.read(), level())
+        self.words[100, 342].append(box('确认', 240, 65))
+        self.assertEqual(self.read(), Snapshot(UNREAD, payload=('履迹',)))
+
     def test_reputation_states_and_ticks(self):
         self.assertEqual(self.rep('已领取', bright=40), level())
         self.assertEqual(self.rep('未达到该等级', selected=39).payload, ('locked', 38, 39))
@@ -288,13 +372,69 @@ class MenuVision(unittest.TestCase):
         self.words[56, 71] = [box('39', 35, 28)]
         self.assertIsNone(self.rep('领取').target('rep_level'))
         del self.marks['rep_current']
-        self.assertEqual(self.read(), Snapshot())
+        self.assertEqual(self.read(), Snapshot(UNREAD, payload=('履迹',)))
+
+    def test_big_level_that_is_not_found_is_read_once_more_at_half_size(self):
+        view = self.rep('已领取', bright=40)
+        self.words[103, 130] = []
+        self.words[65, 85] = [box('38', 40, 30)]
+        self.assertEqual((self.read(), view), (level(), level()))
+
+    def test_badge_is_known_by_the_level_right_below_it(self):
+        self.rep(bright=40)
+        self.words[103, 130] = []
+        self.words[56, 71] = [box('38', 35, 28)]
+        view = self.read()
+        self.assertEqual((view.payload, view.target('rep_level').point), (('badge', 38, None, 38), (1798, 698)))
+        self.words[56, 71] = [box('37', 35, 28)]       # 大号数字没读出来，下一行又不是当前等级
+        self.assertEqual(self.read(), Snapshot(UNREAD, payload=('履迹',)))
+
+    def test_list_standing_at_the_top_still_shows_the_current_level(self):
+        """声望过了 40 级：打开履迹时列表停在 80，大号位置读到 80，按钮仍是当前等级的。"""
+        from src.daily_flow.modules import menu_rewards
+        real = menu_rewards._level
+
+        def number(crop, task):
+            return int(crop[0, 0, 0]) or None if crop.shape[:2] == (56, 71) else real(crop, task)
+
+        def rows(*numbers):
+            for y, n in zip((636, 696, 756, 816, 876), numbers):
+                self.frame[y-28, 1765] = n
+        with patch.object(menu_rewards, '_level', number):
+            rows(80, 79, 78, 77, 76)
+            self.assertEqual(self.rep('已领取', selected=80, bright=40), level())
+            self.assertEqual(self.rep('一键领取', selected=80), level(ready=True))
+            for numbers in ((80, 79, 0), (80, 78, 77), (79, 78, 77)):
+                rows(*numbers)
+                self.assertEqual(self.rep('已领取', selected=80, bright=40), Snapshot(UNREAD, payload=('履迹',)))
+
+    def test_only_a_unique_ticked_level_resolves_a_lower_claim(self):
+        module = ReputationModule(Profile(execution_scope=PC))
+        match = {'level': '38', 'selected': '36'}
+        reader = module.review_reader(match)('reputation')
+        self.rep('已领取', bright=40)
+        self.marks[698] = True
+        self.words[56, 71] = [box('36', 35, 28)]
+
+        def check():
+            view = pc_ui.read_pc(self.frame, self.task, None, module.mode, read_page=reader)
+            return module.review_reason(view, match)
+
+        ambiguous = pc_ui.read_pc(self.frame, self.task, None, module.mode, read_page=reader)
+        self.assertEqual(ambiguous, Snapshot(UNREAD, payload=('履迹',)))  # 四行都读成了同一等级
+        self.frame[670:726, 1765:1836] = 230
+        original = self.task.ocr
+        self.task.ocr = lambda frame, **opts: ([] if frame.shape[:2] == (56, 71) and not frame.any()
+                                                else original(frame, **opts))
+        self.assertIn('36 级已打勾', check())
+        self.marks.clear()
+        self.assertFalse(check())
 
     def test_no_dim_paid_or_ambiguous_reputation_target(self):
         for labels in (('已领取',), ('未达到该等级',), ('领取', '50'), ('领取', '商城'), ('破幕领取',), ('领取', '领取')):
-            self.assertEqual(self.rep(*labels), Snapshot())
-        self.assertEqual(self.rep('领取', bright=50), Snapshot())
-        self.assertEqual(self.rep('领取', selected=39), Snapshot())
+            self.assertEqual(self.rep(*labels), Snapshot(UNREAD, payload=('履迹',)))
+        self.assertEqual(self.rep('领取', bright=50), Snapshot(UNREAD, payload=('履迹',)))
+        self.assertEqual(self.rep('领取', selected=39), Snapshot(UNREAD, payload=('履迹',)))
 
     def ach(self, *buttons, bright=230, alone='一键领取'):
         self.marks.update(achievement_title=True, achievement_total=True)
@@ -306,6 +446,22 @@ class MenuVision(unittest.TestCase):
             self.frame[y-15:y+15, x-80:x+80] = bright
         return self.read('achievement')
 
+    def test_restart_does_not_mistake_unreadable_bright_button_for_gone(self):
+        module = AchievementModule(Profile(execution_scope=PC))
+        reader = module.review_reader({'x': '1520', 'y': '990'})('achievement')
+        self.assertEqual(self.ach(), GONE)
+        self.frame[970:1010, 1420:1620] = 230
+        self.assertEqual(pc_ui.read_pc(self.frame, self.task, None, 'achievement', read_page=reader), Snapshot())
+
+    def test_restart_needs_clear_evidence_at_the_old_button(self):
+        module = AchievementModule(Profile(execution_scope=PC))
+        reader = module.review_reader({'x': '1520', 'y': '990'})('achievement')
+        self.ach()
+        for bright, expected in ((120, UNREAD), (40, ACHIEVEMENT)):
+            self.frame[970:1010, 1420:1620] = bright
+            view = pc_ui.read_pc(self.frame, self.task, None, 'achievement', read_page=reader)
+            self.assertEqual(view.page, expected)
+
     def test_achievement_only_on_overview(self):
         self.assertEqual(self.ach(), GONE)
         for x, y in ((1200, 300), (500, 900), (960, 540)):
@@ -313,28 +469,28 @@ class MenuVision(unittest.TestCase):
             self.assertEqual(view.target('achievement_claim').point, (x, y))
             self.assertEqual(self.ach(box('一键领取', x, y), bright=60).payload, ('grey',))
         del self.marks['achievement_total']
-        self.assertEqual(self.read('achievement'), Snapshot())
+        self.assertEqual(self.read('achievement'), Snapshot(UNREAD, payload=('成就',)))
 
     def test_current_client_calls_the_button_claim_all(self):
         button = box('全部领取', 1752, 988)
-        self.assertEqual(self.ach(button), Snapshot())  # 总览和单独看按钮读到的字不一样，不点
+        self.assertEqual(self.ach(button), Snapshot(UNREAD, payload=('成就',)))  # 总览和单独看按钮读到的字不一样，不点
         self.assertEqual(self.ach(button, alone='全部领取').target('achievement_claim').point, (1752, 988))
 
     def test_no_paid_or_ambiguous_achievement_target(self):
         button = box('一键领取', 1500, 980)
         for label in ('领取', '已领取', '一键领取6元', '一键领取商城', '破幕一键领取'):
-            self.assertEqual(self.ach(box(label, 1500, 980)), Snapshot())
+            self.assertEqual(self.ach(box(label, 1500, 980)), Snapshot(UNREAD, payload=('成就',)))
         for label in ('商城', '破幕', '60', '一键领取'):
-            self.assertEqual(self.ach(button, box(label, 1600, 980)), Snapshot())
+            self.assertEqual(self.ach(button, box(label, 1600, 980)), Snapshot(UNREAD, payload=('成就',)))
         self.assertIsNone(self.ach(box('一键领取', 300, 300)).target('achievement_claim'))
-        self.assertEqual(self.ach(button, bright=120), Snapshot())
+        self.assertEqual(self.ach(button, bright=120), Snapshot(UNREAD, payload=('成就',)))
         self.words.clear()
-        self.assertEqual(self.read('achievement'), Snapshot())
+        self.assertEqual(self.read('achievement'), Snapshot(UNREAD, payload=('成就',)))
 
     def test_small_price_only_seen_up_close(self):
         self.assertEqual(self.ach(box('一键领取', 1520, 990)), READY)
         self.words[60, 320].append(box('60', 260, 30))
-        self.assertEqual(self.read('achievement'), Snapshot())
+        self.assertEqual(self.read('achievement'), Snapshot(UNREAD, payload=('成就',)))
 
     def test_missing_text_with_same_bright_button_is_not_a_receipt(self):
         window = SimpleNamespace(hwnd=3)

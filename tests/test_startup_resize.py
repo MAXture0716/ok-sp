@@ -22,7 +22,7 @@ except ModuleNotFoundError:
 import src
 from src import game_start, log_overlay
 from src.config import GAME_CLASS, GAME_EXE
-from src.startup_resize import StartupResize
+from src.startup_resize import LOADING, StartupResize, resize_page
 
 HWND, OTHER = 42, 99
 PATH = 'D:/Game/' + GAME_EXE
@@ -90,6 +90,10 @@ class Desktop:
             return self.reuse_frame
         w, h = self.frame_size or self.size
         return np.zeros((h, w, 3), np.uint8)
+
+    def preview(self):
+        """调窗前的画面，和调窗后核对尺寸的帧分开安排。"""
+        return np.full((*self.size[::-1], 3), 80, np.uint8)
 
 
 class HwndDouble:
@@ -161,7 +165,7 @@ def stub_modules(desktop, og, communicate, listener):
             return True
 
         def get_frame(self, busy_wait=0):
-            frame = desktop.frame()
+            frame = desktop.frame() if busy_wait else desktop.preview()
             if frame is not None:
                 self.hwnd_window.report_frame_size(frame.shape[1], frame.shape[0])
             return frame
@@ -183,13 +187,14 @@ def stub_modules(desktop, og, communicate, listener):
         find_all_visible_windows=lambda: [(desktop.hwnd, 'SilverPalace', GAME_EXE, desktop.path)])
     return {
         'psutil': module('psutil', Error=type('PsError', (Exception,), {}), process_iter=lambda fields: [],
+                         NoSuchProcess=type('NoSuchProcess', (Exception,), {}),
                          Process=lambda pid: SimpleNamespace(create_time=lambda: desktop.started,
                                                              exe=lambda: desktop.path)),
         'pywintypes': module('pywintypes', error=type('WinError', (Exception,), {})),
         'win32api': module('win32api', GetAsyncKeyState=lambda key: 0, MonitorFromWindow=lambda h, flags: 1,
                            GetMonitorInfo=lambda m: {'Monitor': (0, 0, *desktop.screen), 'Work': desktop.work}),
         'win32con': module('win32con', MONITOR_DEFAULTTONEAREST=2, SW_SHOWMAXIMIZED=3, SW_RESTORE=9,
-                           SWP_NOZORDER=4, SWP_NOACTIVATE=16),
+                           SWP_NOZORDER=4, SWP_NOACTIVATE=16, SWP_NOSIZE=1, SWP_NOSENDCHANGING=1024),
         'win32gui': gui,
         'win32process': module('win32process', GetWindowThreadProcessId=lambda h: (1, desktop.pid)),
         'win32security': module('win32security'),
@@ -197,6 +202,8 @@ def stub_modules(desktop, og, communicate, listener):
         'PySide6': module('PySide6'),
         'PySide6.QtCore': module('PySide6.QtCore', QStandardPaths=Mock(), QLockFile=Mock()),
         'ok': module('ok', og=og, DoNothingInteraction=type('DoNothing', (), {})),
+        'ok.task.exceptions': module('ok.task.exceptions', FinishedException=RuntimeError,
+                                     TaskDisabledException=RuntimeError),
         'ok.util': module('ok.util', win32_window=window_api),
         'ok.util.win32_window': window_api,
         'ok.core': module('ok.core'),
@@ -206,6 +213,8 @@ def stub_modules(desktop, og, communicate, listener):
         'ok.device.capture_methods.windows_graphics': module(
             'ok.device.capture_methods.windows_graphics', WindowsGraphicsCaptureMethod=Capture),
         'ok.device.interaction_methods': module('ok.device.interaction_methods'),
+        'ok.device.interaction_methods.post_message': module(
+            'ok.device.interaction_methods.post_message', PostMessageInteraction=Interaction),
         'ok.device.interaction_methods.pynput': module(
             'ok.device.interaction_methods.pynput', PynputInteraction=Interaction),
     }
@@ -239,6 +248,9 @@ class StartHarness(unittest.TestCase):
             sys.modules.pop(name, None)
         self.windows = importlib.import_module('src.windows')
         self.live = importlib.import_module('src.estate_live')
+        # 测试进程的真实 PID 也可能是模拟游戏的 7 或 8。
+        host_os = SimpleNamespace(path=self.live.os.path, getpid=lambda: 1)
+        self.enterContext(patch.object(self.live, 'os', host_os))
         capture = stubs['ok.device.capture_methods.windows_graphics'].WindowsGraphicsCaptureMethod(self.window)
         self.manager = SimpleNamespace(config={}, hwnd_window=self.window, capture_method=capture, do_refresh=Mock())
         self.og.device_manager = self.manager
@@ -329,6 +341,179 @@ class StartHarness(unittest.TestCase):
         self.assertEqual(kinds[-1], 'approve')
         self.assertGreaterEqual(kinds.count('frame'), 2)
         self.assertEqual((self.approved[0].hwnd, self.approved[0].size), (HWND, size))
+
+
+@unittest.skipIf(np is None, '需要 NumPy 与 OpenCV')
+class LoadTest(StartHarness):
+    def test_global_title_between_prompt_flashes_still_allows_resize(self):
+        def label(name, x, y):
+            return SimpleNamespace(name=name, x=x, y=y, width=60, height=28)
+        boxes = [label(name, 1830, 255+100*i) for i, name in enumerate(('公告', '设置', '登出', '修复'))]
+        boxes.extend([label('白银之城', 920, 480), label('Asia', 930, 870)])
+        frame = np.full((1080, 1920, 3), 90, np.uint8)
+        with patch('src.startup_resize.title_screen', return_value=('other', boxes)):
+            self.assertEqual(resize_page(frame, object()), 'title')
+            boxes.append(label('正在更新', 920, 920))
+            self.assertEqual(resize_page(frame, object()), 'loading')
+            boxes.pop()
+            boxes.append(label('确认', 930, 650))
+            self.assertEqual(resize_page(frame, object()), 'other')
+            boxes.pop()
+            boxes.pop()
+            self.assertEqual(resize_page(frame, object()), 'other')
+
+    def test_progress_bar_and_text_on_different_screens(self):
+        self.build(SMALL)
+        task = SimpleNamespace(ocr=lambda **kwargs: words)
+        for w, h in ((2560, 1600), (2520, 1080), (1440, 1080), FULL_HD, SMALL):
+            with self.subTest(size=(w, h)):
+                frame = np.full((h, w, 3), 45, np.uint8)
+                frame[:h//2] = 120
+                words = [SimpleNamespace(name='点击进入', x=900, y=665)]
+                self.assertEqual(resize_page(frame, task), 'title')
+                y = int(.92*h)
+                frame[y:y+round(.004*h), int(.34*w):int(.66*w)] = 100
+                frame[y:y+round(.004*h), int(.34*w):int(.35*w)] = 255
+                self.assertEqual(resize_page(frame, task), 'loading')
+                frame[y:] = 45
+                for text in ('正在编译着色器，请耐心等待', '检查资源', '正在更新', '45.93％'):
+                    words.append(SimpleNamespace(name=text, x=950, y=980))
+                    self.assertEqual(resize_page(frame, task), 'loading')
+                    words.pop()
+
+    def test_two_independent_pictures_of_the_same_page_and_window(self):
+        desktop = self.build(SMALL)
+        target = self.windows._identify(self.windows._visible_game())
+        sizing = StartupResize(launched=True)
+        frame = desktop.preview()
+        with patch('src.startup_resize.resize_page', new=lambda *_: page):
+            page = 'title'
+            self.assertTrue(sizing.wait_for_load(target, frame, None, 0))
+            self.assertTrue(sizing.wait_for_load(target, frame.view(), None, 4))
+            self.assertTrue(sizing.wait_for_load(target, frame.copy(), None, 5))
+            page = 'game'
+            self.assertTrue(sizing.wait_for_load(target, frame.copy(), None, 9))
+            desktop.hwnd = OTHER
+            other = self.windows._identify(self.windows._visible_game())
+            self.assertTrue(sizing.wait_for_load(other, frame.copy(), None, 13))
+            self.assertTrue(sizing.wait_for_load(other, frame.copy(), None, 15.9))
+            self.assertFalse(sizing.wait_for_load(other, frame.copy(), None, 16))
+
+    def test_running_game_waits_only_after_loading_is_seen(self):
+        for loading in (False, True):
+            with self.subTest(loading=loading):
+                desktop = self.build((1920, 1200))
+                changed = []
+                desktop.after_resize = lambda: changed.append(desktop.now)
+                def read(*_):
+                    if not loading:
+                        return 'other'
+                    return 'loading' if desktop.now < 10 else 'title'
+                with patch('src.startup_resize.resize_page', new=read), patch.object(log_overlay, 'push') as log:
+                    self.assertTrue(self.start(), self.error())
+                if loading:
+                    self.assertEqual(changed, [13])
+                    log.assert_called_once_with(LOADING)
+                else:
+                    self.assertEqual(changed, [5])
+                    log.assert_not_called()
+
+    def test_stuck_compilation_never_resizes(self):
+        desktop = self.build(SMALL)
+        picture = desktop.preview()
+        picture[490:492, 330:630] = 245
+        desktop.preview = picture.copy
+        with patch.object(log_overlay, 'push') as log:
+            self.assertFalse(self.start())
+        self.assertEqual(desktop.resizes, [])
+        self.assert_stopped('游戏还在加载，未改分辨率')
+        self.assertEqual(desktop.now, 305)
+        log.assert_called_once_with(LOADING)
+
+    def test_exit_while_waiting_or_after_resize(self):
+        from src.daily_flow.failure import known_cause
+        for waiting in (True, False):
+            with self.subTest(waiting=waiting):
+                desktop = self.build(SMALL)
+                def exit_game():
+                    self.windows._visible_game = lambda: None
+                    self.windows.psutil.Process = Mock(side_effect=self.windows.psutil.NoSuchProcess)
+                if waiting:
+                    desktop.preview = desktop.frame
+                    self.at(7, exit_game)
+                else:
+                    desktop.after_resize = exit_game
+                self.assertFalse(self.start())
+                self.assertEqual(self.error(), '游戏自己退出了。先不开助手单独进一次游戏，进去后把分辨率改成 16:9，再开助手')
+                self.assertIsNotNone(known_cause(self.error()))
+                self.assertEqual(len(desktop.resizes), 0 if waiting else 1)
+                self.assertLess(desktop.now, 20 if waiting else 10)    # 还没绑定时多等几秒，看是不是换成正式的窗口
+
+    def test_temporary_window_may_hand_over_to_the_real_game(self):
+        """还没绑定的小窗口关了、进程也没了，过一会儿正式的窗口才出来：接着等。一直不出来才当成退出。"""
+        for gap in (1, 8, 30):
+            with self.subTest(gap=gap):
+                desktop = self.build(SMALL)
+                desktop.preview = desktop.frame
+                visible = self.windows._visible_game
+
+                def gone():
+                    self.windows._visible_game = lambda: None
+                    desktop.started = 2.
+
+                def real():
+                    desktop.size, self.windows._visible_game = FULL_HD, visible
+                self.at(7, gone)
+                self.at(7+gap, real)
+                self.assertEqual(self.start(), gap < 10, self.error())
+                if gap < 10:
+                    self.assertEqual([target.started for target in self.approved], [2.])
+                else:
+                    self.assertEqual(self.error(), game_start.GAME_EXITED)
+                    self.assertLess(desktop.now, 18)
+
+    def test_bound_game_that_exits_stops_at_once(self):
+        desktop = self.build(FULL_HD)
+        self.og.device_manager.capture_method = None        # 已经绑定，还在等截图
+
+        def exit_game():
+            self.windows._visible_game = lambda: None
+            desktop.started = 2.
+        self.at(7, exit_game)
+        self.assertFalse(self.start())
+        self.assertEqual(self.error(), game_start.GAME_EXITED)
+        self.assertLess(desktop.now, 8)
+
+    def test_exit_notification_just_after_handover(self):
+        desktop = self.build(SMALL)
+        self.windows.install_launcher_closer(self.og.app)
+        notify = self.communicate.notification.connect.call_args.args[0]
+        self.assertTrue(self.start(), self.error())
+        notify('Game Exited')  # 窗口消失，进程还在
+        self.assertEqual(self.notices(), [])
+        desktop.started += 1  # 原进程已退出，进程号被复用
+        notify('Game Exited')
+        notify('Game Exited')
+        self.assertEqual(self.notices(), [game_start.GAME_EXITED])
+
+    def test_exit_notice_requires_a_recent_change(self):
+        for size, delay in ((FULL_HD, 0), (SMALL, 31)):
+            with self.subTest(size=size, delay=delay):
+                desktop = self.build(size, resize=FULL_HD)
+                self.windows.install_launcher_closer(self.og.app)
+                notify = self.communicate.notification.connect.call_args.args[0]
+                self.assertTrue(self.start(), self.error())
+                desktop.now += delay
+                desktop.started += 1
+                notify('Game Exited')
+                self.assertEqual(self.notices(), [])
+
+    def test_f10_while_waiting_does_not_resize(self):
+        desktop = self.build(SMALL, resize=FULL_HD)
+        desktop.preview = desktop.frame
+        self.at(8, lambda: setattr(self.f10, 'return_value', True))
+        self.assertFalse(self.start())
+        self.assertEqual((desktop.resizes, desktop.now, self.approved), ([], 8, []))
 
 
 @unittest.skipIf(np is None, '需要 NumPy 与 OpenCV')

@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="zh-Hans" class="starting">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>OK-SP</title>
+<!-- Everything comes with the page, and it only ever talks to the PC that serves it. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:">
+<meta name="theme-color" content="#8db8ec" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#10182a" media="(prefers-color-scheme: dark)">
+<link rel="icon" type="image/svg+xml" href="icons/app.svg">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="OK-SP">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app"></div>
+<div id="toast" role="status"></div>
+<noscript>请允许这个网页运行 JavaScript。</noscript>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

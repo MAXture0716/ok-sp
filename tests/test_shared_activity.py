@@ -10,7 +10,7 @@ from src.daily_flow.modules import coffee_reward as coffee, vine_reward as vine
 
 
 def preview(shares, balance=80):
-    return vine.Reward('ready', '竞秘胜利', balance, (1300, 990), shares, 3,
+    return vine.Reward('ready', '竞秘胜利', balance, 300, (1300, 990), shares, 3,
                        (795, 524) if shares > 1 else None)
 
 
@@ -41,16 +41,25 @@ class SharedActivityTests(unittest.TestCase):
                                  Mock(), authorized)
 
     def coffee_claim(self, price=20, after=80):
-        ready = coffee.Reward('ready', 100, price, (1298, 990), 0)
-        paid = coffee.Reward('paid', after, 0, None, price * 1000)
+        ready = coffee.Reward('ready', 100, 300, price, (1298, 990), 0)
+        paid = coffee.Reward('paid', after, 300, 0, None, price * 1000)
         return self.claim(coffee, [ready]*3 + [paid]*26, 20)
+
+    def test_high_balance_is_saved_as_points_and_resumed(self):
+        before = coffee.Reward('ready', 405, 350, 20, (1298, 990), 0)
+        after = coffee.Reward('paid', 385, 350, 0, None, 20000)
+        self.assertEqual(self.claim(coffee, [before]*3 + [after]*2, 20), 20)
+        saved = self.shared.snapshot()
+        self.assertEqual(saved['entries'], [['first', 20, 405, 385]])
+        resumed = reward_budget.ResourceBudget.resume(saved)
+        self.assertEqual((resumed.remaining, resumed.balance), (12, 385))
 
     def test_idle_then_vine_reduces_to_two_whole_shares_and_stops(self):
         self.task.idle_clear = True
         self.task.config = {'消耗模式': '部分', '部分领取次数': 1}
         self.assertEqual(self.coffee_claim(), 20)
         self.task.config = {'领取次数': 3}
-        paid = vine.Reward('paid', '竞秘胜利', 70, shares=2)
+        paid = vine.Reward('paid', '竞秘胜利', 70, 300, shares=2)
         self.assertEqual(self.claim(vine, [preview(3)]*3 + [preview(2)]*2 + [paid]*2, 15), 10)
         self.assertEqual(self.shared.spent, 30)
         blocked = self.claim(vine, [preview(3, 70)]*3, 15)
@@ -98,7 +107,7 @@ class SharedActivityTests(unittest.TestCase):
         self.assertEqual(self.clicks, ['coffee_claim'])
 
     def test_vine_regeneration_is_not_an_exact_balance_change(self):
-        paid = vine.Reward('paid', '竞秘胜利', 76)
+        paid = vine.Reward('paid', '竞秘胜利', 76, 300)
         with self.assertRaises(vine.RewardUncertain):
             self.claim(vine, [preview(1)]*3 + [paid]*2, 5)
         self.assertEqual(self.shared.pending, 'first')
@@ -106,8 +115,16 @@ class SharedActivityTests(unittest.TestCase):
         self.journal.mark_uncertain.assert_called_once()
         self.assertEqual(self.clicks, ['vine_claim'])
 
+    def test_vine_unread_amount_cannot_hide_a_cap_change(self):
+        paid = vine.Reward('paid', '竞秘胜利', 70, 350, shares=0)
+        with self.assertRaises(vine.RewardUncertain):
+            self.claim(vine, [preview(2)]*3 + [paid]*vine.UNREAD_FRAMES, 10)
+        self.assertEqual(self.shared.spent, 0)
+        self.assertTrue(self.shared.pending)
+        self.journal.mark_uncertain.assert_called_once()
+
     def test_vine_unread_amount_charges_only_after_verified_balance(self):
-        paid = vine.Reward('paid', '竞秘胜利', 70, shares=0)
+        paid = vine.Reward('paid', '竞秘胜利', 70, 300, shares=0)
         result = self.claim(vine, [preview(2)]*3 + [paid]*vine.UNREAD_FRAMES, 10)
         self.assertEqual(result.reason, 'amount_unread')
         self.assertEqual(self.shared.spent, 10)

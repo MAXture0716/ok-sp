@@ -26,10 +26,10 @@ class PrPartsTests(unittest.TestCase):
         self.assertLess(check, installs[0])
 
     def test_each_file_runs_in_exactly_one_group(self):
-        self.assertEqual(re.findall(r'^ +- part: (\d+)$', WORKFLOW, re.M), ['1', '2', '3', '4'])
+        self.assertEqual(re.findall(r'^ +- part: (\d+)$', WORKFLOW, re.M), ['1', '2', '3', '4', '5'])
         patterns = re.findall(r"^ +pattern: '([^']+)'$", WORKFLOW, re.M)
-        self.assertEqual(len(patterns), 4)
-        self.assertIn("python -m unittest discover -s tests -p '${{ matrix.pattern }}' -v", WORKFLOW)
+        self.assertEqual(len(patterns), 5)
+        self.assertIn("python -X faulthandler -m unittest discover -s tests -p '${{ matrix.pattern }}' -v", WORKFLOW)
         names = {path.name for path in TESTS.glob('test*.py')}
         # 包括短文件名、尚未出现的首字母和后缀。
         chars = ascii_letters + digits + '_中'
@@ -42,8 +42,25 @@ class PrPartsTests(unittest.TestCase):
     def test_original_check_needs_every_group(self):
         parts, check = WORKFLOW.split('\n  offline:\n')
         self.assertIn('fail-fast: false\n', parts)
-        self.assertIn('    name: Windows x64 / Python 3.12\n    needs: parts\n    if: always() && (', check)
+        self.assertIn('    name: Windows x64 / Python 3.12\n    needs: [parts, ruff]\n    if: always() && (', check)
         self.assertIn('test "${{ needs.parts.result }}" = success', check)
+        self.assertIn('test "${{ needs.ruff.result }}" = success', check)
+
+    def test_ruff_compares_the_same_merge_as_windows(self):
+        parts, rest = WORKFLOW.split('\n  ruff:\n')
+        lint = rest.split('\n  offline:\n')[0]
+        ref = "ref: ${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || github.sha }}"
+        self.assertIn(ref, parts)
+        self.assertIn(ref, lint)
+        self.assertIn('fetch-depth: 2', lint)
+        self.assertIn('persist-credentials: false', lint)
+        self.assertIn('git rev-parse --verify HEAD^2', lint)
+        self.assertIn("git diff --quiet --diff-filter=AMRT HEAD^1 HEAD", lint)
+        self.assertEqual(lint.count("if: steps.diff.outputs.python == 'true'"), 2)
+        self.assertIn('--require-hashes -r tools/requirements-ruff.txt', lint)
+        self.assertIn('python -I tools/ruff_changed.py --base HEAD^1', lint)
+        self.assertNotIn('continue-on-error', lint)
+        self.assertNotIn('--fix', lint)
 
 
 if __name__ == '__main__':

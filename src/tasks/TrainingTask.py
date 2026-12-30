@@ -6,12 +6,15 @@ from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import (
     combat, energy_refill, training_goal, training_options, training_queue, training_run)
 from src.daily_flow.modules.training_nav import prepare
+from src.daily_flow import battle_mode
 from src import task_settings
 from src.daily_flow import stop_outcome
 from src.tasks.CombatTask import TIMEOUT, CombatTask
 
 
 class TrainingTask(CombatTask):
+    needs_camera = True
+
     evidence = ((training_run.EFFECTIVE, '有效场数'), ('历练导航', '最后导航状态'), ('历练补找', '补找'), *CombatTask.evidence)
     _receipt = _queue = None  # 本轮回执和队列进度，只供停止说明读取
     _potions = None  # 本次运行已用的体力药，按培养目标换副本时合并计数
@@ -19,10 +22,10 @@ class TrainingTask(CombatTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = '自动历练'
-        self.description = '从大世界、主菜单或历练页开始，打最高已解锁难度。授权后才消耗精力。按住 F10 停止。'
+        self.description = '从大世界、主菜单或历练页开始，打最高已解锁难度。授权后才消耗精力。按 F10 停止。'
         self.instructions = ('从大世界、主菜单或历练页开始。自动打最高已解锁难度，默认一场。授权后默认单倍 30 精力，可选双倍 60 精力。'
                              '可设连续挑战场数、本轮总预算（含首场）和预留精力。运行开始时显示本轮预计最多消耗。战斗中接手不领奖，也不续战。'
-                             '也可编排多个副本的队列，各项共用本轮预算。窗口失焦、遮挡、手动操作或按住 F10 时停止并松开按键。')
+                             '也可编排多个副本的队列，各项共用本轮预算。窗口失焦、遮挡、手动操作或按 F10 停止并松开按键。')
         self.default_config.pop(combat.SINGLE, None)
         training_run.configure(self)
         training_queue.configure(self)
@@ -38,7 +41,7 @@ class TrainingTask(CombatTask):
             self, [training_run.TARGET, training_goal.GOAL, training_run.ALLOW, training_run.RATE, energy_refill.LIMIT],
             [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge'], combat.FINISH, combat.LOCK_ONCE,
              '大招 Q', '技能 E', training_run.RUNS, training_run.BUDGET, training_run.RESERVE,
-             ENABLE, QUEUE, TIMEOUT],
+             ENABLE, QUEUE, battle_mode.restore_option(self), TIMEOUT],
             descriptions={**combat.DESCRIPTIONS,
                           training_goal.GOAL: '打培养目标列表里第一个能自动打的，没有才打上方副本。',
                           training_goal.ONLY: '关：看全部材料。开：只看当前危情等级用得上的材料。',
@@ -121,6 +124,8 @@ class TrainingTask(CombatTask):
             raise
         self._show_queue(report, report.stop)
         self.check_exit_policy()
+        if not report.stop:
+            battle_mode.put_back(self, native, lease, journal)
         self.show_outcome(result)
 
     def _run_goal(self, native, lease, journal):
@@ -132,25 +137,21 @@ class TrainingTask(CombatTask):
             self._refuse(plan.reason)
             return True
         self.info_set(training_run.ESTIMATE, plan.text())
-        skipped = []
-        while True:
-            try:
-                target = training_goal.choose(self, native, lease, journal, prepare, skipped)
-            except training_goal.NoGoal as error:
-                self.info_set(training_goal.RESULT, stop_outcome.shown_text(f'{error}，改打上方副本'))
-                return False
-            except training_run.TrainingSkip as error:
-                self._refuse(str(error))
-                return True
-            unavailable = self._run_target(native, lease, journal, target, goal=True)
-            if not unavailable:
-                return True
-            # 只有点击本副本后读到不能直达、且已确认退回，才换列表中的下一个。
-            if not training_goal.leave(self, native, lease, journal, target):
-                reason = f'{target}：{unavailable}，且未确认回到大世界或主菜单，已停止'
-                self.show_outcome(training_run.TrainingSkip(reason), reason)
-                return True
-            skipped.append(target)
+
+        def play(target):
+            return self._run_target(native, lease, journal, target, goal=True)
+
+        selection = training_goal.Selection()
+        try:
+            selection.run(self, native, lease, journal, prepare, play)
+        except training_goal.ReturnFailed as error:
+            self.show_outcome(error, str(error))
+        except training_run.TrainingSkip as error:
+            self._refuse(str(error))
+        if selection.fallback is not None:
+            self.info_set(training_goal.RESULT, stop_outcome.shown_text(f'{selection.fallback}，改打上方副本'))
+            return False
+        return True
 
     def _run_target(self, native, lease, journal, target, *, goal=False):
         """打一个副本。按培养目标运行时，未入场且确认不能直达则返回原因，由调用方换下一个。"""
@@ -163,8 +164,7 @@ class TrainingTask(CombatTask):
             result = training_run.run_training(self, native, lease, journal, prepare=prepare, target=target,
                                                receipt=receipt, potions=self._potions, **({'chosen': chosen} if goal else {}))
         except training_run.TrainingSkip as error:
-            if (goal and isinstance(error, training_run.TargetUnavailable) and not journal.has_pending()
-                    and not any(r.entered or r.submitted for r in receipt.rounds)):
+            if goal and training_goal.can_retry(error, journal, receipt):
                 return str(error)
             result, skipped = f'未继续历练，{error}', error
             if receipt.planned_runs is None:
@@ -178,6 +178,8 @@ class TrainingTask(CombatTask):
             self._show_rounds(receipt, None if verified >= receipt.planned_runs
                               else str(result).splitlines()[-1])
         self.check_exit_policy()
+        if not skipped:
+            battle_mode.put_back(self, native, lease, journal)
         self.show_outcome(skipped or result, result)
         return None
 
@@ -192,6 +194,7 @@ class TrainingTask(CombatTask):
             journal = journal.for_module('training')
             journal.assert_clear()
             native = self.executor.interaction.foreground_input()
+            battle_mode.begin(self)
             try:
                 try:
                     queue = training_queue.read(self.config)
@@ -212,6 +215,7 @@ class TrainingTask(CombatTask):
                     return
                 self._run_target(native, lease, journal, target)
             finally:
+                battle_mode.put_back(self)
                 monitors = native.hwnd_window.visible_monitors
                 if native in monitors:
                     monitors.remove(native)

@@ -1,0 +1,9 @@
+target-version = "py312"
+line-length = 120
+
+[lint]
+# 先检查明显错误、导入和容易误读的写法。暂不要求历史文件统一排版或排序。
+select = ["E4", "E7", "E9", "F", "W291", "W293", "W605"]
+
+[format]
+quote-style = "single"

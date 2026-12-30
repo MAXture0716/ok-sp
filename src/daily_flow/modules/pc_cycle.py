@@ -1,12 +1,17 @@
 """国服 PC 路径。取帧、双帧确认、动作前复读和提交都由 RewardModule 提供。"""
+from src.daily_flow.menu import TODO_LOCKED
+from src.daily_flow.reconnect import recoveries
 from src.daily_flow.contracts import ModuleStatus
 from src.daily_flow.daily_plan import plan_roam
+from src.daily_flow.modules.esc_retry import (
+    HOLD as _ESC_HOLD, QUIET as _ESC_QUIET, TOTAL as _ESC_TOTAL, settled_after_retry,
+)
 from src.daily_flow.modules.reward_types import (
-    HOME, MENU, SIGN, EVENTS, MAIL, ROAM, OVERLAY, CLOSE, ESC, ENTRY, TODO_TRAINING,
+    HOME, MENU, SIGN, EVENTS, MAIL, ROAM, OVERLAY, CLOSE, PASS_CONFIRM, ESC, ENTRY, TODO_TRAINING,
     TRACK, TASKS, READY, DONE, FlowError, PRESEND_REJECTED, UnstableEvidence,
 )
 from src.daily_flow.window_retry import INTERRUPTIONS
-from src.daily_flow.modules.detective_reader import verified as pass_verified, weekly_refused
+from src.daily_flow.modules.detective_reader import verified as pass_verified, weekly_full, weekly_refused
 from src.daily_flow.modules.pass_xp import WEEKLY_FULL, WEEKLY_LIMIT
 from src.daily_flow.modules import roam_paging
 from src.daily_flow.modules.roam_reader import Arrival, ReceiptWatch, recheck_reason, receipt_same
@@ -21,11 +26,9 @@ _RETREAT = {
 }
 
 
-# #103：只有邮件页在首次 Esc 后可有限补按。按模式启用，其他模块照旧只按一次。
+# #103：玩法内部仅邮件页可补按。最后从主菜单返回时各模块共用一次补按机会。
 _ESC_RETRY = {'mail': MAIL}
-# 切页留出的读取数、补按上限；补按后须守住的读取数（迟到的按键在此期间落地）与末尾连续不变的帧数；
-# 全部等待共用的读取数，足够 3 次补按各自守满。
-_ESC_SETTLE, _ESC_RETRIES, _ESC_HOLD, _ESC_QUIET, _ESC_TOTAL = 16, 3, 32, 4, 96
+_ESC_SETTLE, _ESC_RETRIES = 16, 3
 
 
 def leave_with_retry(before, destinations, stable, send, gateway, module=None):
@@ -33,6 +36,8 @@ def leave_with_retry(before, destinations, stable, send, gateway, module=None):
     与发送前确认的页面完全相同、无待核验记录、未失焦或接管、剩余读取足以核验时才补按，
     补按仍经网关发送前复读。补按过就守住 _ESC_HOLD 次读取，按最后连续不变的页面报告，
     不把迟到的按键留给下一项。未知页、弹层或页面状态变化只等待，用完共用次数即停止。"""
+    menu_exit = before.page == MENU
+    retries = 1 if menu_exit else _ESC_RETRIES
     used = 0
 
     def counted(predicate):
@@ -58,7 +63,7 @@ def leave_with_retry(before, destinations, stable, send, gateway, module=None):
                 streak = 0  # 没有画面证据，连续计数作废
                 continue
             view, streak = (view, streak + 1) if frame == view else (frame, 1)
-        if not arrived(view):
+        if not arrived(view) and not (menu_exit and view.page == MENU):
             raise UnstableEvidence('补按 Esc 后页面未稳定')
         if module is not None:
             module._esc_unsettled = None
@@ -68,12 +73,16 @@ def leave_with_retry(before, destinations, stable, send, gateway, module=None):
     send(before, ESC)
     pressed = last = 0
     try:
-        for retry in range(_ESC_RETRIES + 1):
-            if retry < _ESC_RETRIES:
+        for retry in range(retries + 1):
+            if retry < retries:
                 try:
                     current = stable(counted(arrived), budget=min(_ESC_SETTLE, _ESC_TOTAL - used))
                 except UnstableEvidence:
                     current = stable(counted(lambda v: arrived(v) or v == before), budget=_ESC_TOTAL - used)
+            elif menu_exit and pressed:
+                # 补按后守候到画面稳定。即使仍在菜单，也保留已经核实的领奖结果。
+                current = stable(counted(lambda v: arrived(v) or v.page == MENU), budget=_ESC_TOTAL - used)
+                return hold(current, last), pressed
             else:
                 current = stable(counted(arrived), budget=_ESC_TOTAL - used)
             if arrived(current):
@@ -102,6 +111,8 @@ def leave_with_retry(before, destinations, stable, send, gateway, module=None):
                 if module is not None:
                     module._esc_unsettled = gateway if pressed else previous
     except UnstableEvidence as error:
+        if menu_exit and not pressed:
+            raise  # 保留行令等模块原有的分阶段诊断。
         raise UnstableEvidence(f'Esc 后未确认离开原页（已补按 {pressed} 次）') from error
 
 
@@ -115,11 +126,12 @@ _CAPTURE_RETRYABLE = frozenset({
 def _read_one(stable, wrap=lambda predicate: predicate):
     """只读一张独立新帧，不作判定；没有取得画面时返回 None。"""
     frames = []
+    before = recoveries()
     try:
         stable(wrap(lambda v: frames.append(v)), budget=1)
     except UnstableEvidence:
         pass
-    return frames[0] if frames else None
+    return frames[0] if frames and before == recoveries() else None
 
 
 def _recover_after_retry(stable):
@@ -128,24 +140,16 @@ def _recover_after_retry(stable):
 
     守候按成功读取计：每次成功读取后 stable 才等待一次读取间隔，快速失败的截图不耗时，
     不计入守候（#122），只打断连续计数。成功读取与失败各有上限，用完即不确认。"""
-    view, streak, count = None, 0, 0
-    for _ in range(2 * (_ESC_HOLD + 4 * _ESC_QUIET)):
-        if count >= _ESC_HOLD + 4 * _ESC_QUIET:
-            break
+    def read():
         try:
-            frame = _read_one(stable)
+            return _read_one(stable)
         except RuntimeError as error:
             if type(error) is not RuntimeError or str(error) not in _CAPTURE_RETRYABLE:
                 raise
-            frame = None
-        if frame is None:
-            view, streak = None, 0
-            continue
-        count += 1
-        view, streak = (view, streak + 1) if frame == view else (frame, 1)
-        if count >= _ESC_HOLD and streak >= _ESC_QUIET:
-            return view.page == HOME
-    return False
+            return None
+
+    view = settled_after_retry(read)
+    return view is not None and view.page == HOME
 
 
 def recover_pc(module, stable, send, already_exited):
@@ -176,10 +180,12 @@ def recover_pc(module, stable, send, already_exited):
 def _turn_roam_page(module, current, paging, claims, task, stable, send):
     """翻一次漫游列表并等新页停稳。返回 (最新页, 能否重新规划)；不能翻页时原样返回。翻页不作到账证据。"""
     def settle():
-        last, streak = None, 0
+        last, streak, online = None, 0, recoveries()
 
         def settled(view):
-            nonlocal last, streak
+            nonlocal last, streak, online
+            if online != recoveries():
+                last, streak, online = None, 0, recoveries()
             last, streak = view, streak + 1 if roam_paging.same_list(view, last) else 1
             return view.page == ROAM and streak >= roam_paging.SETTLE_FRAMES - 1  # stable 再要求一帧相同
         return stable(settled, budget=roam_paging.SETTLE_BUDGET, equal=roam_paging.same_list)
@@ -210,32 +216,38 @@ def _turn_roam_page(module, current, paging, claims, task, stable, send):
     return after, paging.landed(current, after) or not after.payload[1]
 
 
-def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_menu=False):
+def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_menu=False, reader=None):
     notes = []
+    pass_capped = False
     partial = False
-    if module.mode in _ESC_RETRY and getattr(module, '_esc_unsettled', None) is not gateway:
+    if getattr(module, '_esc_unsettled', None) is not gateway:
         # 只清除其他轮遗留的标记；同一轮（同一网关）被打断后接着做时保留，恢复仍须守候。
         module._esc_unsettled = None
 
     def goto(view, key, pages):
         send(view, key)
-        return stable(lambda v: v.page in pages, budget=52)
+        return stable(pages if callable(pages) else lambda v: v.page in pages, budget=52)
 
     def move(view, key, arrived):
-        # 声望和成就的翻页、选级也留记录，切页确认不计作领取。
+        # 发送途中退出或驱动报错仍留记录。正常发出的纯翻页不算领取。
         receipt = send(view, key, claim=True)
-        after = stable(arrived, budget=52)
+        try:
+            after = stable(arrived, budget=52)
+        except UnstableEvidence:
+            check()
+            if (view.page, key) in module.turns and not (INTERRUPTIONS.blocked or INTERRUPTIONS.hard_stop):
+                gateway.journal.confirm(receipt.token, '仅翻页或选级，未点击领取，页面未读清')
+            raise
         check()
         gateway.journal.confirm(receipt.token, '连续新画面确认已切页')
         return after
 
-    def claim(view, key, confirmed, *, overlay=True, watch=None, require_overlay=False):
-        receipt = send(view, key, claim=True)
+    def claim(view, key, confirmed, *, overlay=True, watch=None, require_overlay=False, closes=(CLOSE,)):
+        receipt = send(view, key, claim=True, closes=closes)
         if not receipt.dispatched or not receipt.token:
             raise FlowError('领取记录缺失')
         def is_result(v):
-            return ((overlay and v.page == OVERLAY and v.target(CLOSE) is not None)
-                    or (key == 'pass_tasks_claim' and weekly_refused(view, v))
+            return ((overlay and v.page == OVERLAY and any(v.target(k) for k in closes))
                     or (not require_overlay and confirmed(v)))
         wait_result, wait_confirmed = is_result, confirmed
         equal, last_pair = None, []
@@ -257,7 +269,7 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
             result = (stable(wait_result, budget=230 if key == 'calendar_claim' else 44) if equal is None
                       else stable(wait_result, budget=44, equal=equal))
             if result.page == OVERLAY:
-                send(result, CLOSE, continuation=receipt.token)
+                send(result, next(k for k in closes if result.target(k)), continuation=receipt.token)
                 if watch is not None:
                     watch.closed()
                 result = (stable(wait_confirmed, budget=44) if equal is None
@@ -273,7 +285,7 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
             raise FlowError(reason) from error
         check()
         if key == 'pass_tasks_claim' and weekly_refused(view, result):
-            gateway.journal.confirm(receipt.token, '游戏提示已达上限，连续新帧数字未变')
+            gateway.journal.confirm(receipt.token, '游戏明确提示周经验封顶，连续新帧完整经验数字未变')
             return result
         gateway.journal.confirm(receipt.token, '提交前后状态变化，连续新帧确认')
         counts.verified += 1
@@ -302,8 +314,8 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
         menu = current if current.page == MENU else goto(current, ESC, {MENU})
         entry = ENTRY[module.mode]
         if not menu.target(entry):
-            partial = True
-            notes.append('菜单入口未匹配，未点击')
+            partial = menu.payload != (TODO_LOCKED,)
+            notes.append('菜单入口未匹配，未点击' if partial else TODO_LOCKED)
             current = menu
         else:
             pages = {'signin': {SIGN, EVENTS}, 'mail': {MAIL}, 'roam': {ROAM, TODO_TRAINING}, 'detective': {TRACK, TASKS}}
@@ -387,14 +399,19 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
                 if any(a is not None and b is not None and a != b for a,b in zip(xp,current.payload[1:4])):
                     raise FlowError('行令切页后等级或经验不一致，未提交行录领取')
             state = current.payload[0]
-            if kind == TASKS and current.payload[3] == WEEKLY_LIMIT:
+            if weekly_full(current):
+                pass_capped = True
                 notes.append(label+WEEKLY_FULL)
             elif state == 'done':
                 notes.append(label+'当前无待领')
             elif state == 'ready' and current.target(kind+'_claim'):
                 before = current
-                current = claim(current, kind+'_claim', lambda v: pass_verified(before, v))
+                # 按钮持续亮起不能证明第一次未提交；只等实际回执或纪事的明确封顶证据。
+                current = claim(current, kind+'_claim',
+                                lambda v: pass_verified(before, v) or weekly_refused(before, v),
+                                closes=(CLOSE, PASS_CONFIRM))
                 if weekly_refused(before, current):
+                    pass_capped = True
                     notes.append('纪事'+WEEKLY_FULL)
                 elif kind == TASKS:
                     old_weekly, new_weekly = before.payload[3], current.payload[3]
@@ -412,19 +429,22 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
     elif current.page == MAIL:
         if current.payload == ('all_ready',):
             current = claim(current, 'mail_all', lambda v: v.page == MAIL and v.payload == ('all_done',))
-            notes.append('领取全部已变灰')
+            notes.append('邮件附件已领完（领取全部已变灰）')
         elif current.payload == ('all_done',):
-            notes.append('领取全部未亮')
+            notes.append('没有可领的')
         else:
             raise FlowError('未确认邮件按钮状态')
     elif current.page == ROAM:
         submitted = set()
+        order_conflict = False
         start = current.payload[0]
         attempt, limited = 0, ''
         module._roam_paged = False
         paging = roam_paging.Paging(from_top=opened_here, clock=gateway.clock) if roam_paging.SCROLL_ENABLED else None
         while True:
             total, rows, gifts, done = current.payload[:4]
+            if paging is None and rows:
+                order_conflict |= roam_paging.out_of_order(current)
             plan = plan_roam(total, rows, gifts, done, pending=gateway.journal.has_pending())
             progress = f'足迹 {total}，距 100 档还差 {plan.deficit}' if plan.deficit else f'足迹 {total}，已达 100 档'
             task.info_set('漫游复核', f'{progress}，可领任务 {len(rows)}，可领礼盒 {len(gifts)}，已领 {len(done)}/5')
@@ -477,7 +497,8 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
             extra = current.payload[0] - total - sum(v for _, v in rows)
             if rows and extra > 0:
                 notes.append(f'列表下方的任务也一起领了（足迹多 {extra}）')
-        covered = roam_paging.coverage(total, done, ended=paging is not None and paging.ended)
+        ended = paging.ended if paging is not None else roam_paging.end_visible(current)
+        covered = roam_paging.UNCONFIRMED if order_conflict else roam_paging.coverage(total, done, ended=ended)
         tail = '' if limited else '，' + covered  # 已知还有可领项时不谈列表覆盖
         if total < 100 and not identity:
             partial = True
@@ -489,6 +510,13 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
         elif not identity and (rows or gifts):
             notes.append(f'{paging.reason}，新出现的可领取项目未领')
         notes.append(f'初始 {start}，{progress}，礼盒已领 {len(done)}/5{tail}')
+
+        inspect = getattr(module, 'inspect_list', None)
+        if inspect and not identity and not order_conflict and not rows and not gifts:
+            module._roam_paged = True
+            if inspect(total, reader) is False:
+                # 列表可能没回到原位，退出前重新确认漫游页。
+                current = stable(lambda view: view.page == ROAM)
 
     # 直接回到大世界时绝不继续按 Esc。只有识别到中间页才继续返回。
     for source, destinations in ((SIGN, {HOME, MENU, EVENTS}), (EVENTS, {MENU, HOME}),
@@ -503,12 +531,17 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
     # 菜单型模块可以停在主菜单交接；未完成（partial）并不等于页面不明。
     # 后续模块同样支持从主菜单进入时，不为“重开菜单”先 Esc 回大世界。
     if current.page == MENU and not keep_menu:
-        current = goto(current, ESC, {HOME})
+        current, pressed = leave_with_retry(current, {HOME}, stable, send, gateway, module)
+        if current.page == MENU:
+            partial = True
+            notes.append('补按一次返回后仍停在主菜单')
+        elif pressed:
+            notes.append('补按一次返回后已回到大世界')
     if current.page not in (HOME, MENU):
         raise FlowError('未确认返回主界面')
     status = (ModuleStatus.PARTIAL if partial else ModuleStatus.COMPLETED
-              if counts.verified else ModuleStatus.SKIPPED_NO_WORK)
-    if current.page == MENU:
+              if counts.verified or pass_capped else ModuleStatus.SKIPPED_NO_WORK)
+    if current.page == MENU and keep_menu:
         notes.append('已回到主菜单，继续下一项')
     result = module.result(status, counts, current.page == HOME, '，'.join(notes))
     result.returned_menu = current.page == MENU

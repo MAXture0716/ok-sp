@@ -98,7 +98,7 @@ class WeeklyPlanAuthorizationTests(WeeklyClaimTests):
                 return value
 
             self.native.activity_tap_during_hold = tap
-        with patch.object(runner.combat, 'run_combat', side_effect=run_battle):
+        with patch.object(runner.combat, 'run_combat', autospec=True, side_effect=run_battle):
             with acquire_window_lease() as lease:
                 return self.plan.run(self.task, lease, self.gateway)
 

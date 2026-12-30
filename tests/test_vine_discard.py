@@ -626,10 +626,14 @@ class LoopTests(unittest.TestCase):
                 with self.subTest(name, gap=gap):
                     t = PixelTable([H0, H1], PLAN, max_inputs=2, hover=lambda t, n, s: (
                         scene(blinded(s.base), s.cards, **s.text) if n <= gap else build(t)))
-                    self.assertIn('红藤', self.stop(t))
+                    text = self.stop(t)
+                    self.assertIn('红藤', text)
                     self.assertEqual(t.inputs, START)
-                    # 手牌或按钮读不出算暂缺，用满补读次数；已读出的变化和其他页面当帧停止，不等它变回来。
-                    waits = name in ('发牌动画', '没有弃牌按钮', '换成出牌按钮')
+                    if name == '发牌动画':
+                        self.assertIn('等了 1.5 秒仍有牌没停稳', text)
+                        continue
+                    # 按钮读不出用满补读次数，已读出的变化和其他页面当帧停止。
+                    waits = name in ('没有弃牌按钮', '换成出牌按钮')
                     self.assertEqual(len(t.hovers), 4 if waits else gap+1)
 
     def test_changed_hand_seen_during_the_gap_stops_at_once(self):

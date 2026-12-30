@@ -1,12 +1,47 @@
 """输入与动作核验入口。窗口租约仍可从本模块导入。"""
+from contextlib import contextmanager
 import logging
-from time import monotonic
+from traceback import walk_tb
 from typing import Any, Callable, Protocol, Sequence
 
+from src.daily_flow.reconnect import monotonic
 from src.daily_flow.contracts import ActionPlan, ActionReceipt
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.window_lease import (LeaseBusy, WindowLease, WindowLeaseManager,
                                          acquire_window_lease, default_lease_manager)
+from src.daily_flow import click_policy
+from src.daily_flow.window_retry import INTERRUPTIONS, WindowTemporarilyBlocked
+
+# 这几种输入只在按下前核对焦点和遮挡，见 LiveInput。按住期间或松开后还会核对的输入不能加进来。
+_CHECKED_BEFORE_PRESS = {'send_reward_esc', 'send_reward_point', 'click_client'}
+
+
+def _refused_before_press(error: BaseException) -> bool:
+    """驱动因窗口失焦或被遮挡拒绝了这一下，而且能证明还没按。
+
+    只看异常类型不够：驱动可以在按住时或松开后再核对窗口，抛的也是这一种。所以还要求它出自上面几种输入，
+    不是在处理另一个错误时抛出的，本步骤也没有 F10 或用户接管。
+    """
+    if type(error) is not WindowTemporarilyBlocked or error.__context__ or INTERRUPTIONS.hard_stop is not None:
+        return False
+    return any(frame.f_code.co_name in _CHECKED_BEFORE_PRESS for frame, _ in walk_tb(error.__traceback__))
+
+
+@contextmanager
+def task_input(task):
+    """为当前操作取得输入驱动，结束时释放驱动并取消窗口监听。窗口租约由调用方管理。"""
+    native = task.executor.interaction.foreground_input()
+    try:
+        yield native
+    finally:
+        destroy = getattr(native, 'on_destroy', None)
+        try:
+            if callable(destroy):
+                destroy()
+        finally:
+            monitors = native.hwnd_window.visible_monitors
+            if native in monitors:
+                monitors.remove(native)
 
 
 def refused(message: str, error: type = RuntimeError) -> Exception:
@@ -65,6 +100,7 @@ class ActionGateway:
         self.journal = journal
         self.deadline: float | None = None
         self.clock = monotonic
+        self._closes: tuple[str | None, tuple[str, ...]] = None, ()  # 本次写下的记录和它声明的关闭动作
 
     def expired(self) -> bool:
         return self.deadline is not None and self.clock() >= self.deadline
@@ -106,10 +142,13 @@ class ActionGateway:
             else:
                 if (not continuation_token or plan.mutating or driver_managed_pending
                         or plan.expected_page != 'reward_overlay'
-                        or plan.target_key != 'reward_close_overlay'):
+                        or plan.target_key not in (self._closes[1] if continuation_token == self._closes[0]
+                                                   else ActionPlan.closes)):
                     raise RuntimeError('非法待核验续步')
                 self.journal.check_overlay_close(continuation_token, plan.module_id)
 
+        if not all(key in ActionPlan.closes or click_policy.fixed_area(key) for key in plan.closes):
+            raise RuntimeError('关闭动作没有固定的点击范围，未发送。')
         lease.assert_valid()
         check_task_runtime(self.task)
         check_pending()
@@ -134,6 +173,7 @@ class ActionGateway:
             self.journal.reserve_overlay_close(continuation_token, plan.module_id)
         elif plan.mutating and not driver_managed_pending:
             token = self.journal.begin(plan)
+            self._closes = token, plan.closes
         try:
             lease.assert_valid()
             check_task_runtime(self.task)
@@ -147,7 +187,9 @@ class ActionGateway:
         try:
             driver.send(plan.target_key, boxes)
         except Exception as error:
-            if token or continuation_token:
+            if token and _refused_before_press(error):
+                self._withdraw_unsent(token)
+            elif token or continuation_token:
                 self.journal.mark_uncertain(token or continuation_token, f'发送异常：{type(error).__name__}')
             raise
         return ActionReceipt(

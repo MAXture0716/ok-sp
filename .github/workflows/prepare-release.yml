@@ -1,16 +1,21 @@
-name: 快速发布
+name: 云端一键发布
+run-name: >-
+  ${{ github.event_name == 'pull_request_review' && format('审核 · {0}', github.event.pull_request.head.ref)
+  || format('{0} · {1}', inputs.create && '准备正式版' || '仅预览', inputs.version || '下一补丁版') }}
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 正式版本号（如 v0.0.37）
-        required: true
+        description: 正式版本号（留空自动递增末位）
+        required: false
         type: string
       create:
-        description: 创建版本 PR（不勾选只预览）
+        description: 创建版本 PR，等仓库所有者在 GitHub 批准后发布（取消勾选仅预览）
         type: boolean
-        default: false
+        default: true
+  pull_request_review:
+    types: [submitted]
 
 permissions:
   contents: read
@@ -20,7 +25,7 @@ env:
 
 jobs:
   preview:
-    if: github.repository == 'Xicheng-Z/ok-sp' && github.ref == 'refs/heads/main' && !inputs.create
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'Xicheng-Z/ok-sp' && github.ref == 'refs/heads/main' && !inputs.create
     runs-on: ubuntu-24.04
     steps:
       - name: 记录准备开始时间
@@ -36,7 +41,7 @@ jobs:
           echo "准备预览用了 $(($(date +%s) - START)) 秒。" >> "$GITHUB_STEP_SUMMARY"
 
   create:
-    if: github.repository == 'Xicheng-Z/ok-sp' && github.ref == 'refs/heads/main' && inputs.create
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'Xicheng-Z/ok-sp' && github.ref == 'refs/heads/main' && inputs.create
     runs-on: ubuntu-24.04
     concurrency: ok-sp-prepare-release
     permissions:
@@ -58,6 +63,8 @@ jobs:
           set -euo pipefail
           summary=$GITHUB_STEP_SUMMARY
           python3 tools/prepare_release.py --write -- "$VERSION" >> "$summary"
+          python3 -I tools/test_images.py stage >> "$summary"
+          VERSION=$(tail -n 1 tools/stable-versions.txt)
           python3 tools/verify_release.py --preflight --version "$VERSION" --channel stable
           base=$(git rev-parse HEAD)
           branch="release/$VERSION"
@@ -66,8 +73,17 @@ jobs:
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           body="$RUNNER_TEMP/notes.md"
           {
-            echo "请在本 PR 修改 CHANGELOG.md，把合并标题整理成给玩家看的更新说明。"
-            echo "确认当前主线和版本分支的合并结果通过 Windows 检查后，再用 Squash 合并。"
+            echo "<!-- ok-sp-cloud-release $VERSION -->"
+            echo "## 确认发布 $VERSION"
+            echo
+            echo '请先看下方更新说明，等 Windows 检查全部通过。'
+            echo '**仓库所有者在 GitHub 选择 Files changed → Review changes → Approve → Submit review 即可正式发布。**'
+            echo '批准后自动合并、打标签、打包、发布并同步 Mirror 酱。无需手动合并。取消请直接关闭此 PR。'
+            echo
+            echo '可在批准前修改 CHANGELOG.md，修改后以最新文件及检查为准。'
+            echo "[查看云端发布进度]($url/actions/workflows/prepare-release.yml)"
+            echo
+            awk '/^## / && ++n == 2 {exit} n {print}' CHANGELOG.md
           } > "$body"
           cat "$body" >> "$summary"
 
@@ -96,15 +112,56 @@ jobs:
           fi
 
           if [[ -z $pr ]]; then
-            if ! pr=$(gh api "$repo/pulls" -f base=main -f head="$branch" -f title="准备 $VERSION 正式版" -F body=@"$body" --jq .number); then
-              echo "未能创建 PR。请检查仓库 Actions 设置中的 Allow GitHub Actions to create and approve pull requests，开启后重跑，或[手动创建 PR]($url/compare/main...$branch?expand=1)。" >> "$summary"
+            if ! pr=$(gh api "$repo/pulls" -f base=main -f head="$branch" -f title="确认发布 $VERSION 正式版" -F body=@"$body" --jq .number); then
+              echo "未能创建 PR。请检查 Actions 的 Allow GitHub Actions to create and approve pull requests，开启后重跑。[查看差异]($url/compare/main...$branch?expand=1)" >> "$summary"
               exit 1
             fi
           fi
           queued=$(date +%s)
           prepared=$((queued - START))
-          echo "[版本 PR #$pr]($url/pull/$pr)，准备用了 $prepared 秒。" >> "$summary"
+          echo "[版本 PR #$pr]($url/pull/$pr) · [查看更改并批准发布]($url/pull/$pr/files)，准备用了 $prepared 秒。" >> "$summary"
           check=$(gh api "$repo/actions/workflows/pr-tests.yml/dispatches" -H 'X-GitHub-Api-Version: 2026-03-10' \
             -f ref="$branch" -f "inputs[pr]=$pr" -f "inputs[base]=$base" \
             -f "inputs[prepared]=$prepared" -f "inputs[queued]=$queued" --jq .html_url)
           echo "[查看 Windows 检查及排队和检查用时]($check)" >> "$summary"
+
+  confirm:
+    name: 验证人工批准并合并版本 PR
+    if: >-
+      github.event_name == 'pull_request_review' && github.event.review.state == 'approved' &&
+      github.repository == 'Xicheng-Z/ok-sp' && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.event.pull_request.user.login == 'github-actions[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' && startsWith(github.event.pull_request.head.ref, 'release/v')
+    runs-on: ubuntu-24.04
+    concurrency: ok-sp-prepare-release
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    outputs:
+      tag: ${{ steps.confirm.outputs.tag }}
+      commit: ${{ steps.confirm.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: confirm
+        name: 核对版本范围、审批提交和 Windows 检查
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.confirm_release
+
+  publish:
+    name: 构建并发布已批准的正式版
+    needs: confirm
+    permissions:
+      contents: write
+      actions: write
+    uses: ./.github/workflows/release.yml
+    with:
+      approved_tag: ${{ needs.confirm.outputs.tag }}
+      approved_commit: ${{ needs.confirm.outputs.commit }}

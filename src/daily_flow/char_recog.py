@@ -23,7 +23,7 @@ from typing import Iterable
 import cv2
 import numpy as np
 
-from src.daily_flow.char_catalog import BY_ELEMENT, BY_SLUG, ELEMENTS, resolve_character, zh_name
+from src.daily_flow.char_catalog import BY_ELEMENT, BY_SLUG, ELEMENTS, EXTRA_LOOKS, resolve_character, zh_name
 from src.resolution import normalize_frame
 
 DEFAULT_ASSETS_DIR = Path(__file__).resolve().parents[2] / 'assets' / 'chars'
@@ -44,9 +44,7 @@ HOTEL_SLOT_CENTERS: tuple[tuple[int, int], ...] = (
     (964, 892),
     (1076, 892),
 )
-HOTEL_SLOT_RADIUS = 44
 HOTEL_CLEAR_BUTTON = (1822, 808)
-HOTEL_RECOMMEND_BUTTON = (1675, 808)
 HOTEL_REGISTER_BUTTON = (1715, 988)
 
 # 3. 按队伍顺序排成一排的 4 个头像：难度登记页右下；催化剂选择页左下
@@ -214,6 +212,38 @@ def _circle_mask(size: int, *, radius_ratio: float = 0.43, mask_bottom_left_keyc
     return m.astype(np.uint8) * 255
 
 
+def _looks(folder):
+    """同一角色的不同外观放在一起，原图排在最前面。"""
+    found = {}
+    for slug in BY_SLUG:
+        for name in (slug, *EXTRA_LOOKS.get(slug, ())):
+            path = folder / f'{name}.png'
+            if path.is_file() and (image := _imread_unicode(path)) is not None:
+                found.setdefault(slug, []).append(image)
+    return found
+
+
+def _bank(looks, sizes, *, inner=False):
+    """每个角色的不同外观和尺寸一起比，最后只取一个最高分。"""
+    return {slug: [cv2.resize(img[10:82, 10:82] if inner else img, (sz, sz), interpolation=cv2.INTER_AREA)
+                   for img in images for sz in sizes]
+            for slug, images in looks.items()}
+
+
+def _round_scores(patch, bank, *, nokey=False):
+    scores = {}
+    for slug, faces in bank.items():
+        best = -1.
+        for face in faces:
+            sz = face.shape[0]
+            if min(patch.shape[:2]) < sz:
+                continue
+            mask = _circle_mask(sz, radius_ratio=0.42, mask_bottom_left_keycap=nokey)
+            best = max(best, float(cv2.matchTemplate(patch, face, cv2.TM_CCOEFF_NORMED, mask=mask).max()))
+        scores[slug] = best
+    return scores
+
+
 class CharacterRecognizer:
     """加载本地角色头像/元素/轮盘模板，提供多通道角色识别。"""
 
@@ -224,30 +254,12 @@ class CharacterRecognizer:
     ):
         self.assets_dir = Path(assets_dir) if assets_dir is not None else DEFAULT_ASSETS_DIR
         self.wheel_cache_dir = Path(wheel_cache_dir) if wheel_cache_dir is not None else DEFAULT_WHEEL_CACHE_DIR
-        self.avatars: dict[str, np.ndarray] = {}
-        self.elements: dict[str, np.ndarray] = {}
-        self.wheel_templates: dict[str, np.ndarray] = {}
-        self._roster_bank: dict[int, dict[str, np.ndarray]] = {}
-        self._circle_bank: dict[int, dict[str, np.ndarray]] = {}
-        self._wheel_bank: dict[int, dict[str, np.ndarray]] = {}
         self.reload()
 
     def reload(self) -> None:
-        self.avatars.clear()
-        self.elements.clear()
-        self.wheel_templates.clear()
-        self._roster_bank.clear()
-        self._circle_bank.clear()
-        self._wheel_bank.clear()
-
-        av_dir = self.assets_dir / 'avatars'
-        if av_dir.is_dir():
-            for p in sorted(av_dir.glob('*.png')):
-                if p.stem in BY_SLUG:
-                    img = _imread_unicode(p)
-                    if img is not None:
-                        self.avatars[p.stem] = img
-
+        self._avatar_looks = _looks(self.assets_dir / 'avatars')
+        self.avatars = {slug: faces[0] for slug, faces in self._avatar_looks.items()}
+        self.elements = {}
         el_dir = self.assets_dir / 'elements'
         if el_dir.is_dir():
             for p in sorted(el_dir.glob('*.png')):
@@ -256,35 +268,20 @@ class CharacterRecognizer:
                     if img is not None:
                         self.elements[p.stem] = img
 
-        for folder in (self.assets_dir / 'wheel', self.wheel_cache_dir):
-            if folder.is_dir():
-                for p in sorted(folder.glob('*.png')):
-                    if p.stem in BY_SLUG:
-                        img = _imread_unicode(p)
-                        if img is not None:
-                            self.wheel_templates[p.stem] = img
+        self._roster_bank = _bank(self._avatar_looks, (44, 52, 60, 72), inner=True)
+        self._circle_bank = _bank(self._avatar_looks, (56, 64, 72))
+        self._load_wheel()
 
-        self._build_banks()
-
-    def _build_banks(self) -> None:
-        # 左侧列表卡片用纯内脸裁切 [10:82, 10:82]（避开圆形黑边，走 OpenCV 无掩膜 SIMD 极速路径）
-        for sz in (44, 52, 60, 72):
-            self._roster_bank[sz] = {
-                slug: cv2.resize(img[10:82, 10:82], (sz, sz), interpolation=cv2.INTER_AREA)
-                for slug, img in self.avatars.items()
-            }
-        # 圆形头像（旅馆底栏 / 底部 4 槽）
-        for sz in (56, 64, 72):
-            self._circle_bank[sz] = {
-                slug: cv2.resize(img, (sz, sz), interpolation=cv2.INTER_AREA)
-                for slug, img in self.avatars.items()
-            }
-        # 左下角轮盘头像
-        for sz in (54, 60, 68):
-            self._wheel_bank[sz] = {
-                slug: cv2.resize(img, (sz, sz), interpolation=cv2.INTER_AREA)
-                for slug, img in self.wheel_templates.items()
-            }
+    def _load_wheel(self):
+        looks = _looks(self.assets_dir / 'wheel')
+        for slug, cached in _looks(self.wheel_cache_dir).items():
+            # 旧缓存里的侦探可能是任一外观，不能用它替换内置图。
+            if slug in EXTRA_LOOKS:
+                looks.setdefault(slug, []).extend(cached)
+            else:
+                looks[slug] = cached
+        self.wheel_templates = {slug: faces[0] for slug, faces in looks.items()}
+        self._wheel_bank = _bank(looks, (54, 60, 68))
 
     def detect_card_element(self, frame: np.ndarray, x0: int, y0: int) -> tuple[str | None, float]:
         """识别角色卡左上角的元素徽章。"""
@@ -335,25 +332,14 @@ class CharacterRecognizer:
                 else:
                     cands = self.avatars.keys()
 
-                scores: dict[str, float] = {}
-                for slug in cands:
-                    best = -1.0
-                    for sz, tpls in self._roster_bank.items():
-                        v = float(cv2.matchTemplate(patch, tpls[slug], cv2.TM_CCOEFF_NORMED).max())
-                        if v > best:
-                            best = v
-                    scores[slug] = best
-                # 若受元素先验限制但匹配分偏低，退回全量 20 角色复核避免误滤
+                def score(slug):
+                    return max(float(cv2.matchTemplate(patch, face, cv2.TM_CCOEFF_NORMED).max())
+                               for face in self._roster_bank[slug])
+
+                scores = {slug: score(slug) for slug in cands}
+                # 元素徽章可能看错，分低时用全部角色复核。
                 if scores and max(scores.values()) < 0.58 and len(scores) < len(self.avatars):
-                    for slug in self.avatars:
-                        if slug in scores:
-                            continue
-                        best = -1.0
-                        for sz, tpls in self._roster_bank.items():
-                            v = float(cv2.matchTemplate(patch, tpls[slug], cv2.TM_CCOEFF_NORMED).max())
-                            if v > best:
-                                best = v
-                        scores[slug] = best
+                    scores.update({slug: score(slug) for slug in self.avatars if slug not in scores})
                 raw_cells.append((r_idx, c_idx, x0, y0, elem, elem_sc, scores))
 
         assigned = _unique_assign([item[6] for item in raw_cells], min_score=min_score)
@@ -390,7 +376,7 @@ class CharacterRecognizer:
 
     def rank_cards(self, frame: np.ndarray, slug: str, corners: list[tuple[int, int]]) -> list[int]:
         """选人页的卡片按像不像 slug 从高到低排，返回 corners 的下标。只决定先点谁，不当作认出。"""
-        bank = [sized[slug] for sized in self._roster_bank.values() if slug in sized]
+        bank = self._roster_bank.get(slug, ())
 
         def like(i: int) -> float:
             x, y = corners[i]
@@ -440,18 +426,7 @@ class CharacterRecognizer:
                 continue
             slot_flags.append(True)
             occupied_indices.append(idx)
-            scores: dict[str, float] = {}
-            for slug in self.avatars:
-                best = -1.0
-                for sz, tpls in self._circle_bank.items():
-                    if patch.shape[0] < sz or patch.shape[1] < sz:
-                        continue
-                    mask = _circle_mask(sz, radius_ratio=0.42)
-                    v = float(cv2.matchTemplate(patch, tpls[slug], cv2.TM_CCOEFF_NORMED, mask=mask).max())
-                    if v > best:
-                        best = v
-                scores[slug] = best
-            cand_scores.append(scores)
+            cand_scores.append(_round_scores(patch, self._circle_bank))
 
         assigned = _unique_assign(cand_scores, min_score=min_score)
         occ_map = {slot_idx: assigned.get(pos) for pos, slot_idx in enumerate(occupied_indices)}
@@ -487,11 +462,12 @@ class CharacterRecognizer:
         scores = [dict.fromkeys(self.avatars, -1.0) for _ in filled]
         for size in range(48, 81, 4):
             cut = slice(size // 2 - round(size * .27), size // 2 + round(size * .27))
-            for slug, head in self.avatars.items():
-                face = cv2.resize(head, (size, size), interpolation=cv2.INTER_AREA)[cut, cut]
-                for found, idx in zip(scores, filled):
-                    v = float(cv2.matchTemplate(patches[idx][10:82, 10:82], face, cv2.TM_CCOEFF_NORMED).max())
-                    found[slug] = max(found[slug], v)
+            for slug, heads in self._avatar_looks.items():
+                for head in heads:
+                    face = cv2.resize(head, (size, size), interpolation=cv2.INTER_AREA)[cut, cut]
+                    for found, idx in zip(scores, filled):
+                        v = float(cv2.matchTemplate(patches[idx][10:82, 10:82], face, cv2.TM_CCOEFF_NORMED).max())
+                        found[slug] = max(found[slug], v)
         sure = {filled[pos]: match for pos, match in _unique_assign(scores, min_score=min_score).items()
                 if match[1] - match[2] >= min_margin}
         if not sure:
@@ -524,18 +500,7 @@ class CharacterRecognizer:
             if black_rows.any() and int(np.argmax(black_rows)) < 48:
                 cand_scores.append({})
                 continue
-            scores: dict[str, float] = {}
-            for slug in self.wheel_templates:
-                best = -1.0
-                for sz, tpls in self._wheel_bank.items():
-                    if patch.shape[0] < sz or patch.shape[1] < sz:
-                        continue
-                    mask = _circle_mask(sz, radius_ratio=0.42, mask_bottom_left_keycap=nokey)
-                    v = float(cv2.matchTemplate(patch, tpls[slug], cv2.TM_CCOEFF_NORMED, mask=mask).max())
-                    if v > best:
-                        best = v
-                scores[slug] = best
-            cand_scores.append(scores)
+            cand_scores.append(_round_scores(patch, self._wheel_bank, nokey=nokey))
 
         assigned = _unique_assign(cand_scores, min_score=min_score)
         members: list[str | None] = []
@@ -561,7 +526,7 @@ class CharacterRecognizer:
         """在已知当前 4 人编队顺序时，将左下角轮盘裁图缓存为后续轮盘识别模板。"""
         img = _prepare_frame(frame)
         saved: list[str] = []
-        for (_, cx, cy, half, _), slug in zip(WHEEL_SLOTS, members):
+        for i, ((_, cx, cy, half, _), slug) in enumerate(zip(WHEEL_SLOTS, members)):
             if not slug or slug not in BY_SLUG:
                 continue
             patch = img[cy - half:cy + half, cx - half:cx + half]
@@ -570,12 +535,17 @@ class CharacterRecognizer:
             if (patch.max(axis=2) == 0).mean() > 0.15:
                 continue
             tpl = cv2.resize(patch, (60, 60), interpolation=cv2.INTER_AREA)
-            out = self.wheel_cache_dir / f'{slug}.png'
-            if _imwrite_unicode(out, tpl):
-                self.wheel_templates[slug] = tpl
+            name = slug
+            if slug in EXTRA_LOOKS and slug in self.wheel_templates:
+                # 队伍里两位侦探都叫侦探。认得的不用再存，另一种外观单独存。
+                seen = self.recognize_wheel(img)
+                if seen and seen.members[i]:
+                    continue
+                name = EXTRA_LOOKS[slug][0]
+            if _imwrite_unicode(self.wheel_cache_dir / f'{name}.png', tpl):
                 saved.append(slug)
         if saved:
-            self._build_banks()
+            self._load_wheel()
         return saved
 
     @staticmethod
@@ -649,7 +619,7 @@ def select_lineup(
             elif not is_lead and lead_elem and info.element == lead_elem:
                 pts += 12.0
             if pref_tags:
-                pts += 10.0 * len(pref_tags.intersection(info.hotel_tags))
+                pts += 10.0 * len(pref_tags.intersection(info.hotel_card_tags(is_lead)))
             pts += 8.0 if info.rarity >= 5 else 0.0
             if card.level is not None:
                 pts += card.level * 0.6

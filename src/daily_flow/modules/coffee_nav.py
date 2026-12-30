@@ -1,6 +1,7 @@
 """简中 PC 咖啡工坊地图与到店导航。仅返回当前画面的动作，交互由原 Player 接管。"""
 
 from src.daily_flow.key_vision import key_inside
+from src.daily_flow.modules import activity_marker
 
 NEEDS = tuple('coffee_nav_' + key for key in (
     'map', 'location', 'pin', 'travel', 'cup', 'counter', 'cup_near', 'counter_near',
@@ -10,7 +11,7 @@ AREAS = {'travel': (1370, 930, 1850, 1050)}
 CENTER = (807, 855)
 # 以下为 AI 默认值，实际步长与镜头偏移待维护者实机补测：宽范围找柜台的区域（以正前方为中心左右各约 400 像素）、
 # 横移后至少靠近的像素数、连续无进展次数、纠偏总次数与总秒数。
-WIDE = (431, 200, 1231, 488)
+WIDE = (431, 0, 1231, 488)
 STALL_PX, STALL_CAP, ALIGN_CAP, ALIGN_SECONDS = 6, 2, 6, 30
 # 静止画面中同一柜台的识别抖动（像素）：连续两帧在此范围内且方向相同即视为稳定。AI 默认值。
 STEADY_PX = 4
@@ -21,8 +22,7 @@ def enter_prompt(frame, task, hit):
     """柜台前的「F 咖啡工坊」，返回 F 键的位置。导航停步和进店按 F 共用，免得一边认得、一边认不得。
 
     整块模板带着透出来的背景，字的大小和笔画也随窗口变：4K、2K 有 0.91～0.95，真实的 720p 窗口只有 0.86。
-    不到 0.90 的，F 键改比键帽内部，文字直接读：720p 到 4K 都读得出「咖啡工坊」，别的提示读出来是别的字。"""
-    from src.daily_flow.ocr import read_region_words
+    F 键不到 0.90 时再比键帽内部。读到别的名字时，即使整块提示匹配也不进店。"""
     key = hit('coffee_enter_key', *KEY_BOX, threshold=.90)
     if not key:
         features = getattr(getattr(task, 'executor', None), 'feature_set', None)
@@ -33,14 +33,20 @@ def enter_prompt(frame, task, hit):
         return None
     x, y = key
     hint = hit('coffee_enter_hint', *HINT_BOX, threshold=.90)
-    if hint:
-        named = abs(y-hint[1]) <= 5 and 128 <= hint[0]-x <= 141
-    else:   # 和 F 键同一行，从竖线右边读到最后一个字后面
-        named = (callable(getattr(task, 'ocr', None))
-                 and read_region_words(frame, task, x+109, y-24, x+215, y+24) == ('咖啡工坊',))
-    if named and (frame[544:587, 1012:1147, :3].min(axis=2) > 175).sum() >= 175:
+    if hint and (abs(y-hint[1]) > 5 or not 128 <= hint[0]-x <= 141):
+        return None
+    words = activity_marker.prompt_words(frame, task, key, 175)
+    if words is not None and (''.join(words) == '咖啡工坊' or (not words and hint)):
         return key
     return None
+
+
+def _region_joined(frame, task, area, expected):
+    """拼接区域内文字与 expected 精确比对：容忍 OCR 拆词，仍拒绝多出杂字或错误店名。"""
+    if not callable(getattr(task, 'ocr', None)):
+        return False
+    from src.daily_flow.ocr import read_region_words
+    return ''.join(read_region_words(frame, task, *area)) == expected
 
 
 def step(frame, task, hit):
@@ -53,14 +59,14 @@ def step(frame, task, hit):
     hud = activity_hud(frame, task, hit, .84)
     if title or pin or not hud:
         # 720p 左右两处店名可能同时没过线。先确认亮着的快速移动按钮，再补读缺的字。
-        from src.daily_flow.ocr import PLACE_LINE, region_is
+        from src.daily_flow.ocr import PLACE_LINE
         if hud or (frame[962:1018, 1520:1710, :3].min(axis=2) > 177).sum() < 300:
             return None
         travel = hit('coffee_nav_travel', *AREAS['travel'])
-        if (travel and (title or region_is(frame, task, (1415, 35, 1565, 88), '咖啡工坊'))
-                and (pin or region_is(frame, task, (112, 250, 250, 292), '咖啡工坊'))
+        if (travel and (title or _region_joined(frame, task, (1415, 35, 1565, 88), '咖啡工坊'))
+                and (pin or _region_joined(frame, task, (112, 250, 250, 292), '咖啡工坊'))
                 and (hit('coffee_nav_location', 1341, 106, 1630, 160)
-                     or region_is(frame, task, PLACE_LINE, '爵区莫戈街临河区'))):
+                     or _region_joined(frame, task, PLACE_LINE, '爵区莫戈街临河区'))):
             return 'travel', travel
         return None
 
@@ -69,6 +75,23 @@ def step(frame, task, hit):
         # 提示出现即停止移动。实际按 F 仍由 Player 连续两帧复核，导航层不按键。
         return ('ready', None) if enter_prompt(frame, task, hit) else None
 
+    found = activity_marker.signs(frame, task, 'coffee_nav_cup', WIDE, .85)
+    if found:
+        cup = activity_marker.named_icon(frame, task, found, 58, '咖啡工坊')
+        if not cup:
+            return None
+        x = cup[0]
+    else:
+        x = _counter_x(hit)
+        if x is None:
+            return None
+    if CENTER[0] <= x <= CENTER[1]:
+        return 'approach', 'w'
+    # 柜台在正前方左侧时向左横移，右侧时向右横移，画面中的柜台随之移回正前方。
+    return 'align', ('a' if x < CENTER[0] else 'd', x)
+
+
+def _counter_x(hit):
     # 角色和镜头高度会让整块标记上下移动，店名跟随杯子找。远近两套标记都在同一宽范围里找，
     # 先核对全部可见候选，再决定前进或纠偏：只有一个可靠柜台时才移动。
     reliable, loose = [], []
@@ -80,11 +103,7 @@ def step(frame, task, hit):
     # 同列但店名对不上的杯子是同一柜台换了比例，沿用原来的容忍。
     if not reliable or any(abs(x-reliable[0]) > 8 for x in reliable+loose):
         return None
-    x = reliable[0]
-    if CENTER[0] <= x <= CENTER[1]:
-        return 'approach', 'w'
-    # 柜台在正前方左侧时向左横移，右侧时向右横移，画面中的柜台随之移回正前方。
-    return 'align', ('a' if x < CENTER[0] else 'd', x)
+    return reliable[0]
 
 
 def _counter(hit, suffix, cup):

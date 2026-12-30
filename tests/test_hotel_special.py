@@ -37,7 +37,12 @@ class HotelSpecialTests(TestCase):
     def test_shop_exit_excludes_dialog_and_ambiguous_price(self):
         crops = {special.ROOM_TITLE: ('补给商店',), special.SHOP_BUY: ('F','购买')}
         self.assertEqual(self.detect(crops), special.SHOP_PAGE)
-        self.assertNotEqual(self.detect({**crops, special.MODAL_TITLE:('购买确认',)}), special.SHOP_PAGE)
+        for shelf_text in (('售罄',), ('已售罄',), ('发烟硫',), ('售罄', '火海流淌'), ('A',)):
+            with self.subTest(shelf=shelf_text):
+                self.assertEqual(self.detect({**crops, special.MODAL_TITLE: shelf_text}), special.SHOP_PAGE)
+        for modal_text in (('购买确认',), ('系统提示',), ('未知弹窗',)):
+            with self.subTest(modal=modal_text):
+                self.assertEqual(self.detect({**crops, special.MODAL_TITLE: modal_text}), '商店有弹窗，未购买或退出')
         self.assertNotEqual(self.detect({**crops, special.SHOP_BUY:('购买','400')}), special.SHOP_PAGE)
         self.assertIn('60/120',self.detect({**crops, special.MODAL_TITLE:('住宿激励',)}))
 
@@ -80,6 +85,63 @@ class FreeSouvenirTests(TestCase):
         for x in (338, 654, 1237, 1560):
             self.frame[270:403, x:x+9] = 235
         self.assertEqual(self.read(), ('选择纪念品', special.SOUVENIR_CENTERS[0]))
+
+    def test_dimming_blue_keeps_the_green_limit_on_souvenir_paper(self):
+        self.frame[55:75, 130:143] = (231, 250, 255)
+        self.frame[530:630, 865:1065] = (200, 150, 200)
+        self.frame[:, :, 0] = self.frame[:, :, 0] * .85
+        self.assertIsNone(self.read())
+        self.frame[530:630, 865:1065] = (150, 200, 200)
+        self.assertEqual(self.read(), ('选择纪念品', special.SOUVENIR_CENTERS[0]))
+
+    def test_dimming_red_cannot_make_a_faint_souvenir_edge_pass(self):
+        self.select()
+        self.frame[55:75, 130:143] = (231, 250, 216)
+        self.frame[270:403, 338:347] = (170, 200, 190)
+        self.assertIsNone(self.read())
+
+    def test_dim_souvenir_needs_all_three_sheets(self):
+        self.frame[55:75, 130:143] = 245
+        self.frame = (self.frame * .7).astype(np.uint8)
+        self.assertEqual(self.read(), ('选择纪念品', special.SOUVENIR_CENTERS[0]))
+        self.frame[530:630, 865:1065] = 75
+        self.assertIsNone(self.read())
+
+    def test_dim_souvenir_still_needs_one_selected_slot(self):
+        self.select()
+        self.frame[55:75, 130:143] = 245
+        self.frame[:910] = (self.frame[:910] * .7).astype(np.uint8)
+        self.assertEqual(self.read(), ('确认纪念品', special.CHOICE_CONFIRM))
+        self.frame[270:403, 784:793] = 164
+        self.assertIsNone(self.read())
+
+    def test_dim_or_cool_gold_needs_the_key_picture_and_clear_cost(self):
+        import cv2
+        from src.daily_flow.key_vision import _f_key
+        self.select()
+        self.frame[55:75, 130:143] = 245
+        self.frame[960:1016,1580:1848] = (201, 228, 240)
+        cap = cv2.resize(_f_key(), None, fx=.9, fy=.9, interpolation=cv2.INTER_CUBIC)
+        h, w = cap.shape[:2]
+        self.frame[973:973+h,1675:1675+w] = cap
+        for scale in (.7, (1.08, 1., .92)):
+            with self.subTest(scale=scale):
+                frame = np.clip(self.frame * scale, 0, 255).astype(np.uint8)
+                self.assertTrue(special.gold_confirm(frame, self.task))
+                frame[920, 1700] = 100
+                if scale == .7:
+                    self.assertFalse(special.gold_confirm(frame, self.task))
+                frame[920, 1700] = 155
+                self.assertFalse(special.gold_confirm(frame, self.task))
+                frame[920, 1700] = 0
+                frame[1008, 1610] = 35
+                self.assertFalse(special.gold_confirm(frame, self.task))
+                frame[1008, 1610] = frame[1008, 1611]
+                frame[972:1005, 1580:1670] = 224
+                self.assertFalse(special.gold_confirm(frame, self.task))
+                frame[972:1005, 1580:1670] = frame[972:1005, 1764:1765]
+                frame[976:1000,1679:1699] = 28
+                self.assertFalse(special.gold_confirm(frame, self.task))
 
     def select(self):
         for x in (338,654):
@@ -154,9 +216,19 @@ class FreeSouvenirTests(TestCase):
             (570,864,1390,990):('食肉者狂欢和减脂沙拉,您的选择是?',),
             (1280,488,1710,554):('食肉者狂欢',),(1280,555,1710,630):('减脂沙拉',)})
         read = lambda room: special.phone_dialogue(self.frame,self.task,room)
-        self.assertEqual(read((7,8))[1],(960,1004))
-        self.labels[1000,400,1820,878] = ('食肉者狂欢','减脂沙拉')
-        self.assertEqual(read((7,8))[1],(1430,521))
+        area = 1000,400,1820,878
+        for mark in ((), ('C',), ('米',), ('一',), ('(',)):
+            with self.subTest(mark=mark):
+                self.labels[area] = mark
+                self.assertEqual(read((7,8)), ('电话对白·显示套餐选项', (960,1004)))
+                self.labels[area] = ('食肉者狂欢','减脂沙拉') + mark
+                self.assertEqual(read((7,8)), ('电话对白·食肉者狂欢', (1430,521)))
+        for rows in (('其他',), ('甲','乙'), ('食肉者狂欢',), ('食肉者狂欢','减脂沙拉','60'),
+                     ('食肉者狂欢','减脂沙拉','甲','乙')):
+            self.labels[area] = rows
+            self.assertIsNone(read((7,8)), rows)
+        self.labels[area] = ('C','食','肉者狂欢','減脂沙拉')
+        self.assertEqual(read((7,8)), ('电话对白·食肉者狂欢', (1430,521)))
         self.assertIsNone(read((6,8)))
         self.labels[1280,488,1710,554] = ('食肉者狂欢','60')
         self.assertIsNone(read((7,8)))
@@ -309,3 +381,74 @@ class FreeSouvenirTests(TestCase):
             self.assertIsNone(special.abort_summary_exit(self.frame, self.task))
         with patch.dict(self.labels, {(1050, 952, 1220, 1026): ('确认',)}):
             self.assertIsNone(special.abort_summary_exit(self.frame, self.task))
+
+    def test_tutorial_stop_detects_modal_and_card_spotlight_without_false_positives(self):
+        gold = (90, 180, 220)  # BGR 暖金边框
+
+        def modal_frame(channels=3):
+            f = np.zeros((1080, 1920, channels), dtype=np.uint8)
+            f[202:208, 534:1386, :3] = gold
+            f[701:707, 535:1385, :3] = gold
+            f[226:684, 518:526, :3] = gold
+            f[222:682, 1394:1402, :3] = gold
+            if channels == 4:
+                f[:, :, 3] = 255
+            return f
+
+        def spotlight_frame(channels=3):
+            f = np.zeros((1080, 1920, channels), dtype=np.uint8)
+            f[852:856, 720:1200, :3] = gold
+            f[912:916, 720:1200, :3] = gold
+            f[860:908, 720:1200, :3] = (20, 20, 25)
+            if channels == 4:
+                f[:, :, 3] = 255
+            return f
+
+        # 1. 通用旅馆教学框（支持 BGR / BGRA 与多页标题）
+        for channels, title in ((3, ('希尔伯特旅馆-战斗',)), (4, ('希尔伯特旅馆-探索',)), (3, ('·希尔伯特旅馆-事件',))):
+            self.labels.clear()
+            self.labels[special.TUTORIAL_TITLE] = title
+            with self.subTest(case='modal', channels=channels, title=title):
+                frame = modal_frame(channels)
+                self.assertEqual(special.tutorial_stop(frame, self.task), special.TUTORIAL_STOP)
+                self.assertEqual(special.stop_reason(frame, self.task), special.TUTORIAL_STOP)
+                self.assertEqual(special.pause_cover(frame, self.task), '教学提示')
+
+        # 缺一条金边或非旅馆标题必须拒识，且缺金边时不触发教学标题 OCR
+        bad_modal = modal_frame()
+        bad_modal[202:208, 534:1386, :3] = 0
+        self.labels.clear()
+        self.labels[special.TUTORIAL_TITLE] = ('希尔伯特旅馆-战斗',)
+        self.assertIsNone(special.tutorial_stop(bad_modal, self.task))
+        self.labels[special.TUTORIAL_TITLE] = ('红藤秘弈-规则',)
+        self.assertIsNone(special.tutorial_stop(modal_frame(), self.task))
+
+        # 2. 选卡页底部聚光引导横幅（金上下边 + 暗底 + 「点击任意处继续」 + 选卡场景绑定）
+        for channels in (3, 4):
+            self.labels.clear()
+            self.labels[special.TUTORIAL_CONTINUE] = ('点击任意处继续',)
+            self.labels[special.ROOM_TITLE] = ('催化剂选择',)
+            with self.subTest(case='spotlight', channels=channels):
+                frame = spotlight_frame(channels)
+                self.assertEqual(special.tutorial_stop(frame, self.task), special.TUTORIAL_STOP)
+                self.assertEqual(special.stop_reason(frame, self.task), special.TUTORIAL_STOP)
+
+        # 非选卡页面（如无选卡标题的奖励页）、亮底非暗横幅或普通「点击空白处继续」不得误判
+        self.labels.clear()
+        self.labels[special.TUTORIAL_CONTINUE] = ('点击任意处继续',)
+        self.assertIsNone(special.tutorial_stop(spotlight_frame(), self.task))
+        self.assertEqual(special.tutorial_stop(spotlight_frame(), self.task, cards=True), special.TUTORIAL_STOP)
+        bright_banner = spotlight_frame()
+        bright_banner[860:908, 720:1200, :3] = 180
+        self.labels[special.ROOM_TITLE] = ('催化剂选择',)
+        self.assertIsNone(special.tutorial_stop(bright_banner, self.task))
+        self.labels[special.TUTORIAL_CONTINUE] = ('点击空白处继续',)
+        self.assertIsNone(special.tutorial_stop(spotlight_frame(), self.task))
+
+        # 3. 消费/结算高危弹窗优先级仍高于教学提示；非 uint8 / 非数组安全返回 None
+        self.labels.clear()
+        self.labels[special.MODAL_TITLE] = ('客房寻珍',)
+        self.labels[special.TUTORIAL_TITLE] = ('希尔伯特旅馆-战斗',)
+        self.assertEqual(special.stop_reason(modal_frame(), self.task), special.MODALS['客房寻珍'])
+        self.assertIsNone(special.tutorial_stop(modal_frame().astype(np.float32), self.task))
+        self.assertIsNone(special.tutorial_stop(('fake', None, None), self.task))

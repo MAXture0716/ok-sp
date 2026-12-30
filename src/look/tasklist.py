@@ -7,18 +7,13 @@ from ok.ui.qt.tasks.tasks_page import display_name, task_active
 from src import task_registry as registry
 from src.look import glass
 from src.look.controls import LEFT, SWITCH, blend, draw_switch, font, press, ripple, short, solid, symbol, tile, tone, tr, wide
+from src.look.desk_meta import symbol_of
 from src.look.motion import LEAD, LIGHT, PAGE, POP, TRAIL, Spring, clock, cut, mix
-from src.task_settings import assist_hint
+from src.task_settings import assist_hint, resume_label
 
 TRIAL = '（实验）'
-IDLE = '先点右上角「启动ok-sp助手」'      # 实时辅助开着、助手还没启动时，写在组名右边
 WIDE, SIDE, TOP = 270, 12, 14
 LOOSE, TIGHT = (44, 38, 28), (39, 30, 24)    # 行高、组名高、第一个组名高：放得下时，和最挤的时候
-
-
-def symbol_of(task):
-    item = registry.definition(task)
-    return item.icon if item and item.icon else 'dots'
 
 
 def title_of(task):
@@ -42,6 +37,7 @@ class TaskList(QWidget):
     picked = Signal(object)
     play = Signal(object)
     switched = Signal(object, bool)
+    resumed = Signal()
 
     def __init__(self, page):
         super().__init__(page)
@@ -54,6 +50,7 @@ class TaskList(QWidget):
         self.mark = 0., 0.
         self.slide = Spring(0, PAGE, .05, heard=[self.update])
         self.idle = Spring(0, LIGHT, heard=[self.update])
+        self.note, self.more = ('', False), QRectF()    # 「实时辅助」右边的话、能不能点，和它的位置
         self.over, self.zone, self.down, self.last = None, False, None, None
         self.held, self.ink = press(self, self._spill), ripple(self, self._spill)
         self.parts, self.row, self.long, self.deep = [], LOOSE[0], 0, 0
@@ -123,7 +120,13 @@ class TaskList(QWidget):
                 busy = busy or on
             if spring.to != on:
                 spring.aim(on) if show else spring.jump(on)
-        idle = any(row.live and assist_hint(row.task) for row in self.rows)
+        waits = [row.task.executor for row in self.rows if row.live and assist_hint(row.task)]
+        idle, note = bool(waits), self.note
+        if idle:
+            note = (f'已停 · {resume_label()}', True) if waits[0].connected() else ('等游戏打开', False)
+        if note != self.note:
+            self.note = note
+            self.update()
         if self.idle.to != idle:
             self.idle.aim(idle) if show else self.idle.jump(idle)
         if busy != self.busy:
@@ -189,6 +192,9 @@ class TaskList(QWidget):
             return None, False
         return row, pos.x() > WIDE - SIDE - (60 if row.live else 44)
 
+    def _resume_at(self, pos):
+        return self.idle.to and self.note[1] and self.more.contains(pos + QPointF(0, self.slide.x))
+
     def mouseMoveEvent(self, event):
         row, zone = self._hit(event.position())
         if row is not self.over:
@@ -200,7 +206,7 @@ class TaskList(QWidget):
             self.zone = zone
             if row:
                 self.touch(row)
-        self.setCursor(Qt.PointingHandCursor if row else Qt.ArrowCursor)
+        self.setCursor(Qt.PointingHandCursor if row or self._resume_at(event.position()) else Qt.ArrowCursor)
 
     def leaveEvent(self, event):
         if self.over is not None:
@@ -211,7 +217,7 @@ class TaskList(QWidget):
         if event.button() != Qt.LeftButton:
             return
         row, zone = self._hit(event.position())
-        self.down = (row, zone) if row else None
+        self.down = (row, zone) if row else 'resume' if self._resume_at(event.position()) else None
         if row:
             self.last = row
             self.held.aim(1)
@@ -222,6 +228,10 @@ class TaskList(QWidget):
         self.held.aim(0, POP)
         self.ink.end()
         down, self.down = self.down, None
+        if down == 'resume':
+            if self._resume_at(event.position()):
+                self.resumed.emit()
+            return
         if not down or self._hit(event.position()) != down:
             return
         row, zone = down
@@ -279,11 +289,12 @@ class TaskList(QWidget):
                 p.setPen(tone('text_tertiary'))
                 p.drawText(QRectF(26, y, 200, 18), LEFT, title)
                 if self.idle.x > .01 and any(row.live for row in rows):
+                    text, click = self.note
                     p.setOpacity(p.opacity() * cut(self.idle.x))
-                    p.setPen(tone('text_secondary'))
-                    p.setFont(font(11))
-                    p.drawText(QRectF(26, y, WIDE - 26 - 24, 18), Qt.AlignRight | Qt.AlignVCenter, IDLE)
+                    p.setPen(tone('link' if click else 'text_secondary'))
                     p.setFont(font(12))
+                    self.more = QRectF(WIDE - 24 - wide(text, 12), y - 6, wide(text, 12), 30)
+                    p.drawText(QRectF(26, y, WIDE - 26 - 24, 18), Qt.AlignRight | Qt.AlignVCenter, text)
             for row in self.rows:
                 if event.region().intersects(QRect(0, int(row.y - self.slide.x), WIDE, self.row)):
                     p.setOpacity(self._near(row.y + 7, row.y + 37))

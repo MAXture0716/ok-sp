@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from src.daily_flow.modules.gift_plan import DAILY_LIMIT, Good, plain, who
-from src.daily_flow.ocr import blank_hint
+from src.daily_flow.ocr import blank_hint, crop_region
 
 # 点击位置
 ROSTER, BACK = (1610, 61), (1846, 61)       # 同谋页右上角的「角色列表」，和列表里的返回
@@ -81,17 +81,14 @@ class Order:
 def read(frame, task, area, *, scale=1):
     """一小块里的文字：[(去空白的文字, 中心点)]。"""
     x0, y0, x1, y1 = area
-    crop = frame[y0:y1, x0:x1, :3]
-    if scale != 1:
-        import cv2
-        crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    boxes = task.ocr(frame=crop, threshold=.8, log=False, screenshot=False)
+    boxes = task.ocr(frame=crop_region(frame, (x0, y0, x1, y1), scale=scale), threshold=.8, log=False, screenshot=False)
     return [(re.sub(r'\s', '', b.name), (round(x0 + (b.x + b.width/2)/scale), round(y0 + (b.y + b.height/2)/scale)))
             for b in boxes]
 
 
 def find(frame, task, area, name):
-    points = [point for text, point in read(frame, task, area) if text == name]
+    """唯一写着这几个字的位置。选项的图标和字之间有道竖线，有时会连着字读出来，成了「|对话」。"""
+    points = [point for text, point in read(frame, task, area) if text.strip('|丨｜') == name]
     return points[0] if len(points) == 1 else None
 
 

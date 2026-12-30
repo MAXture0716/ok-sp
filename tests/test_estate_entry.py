@@ -520,7 +520,7 @@ class Executor:
         self.repeat = False
         self._frame = None
 
-    def next_frame(self):
+    def next_frame(self, time_out=6):
         self.clock.t += self.step
         self._last_frame_time = self.clock.t
         if not (self.repeat and self._frame is not None):
@@ -782,6 +782,60 @@ class EntryModuleTests(ModuleHarness):
         self.assertEqual(driver.sent, [ESC, CITY, '地产'])
         self.assertEqual(result.status, ModuleStatus.FAILED)
         self.assertIn('重复画面对象', result.note)
+
+    def test_high_rate_real_20261228_log_completes_and_continues_daily(self):
+        """2026-12-28 实机日志端到端：9 帧加载后 ~2s/帧高倍率收益递增，应顺利领取并返回，继续后续日常。"""
+        base = View(ESTATE, (10339, 394), (211, 8), (44160, 801894), True, None, (50000, 30000), 6, False, False)
+        amounts = (10339, 10344, 10357, 10358, 10365, 10373, 10380, 10385, 10393)
+        script = [(UNKNOWN_VIEW, TITLE)] * 9 + [(replace(base, amount=(amt, 394)), None) for amt in amounts]
+        task, driver, clock = self.make(script, step=.93)
+        self.enterContext(patch('src.daily_flow.reconnect.wall_time', clock))
+        original_read = driver.screen.read
+        steps = iter((2.16, 2.13, 1.87, 1.96, 2.02, 2.20, 1.82, 1.81, 1.38))
+
+        def read(*args):
+            frame = original_read(*args)
+            if driver.screen.index is not None and driver.screen.index >= 9:
+                task.executor.step = next(steps, 1.8)
+            return frame
+        self.enterContext(patch('src.daily_flow.modules.estate._read_estate', side_effect=read))
+        original_advance = driver.screen.advance
+
+        def advance(action):
+            original_advance(action)
+            if action == INCOME:
+                driver.screen.view = replace(base, amount=(0, 0), balance=(54504, 802288),
+                                             available=False, cooldown=299)
+                driver.screen.reason = None
+        driver.screen.advance = advance
+        report, after = self.run_daily(task, clock)
+        self.assertEqual(driver.sent, [ESC, CITY, '地产', INCOME, ESC, ESC, ESC])
+        self.assertEqual(driver.confirmations, [INCOME])
+        self.assertEqual(report.modules[0].status, ModuleStatus.COMPLETED)
+        self.assertTrue(report.modules[0].returned_home)
+        self.assertEqual(after.runs, 1)
+
+    def test_continuous_unstable_full_estate_returns_safely_without_stale_title_error(self):
+        """入页后连续读到完整地产页但面板读数反复变化至 25s：安全退回主界面并如实诊断，不误报标题证据缺失。"""
+        from src.daily_flow.failure import Kind
+        from src.daily_flow.report import module_failure
+        a = replace(READY, balance=(90, 40))
+        b = replace(READY, balance=(91, 40))
+        script = [(UNKNOWN_VIEW, TITLE)] * 4 + [(a, None), (b, None)] * 40
+        task, driver, clock = self.make(script, step=0.6)
+        self.enterContext(patch('src.daily_flow.reconnect.wall_time', clock))
+        report, after = self.run_daily(task, clock)
+        self.assertEqual(driver.sent, [ESC, CITY, '地产', ESC, ESC, ESC])
+        self.assertNotIn(INCOME, driver.sent)
+        estate = report.modules[0]
+        self.assertEqual(estate.status, ModuleStatus.UNCONFIRMED)
+        self.assertTrue(estate.returned_home)
+        self.assertIn('已到城市地产但读数持续变化未稳定', estate.note)
+        self.assertNotIn(TITLE, estate.note)
+        self.assertIn('读数持续变化未稳定', self.diagnosis_logged(task))
+        self.assertNotIn(TITLE, self.diagnosis_logged(task))
+        self.assertEqual(module_failure(report, estate).kind, Kind.NOT_SUBMITTED)
+        self.assertEqual(after.runs, 1)
 
 
 class RunnerEntryTests(unittest.TestCase):
@@ -1145,6 +1199,170 @@ class ReturnResumeTests(ModuleHarness):
         self.assertEqual(report.modules[0].status, ModuleStatus.COMPLETED)
 
 
+class LostEscTests(ModuleHarness):
+    """12-29 实机：从地产退到城中动向后按的 Esc 没有反应，画面停在原页，后面的日常全停。"""
+
+    def lose(self, driver, page, count):
+        """在 page 上按的前 count 次 Esc 游戏没有理会。"""
+        original, lost = driver.screen.advance, []
+
+        def advance(action):
+            if (action == ESC and '地产' in driver.sent and driver.screen.index is None
+                    and driver.screen.view.page == page and len(lost) < count):
+                lost.append(len(driver.sent))
+                return
+            original(action)
+        driver.screen.advance = advance
+        return lost
+
+    def test_lost_esc_after_a_claim_is_pressed_again_and_the_daily_goes_on(self):
+        for step in CADENCES:
+            for page in (CITY, MENU):
+                with self.subTest(step=step, page=page):
+                    task, driver, clock = self.make([(READY, None)], step=step)
+                    lost = self.lose(driver, page, 1)
+                    report, after = self.run_daily(task, clock)
+                    self.assertEqual(len(lost), 1)
+                    self.assertEqual(driver.sent, [ESC, CITY, '地产', INCOME, ESC, ESC, ESC, ESC])
+                    self.assertEqual(driver.screen.view.page, HOME)
+                    self.assertEqual(report.modules[0].status, ModuleStatus.COMPLETED)
+                    self.assertEqual(after.runs, 1)
+
+    def test_same_page_waits_before_the_second_press(self):
+        task, driver, clock = self.make([(READY, None)])
+        self.lose(driver, CITY, 1)
+        times, send = [], driver.send
+
+        def timed(action, found):
+            times.append((action, clock()))
+            send(action, found)
+        driver.send = timed
+        self.run_module(task)
+        first, second, third = (t for _, t in times[5:8])
+        self.assertGreaterEqual(second - first, estate_run.ESC_WAIT)
+        # 补按过也要再看一会儿，确认停稳了才按下一页的 Esc。
+        self.assertGreaterEqual(third - second, estate_run.ESC_WAIT)
+
+    def test_page_that_never_leaves_stops_and_names_the_page(self):
+        task, driver, clock = self.make([(READY, None)])
+        self.lose(driver, CITY, 99)
+        report, after = self.run_daily(task, clock)
+        self.assertEqual(driver.sent, [ESC, CITY, '地产', INCOME, ESC] + [ESC] * 3)
+        note = report.modules[0].note
+        self.assertEqual(report.modules[0].status, ModuleStatus.NOT_RETURNED)
+        self.assertIn('未确认主菜单（一直停在城中动向，补按 2 次 Esc 没有反应）', note)
+        self.assertNotIn('最后拒绝', note)
+        self.assertEqual(after.runs, 0)
+
+    def test_both_presses_take_effect(self):
+        # 第一次 Esc 只是晚到，补按后连退两页：已经在主界面，不能再按出主菜单。
+        task, driver, clock = self.make([(READY, None)])
+        self.lose(driver, CITY, 1)
+        send = driver.send
+
+        def late(action, found):
+            send(action, found)
+            if len(driver.sent) == 7:
+                driver.screen.view = View(HOME)
+        driver.send = late
+        result = self.run_module(task)
+        self.assertEqual(len(driver.sent), 7)
+        self.assertTrue(result.returned_home)
+
+    def test_page_that_moves_right_before_the_second_press(self):
+        # 补按前的复读看到已经退到主菜单：这次不发送，也不当成出错。
+        task, driver, clock = self.make([(READY, None)])
+        self.lose(driver, CITY, 1)
+        reads, send = [], driver.send
+
+        def count(action, found):
+            reads.append(driver.screen.reads)
+            send(action, found)
+        driver.send = count
+        self.run_module(task)
+        before_second = reads[6]
+
+        task, driver, clock = self.make([(READY, None)])
+        self.lose(driver, CITY, 1)
+        read = driver.screen.read
+
+        def moved(*args):
+            if driver.screen.reads == before_second - 1:
+                driver.screen.view = View(MENU)
+            return read(*args)
+        with patch('src.daily_flow.modules.estate._read_estate', side_effect=moved):
+            result = self.run_module(task)
+        self.assertEqual(driver.sent, [ESC, CITY, '地产', INCOME, ESC, ESC, ESC])
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+
+    def flicker(self, driver, clock, times):
+        """补按决定发出时，下一张复读改成另一页，读完回到原页。没发出去的那一下不占次数。"""
+        original_back = estate_run.EstateRun._back
+        original_read = driver.screen.read
+        state = {'left': times, 'armed': False, 'page': CITY}
+        sent_on_city = []
+
+        def back(flow, stable, now):
+            stuck = stable == estate_run.LAST_PAGE.get(flow.expected)
+            action = original_back(flow, stable, now)
+            if action == ESC and stuck and state['left'] > 0:
+                state['left'] -= 1
+                state['armed'] = True
+                state['page'] = stable
+                driver.screen.view = View(MENU if stable == CITY else CITY)
+            return action
+
+        def read(*args):
+            if sent_on_city and clock() - sent_on_city[0] > 25:
+                raise RuntimeError('返回这一步超过时限还在看画面')
+            result = original_read(*args)
+            if state['armed']:
+                state['armed'] = False
+                driver.screen.view = View(state['page'])
+            return result
+
+        real_send = driver.send
+
+        def timed(action, found):
+            if action == ESC and driver.screen.view.page == CITY:
+                sent_on_city.append(clock())
+            real_send(action, found)
+
+        driver.send = timed
+        self.enterContext(patch.object(estate_run.EstateRun, '_back', back))
+        self.enterContext(patch('src.daily_flow.modules.estate._read_estate', side_effect=read))
+        return sent_on_city
+
+    def test_cancelled_reread_does_not_use_a_retry(self):
+        # 第一次补按的复读看到已经离开原页，这次不发送。回来以后仍可真正补按两次。
+        task, driver, clock = self.make([(READY, None)])
+        self.lose(driver, CITY, 99)
+        sent_on_city = self.flicker(driver, clock, 1)
+        report, after = self.run_daily(task, clock)
+        self.assertEqual(len(sent_on_city), 3)  # 原来的一次，加上真正发出去的两次
+        self.assertEqual(driver.sent, [ESC, CITY, '地产', INCOME, ESC] + [ESC] * 3)
+        note = report.modules[0].note
+        self.assertIn('未确认主菜单（一直停在城中动向，补按 2 次 Esc 没有反应）', note)
+        self.assertEqual(report.modules[0].status, ModuleStatus.NOT_RETURNED)
+        self.assertEqual(after.runs, 0)
+
+    def test_page_that_keeps_jumping_stops_on_the_step_limit(self):
+        # 每次补按前画面都先变了，一下都没发出去：不占次数，到这一步的时限就停，不一直看下去。
+        task, driver, clock = self.make([(READY, None)])
+        self.lose(driver, CITY, 99)
+        sent_on_city = self.flicker(driver, clock, 99)
+        report, after = self.run_daily(task, clock)
+        self.assertEqual(len(sent_on_city), 1)
+        self.assertGreaterEqual(clock() - sent_on_city[0], estate_run.ESC_WAIT)
+        self.assertLess(clock() - sent_on_city[0], 13)
+        note = report.modules[0].note
+        self.assertIn('未确认主菜单（一直停在城中动向，补按 0 次 Esc 没有反应）', note)
+        self.assertNotIn('补按 1 次', note)
+        self.assertNotIn('补按 2 次', note)
+        self.assertEqual(report.modules[0].status, ModuleStatus.NOT_RETURNED)
+        self.assertEqual(after.runs, 0)
+
+
 class StandaloneEntryTests(unittest.TestCase):
     """AutoEstateTask / GameEstateTask 不调用 observe：入页时限到时的新行为（#79 共用改动）。"""
 
@@ -1313,9 +1531,7 @@ class InspectRejectionTests(unittest.TestCase):
                 panel=panel + [('04:59后可领取收益', 330, 120, 150, 10)]), CONFLICT),
             '两个冷却计时': (self.image(), self.words(panel=no_ready + [
                 ('04:59后可领取收益', 330, 100, 150, 10), ('03:00后可领取收益', 330, 115, 150, 10)]), CONFLICT),
-            '里程碑标题缺失': (self.image(), self.words(side=[('可获得奖励', 100, 400, 70, 20)]), MILESTONE),
             '里程碑重排': (self.image(), self.words(side=[('里程碑', 40, 260, 60, 20)]), MILESTONE),
-            '计划阶段缺失': (self.image(), self.words(plan=[('1', 950, 70, 20, 30)]), PLAN),
             '冷却时速率缺失': (self.image(), self.words(panel=cool_no_rate), RATE),
         }
         for name, (image, words, expected) in cases.items():
@@ -1341,6 +1557,94 @@ class InspectRejectionTests(unittest.TestCase):
         menu = self.words(panel=[], buttons=[(CITY, 300, 570, 80, 20), ('待办事项', 500, 450, 80, 20),
                                              ('背包', 650, 450, 40, 20)])
         self.assertEqual(self.check(self.image(), menu)[:2], (View(MENU), None))
+
+    def test_menu_with_bag_in_first_row_still_needs_two_other_labels(self):
+        buttons = [(CITY, 408, 585, 80, 20), ('背包', 740, 468, 60, 20)]
+        words = self.words(panel=[], buttons=buttons)
+        self.assertNotEqual(self.check(self.image(), words)[0], View(MENU))
+        buttons.append(('城中大事', 408, 468, 80, 20))
+        self.assertEqual(self.check(self.image(), words)[0], View(MENU))
+
+    def test_comma_rates_accepted_and_malformed_rates_rejected(self):
+        base_panel = [w for w in self.words()['panel'] if '分钟' not in w[0]]
+        for left_txt, right_txt, expected in (
+            ('+1,200/分钟', '+0/分钟', (1200, 0)),
+            ('1,200/分钟', '0/分钟', (1200, 0)),
+            ('+12,345/分钟', '+1,200/分', (12345, 1200)),
+            ('＋１，２００／分钟', '＋０／分钟', (1200, 0)),
+        ):
+            with self.subTest(left=left_txt, right=right_txt):
+                panel = base_panel + [(left_txt, 110, 180, 80, 20), (right_txt, 330, 180, 80, 20)]
+                view, reason, _ = self.check(self.image(), self.words(panel=panel))
+                self.assertEqual((view.page, view.rate, reason), (ESTATE, expected, None))
+        for bad in ('+1,23/分钟', '+12,34/分钟', '+1,,200/分钟', '+,200/分钟', '+1.200/分钟',
+                    '96,638+1,200/分钟', '收益1,200/分钟', '-1,200/分钟', '2/3+100/分钟', '+1,234,567,890/分钟'):
+            with self.subTest(bad=bad):
+                panel = base_panel + [(bad, 110, 180, 80, 20), ('+0/分钟', 330, 180, 80, 20)]
+                view, reason, _ = self.check(self.image(), self.words(panel=panel))
+                self.assertEqual((view.page, view.rate, reason), (ESTATE, (None, 0), None))
+                self.assertFalse(view.ready)
+
+    def test_hh_mm_ss_and_search_cooldown_and_conflict_guards(self):
+        base_panel = [w for w in self.words()['panel'] if w[0] != '当前可领取']
+        for label, expected in (
+            ('01:04:59后可领取收益', 3899),
+            ('⏰04:59后可领取收益', 299),
+            ('⏰01:04:59后可领取收益', 3899),
+            ('０１：０４：５９后可领取收益', 3899),
+            ('04:59后可领取', 299),
+            ('00:00后可领取收益', 0),
+        ):
+            with self.subTest(label=label):
+                panel = base_panel + [(label, 330, 100, 150, 20)]
+                view, reason, _ = self.check(self.image(), self.words(panel=panel))
+                self.assertEqual((view.page, view.cooldown, reason), (ESTATE, expected, None))
+        for bad in ('01:65:00后可领取收益', '01:5:00后可领取收益', '804:59后可领取收益', '123:04:59后可领取收益'):
+            with self.subTest(bad=bad):
+                panel = base_panel + [(bad, 330, 100, 150, 20)]
+                view, reason, _ = self.check(self.image(), self.words(panel=panel))
+                self.assertEqual((view, reason), (UNKNOWN_VIEW, INCOME_STATE))
+        for conflict in ('04:59后可领取收益03:00后可领取收益', '当前可领取04:59后可领取收益'):
+            with self.subTest(conflict=conflict):
+                panel = base_panel + [(conflict, 330, 100, 150, 20)]
+                view, reason, _ = self.check(self.image(), self.words(panel=panel))
+                self.assertEqual((view, reason), (UNKNOWN_VIEW, CONFLICT))
+
+    def test_optional_milestone_and_plan_decoupled_with_false_positive_guards(self):
+        # 1) 缺里程碑标题：仍确认地产页，但不扫描可获得奖励红点/金条，milestone_ready=None
+        img = self.image()
+        img[385:415, 177:221] = (0, 0, 255)
+        img[414:431, 78:335] = (10, 180, 240)
+        view, reason, _ = self.check(img, self.words(side=[('可获得奖励', 100, 400, 70, 20), ('10', 220, 440, 30, 20), ('20', 360, 440, 30, 20)]))
+        self.assertEqual((view.page, view.milestone, view.milestone_ready, reason), (ESTATE, (None, None), None, None))
+        self.assertTrue(view.ready)
+        # 2) 缺计划阶段标题：仍确认地产页，stage=None、red=False
+        img[51:89, 964:1008] = (0, 0, 255)
+        view, reason, _ = self.check(img, self.words(plan=[('1', 950, 70, 20, 30)]))
+        self.assertEqual((view.page, view.stage, view.red, reason), (ESTATE, None, False, None))
+        self.assertTrue(view.ready)
+        # 3) 两者同缺但有完整收益和速率：仍确认地产页
+        view, reason, _ = self.check(self.image(), self.words(side=[], plan=[]))
+        self.assertEqual((view.page, view.stage, view.milestone_ready, reason), (ESTATE, None, None, None))
+        self.assertTrue(view.ready)
+        # 4) 安全红线：两者同缺且无速率/无数值（非地产遮罩/空页）必须按非确认页拒绝，不进入 PAGE_CONFIRMED
+        bare_panel = [('城市地产', 40, 50, 120, 30), ('当前可领取', 330, 100, 90, 20)]
+        view, reason, _ = self.check(self.image(), self.words(panel=bare_panel, side=[], plan=[], wallet=[]))
+        self.assertEqual((view, reason), (UNKNOWN_VIEW, TITLE))
+
+    def test_case_insensitive_hud_keys_reject_substrings(self):
+        for left_key, right_key in (('h', 'esc'), ('H', 'ESC'), ('Ｈ', 'ＥＳＣ'), ('h', 'ALT'), ('H', 'alt')):
+            with self.subTest(left=left_key, right=right_key):
+                words = self.words(panel=[], buttons=[], left=[(left_key, 260, 40, 20, 20)],
+                                   right=[(right_key, 1800, 90, 40, 20)])
+                view, reason, _ = self.check(self.image(), words)
+                self.assertEqual((view, reason), (View(HOME), None))
+        for left_key, right_key in (('HP', 'ESC'), ('HIGH', 'Alt'), ('H', 'Escape'), ('H', 'Alter')):
+            with self.subTest(bad_left=left_key, bad_right=right_key):
+                words = self.words(panel=[], buttons=[], left=[(left_key, 260, 40, 40, 20)],
+                                   right=[(right_key, 1800, 90, 60, 20)])
+                view, reason, _ = self.check(self.image(), words)
+                self.assertEqual((view, reason), (UNKNOWN_VIEW, TITLE))
 
 
 if __name__ == '__main__':

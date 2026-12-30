@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import sys
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,24 +12,25 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import main
-from src import task_registry as registry
+from src import start_queue, task_registry as registry
 from src.config import build_config
 
 # OK 登记顺序，含高级设置里的单场战斗。
 MANUAL = ['DailyUnifiedTask', 'CombatTask', 'WeeklyReviewTask', 'TrainingTask', 'CoffeeTask', 'CoffeeIdleTask',
-          'VineTask', 'HotelTask', 'BountyTask', 'StreetHuntTask']
+          'VineTask', 'HotelTask', 'BountyTask', 'StreetHuntTask', 'GatherTask', 'HerdTask', 'WorkshopRouteTask']
+ONETIME = [*MANUAL[:-1], 'GachaTask', 'WorkshopRouteTask']
 ASSIST = ['CombatAssist', 'AxisTask', 'StoryAssist', 'TravelAssist']
 TOOLS = ['ConnectionCheckTask', 'PreviewTask', 'ScreenReadTask', 'DailyReadTask', 'DailyRoundTask',
          'SignInTask', 'MailReadTask', 'TrainingReadTask', 'DailyInspectionTask', 'EstateTask']
-GROUPS = [('日常', ['DailyUnifiedTask']), ('角色培养', ['WeeklyReviewTask', 'TrainingTask', 'HotelTask']),
+GROUPS = [('日常', ['DailyUnifiedTask']), ('角色培养', ['WeeklyReviewTask', 'TrainingTask', 'HotelTask', 'GatherTask', 'HerdTask', 'WorkshopRouteTask']),
           ('古董币获取', ['CoffeeTask', 'CoffeeIdleTask', 'VineTask', 'StreetHuntTask', 'BountyTask']),
           ('其他任务', ['CombatTask']), ('实时辅助', ASSIST)]
 # 参数、框架单次任务、常驻开关、旧编号从 1 起。空位必须拒绝，不能交给框架按位置启动。
 # v0.0.37 起普通桌面 1 只登录。活动 2 原为红藤，加入速清后误指速清，按旧约定恢复红藤。
 ROUTES = [
-    ([], ['LauncherTask', *MANUAL, 'GachaTask'], ASSIST,
+    ([], ['LauncherTask', *ONETIME], ASSIST,
      ['LauncherTask', None, 'CoffeeTask', 'VineTask', None, 'CombatTask', 'TrainingTask', 'HotelTask']),
-    (['--child-session'], [*MANUAL, 'GachaTask'], ASSIST,
+    (['--child-session'], ONETIME, ASSIST,
      ['DailyUnifiedTask', None, 'CoffeeTask', 'VineTask', None, 'CombatTask', 'TrainingTask', 'HotelTask']),
     (['--combat'], ['CombatTask', 'GachaTask', 'LauncherTask'], [], ['CombatTask']),
     (['--activities'], ['CoffeeTask', 'CoffeeIdleTask', 'VineTask', 'GachaTask', 'LauncherTask'], [],
@@ -266,7 +268,9 @@ class PageTests(unittest.TestCase):
         from src import task_settings
         for name in ('task', 'executor_paused'):
             self.enterContext(patch.object(communicate, name, EventSignal(name)))
+        self.enterContext(patch.object(start_queue, 'begun', False))
         task_settings.install()
+        communicate.executor_paused.connect(start_queue.note_begin)
         page, live, once, _ = self.combat_page(original, saved=saved)
         # 在界面线程里同步完成开关动作，只替换这两个入口用的线程。
         threads = SimpleNamespace(Thread=lambda target, **kw: SimpleNamespace(start=target))
@@ -284,16 +288,66 @@ class PageTests(unittest.TestCase):
         ex.enqueue_onetime_task, ex.remove_onetime_task, ex._wake_executor = Mock(), Mock(), Mock()
         return page, live, once
 
-    def check_hint(self, page, live, shown):
-        hint = '还没开始看画面，点右上角「启动ok-sp助手」'
+    def check_hint(self, page, live, hint='', click=''):
+        """hint 是任务说明处的提示；click 是能点的那个键的名字，新界面写在组名右边和开关左边。"""
+        from ok.ui.qt.shell import run_bar
+        from src.task_settings import assist_hint
         if hasattr(page, 'desk'):
-            self.assertEqual(page.desk.sub.now == hint, shown)
-            self.assertEqual(bool(page.desk.list.idle.to), shown)
+            view = page.desk
+            self.assertEqual(view.sub.now if hint else assist_hint(live), hint)
+            self.assertEqual(bool(view.list.idle.to), bool(hint))
+            self.assertEqual((view.go.isVisible(), bool(hint and view.list.note[1])), (bool(click),)*2)
+            if click:
+                self.assertEqual((view.go.say.text, view.list.note[0]), (click, '已停 · '+click))
         else:
-            self.assertEqual(page.detail.status_label.isVisible(), shown)
-            if shown:
+            self.assertEqual(page.detail.status_label.isVisible(), bool(hint))
+            if hint:
                 self.assertEqual(page.detail.status_label.text(), hint)
-            self.assertEqual(page.rows[live].description_label.toolTip() == hint, shown)
+                self.assertEqual(page.rows[live].description_label.toolTip(), hint)
+        device = SimpleNamespace(get_preferred_device=lambda: {'connected': live.executor.connected()})
+        live.executor.can_capture, live.executor.active_trigger_task_count = lambda: True, lambda: 1
+        button = run_bar.compute_run_state(live.executor, device, False, '游戏', 'ok-sp助手').button_text
+        if click or not live.executor.paused and live.enabled:
+            self.assertEqual(button, click or '暂停辅助')
+
+    def test_gather_route_choices_refresh_on_both_pages(self):
+        from src import task_settings
+        from src.daily_flow.modules import gather, gather_routes
+        from src.look.motion import clock
+        from src.tasks.GatherTask import GatherTask
+        from tests.test_gather import road, STAMP
+        task_settings.install()
+        for original in (True, False):
+            with self.subTest(original=original), patch.dict(gather_routes.BUILTIN, {'桥边': road()}):
+                page, _, once, path = self.combat_page(original)
+                task = GatherTask(executor=once.executor, app=None)
+                task.load_config()
+                task.config['操作方式']='巡逻点路线'
+                task._enabled = False
+                self.assertEqual(len(task.config_type[gather.START]['options']), 16)
+                self.assertEqual((task.config[gather.RECORD], task.config[gather.ROUNDS]), (False, 1))
+                page.detail.show_task(task, False)
+                clock.settle()
+                routes = gather_routes.Routes(path.with_name(gather_routes.FILE))
+                routes.saved['街口'] = road()
+                routes.last['桥边'] = STAMP
+                routes.save()
+                task.show_routes()
+                page.detail.refresh()
+                clock.settle()
+                self.assertIn(STAMP, task.instructions)
+                if original:
+                    row = page.detail.form.config_widget_by_key[gather.ROADS]
+                    for box in row.check_boxes:
+                        box.click()
+                else:
+                    row = next(f for f in page.desk.cards.body.fields if f.key == gather.ROADS)
+                    for i in range(len(row.choices)):
+                        row.control._flip(i)
+                self.assertEqual(task.config[gather.ROADS], ['桥边', '街口'])
+                task.load_config()
+                self.assertEqual(task.config[gather.ROADS], ['桥边', '街口'])
+                self.assertIn(STAMP, task.instructions)
 
     def test_assist_switch_and_f10(self):
         from ok import og
@@ -301,14 +355,14 @@ class PageTests(unittest.TestCase):
         for original in (True, False):
             with self.subTest(original=original):
                 page, live, _ = self.assist_page(original)
-                ex = live.executor
+                ex, start = live.executor, og.app.start_controller.start
                 switch = page.detail.trigger_switch if original else page.desk.power
                 if original:
                     page.rows[live].switch.click()
                 else:
                     page.desk.list._switch(page.desk.list.rows[0])
                 ex.start.assert_called_once_with()
-                self.check_hint(page, live, False)
+                self.check_hint(page, live)
                 switch.click()
                 self.assertFalse(live.enabled)
                 self.assertFalse(ex.paused)
@@ -318,29 +372,114 @@ class PageTests(unittest.TestCase):
                 keys.stopping = True
                 keys.stop_assists()
                 self.assertTrue(live.enabled)
-                self.check_hint(page, live, True)
+                self.check_hint(page, live, '已暂停，点「继续辅助」', '继续辅助')
                 switch.click()
-                self.check_hint(page, live, False)
+                self.check_hint(page, live)
                 ex.connected.return_value = False
                 switch.click()
                 ex.start.assert_called_once_with()
-                self.check_hint(page, live, True)
+                self.check_hint(page, live, '已暂停，打开游戏后点「继续辅助」')
                 ex.start()
-                self.check_hint(page, live, False)
-                og.app.start_controller.start.assert_not_called()
+                self.check_hint(page, live)
+                start.assert_not_called()
 
-    def test_saved_assist_only_shows_hint(self):
+    def test_resume_beside_the_switch_and_the_group_name(self):
+        from ok import og
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        page, live, once = self.assist_page(False)
+        view, start = page.desk, og.app.start_controller.start
+
+        def click(at):
+            for kind, down in (QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton):
+                self.app.sendEvent(view.list, QMouseEvent(kind, at, view.list.mapToGlobal(at), Qt.LeftButton, down,
+                                                          Qt.NoModifier))
+
+        page.select_task(live)
+        view.power.click()
+        live.executor.pause()
+        self.app.processEvents()
+        self.check_hint(page, live, '已暂停，点「继续辅助」', '继续辅助')
+        self.assertLessEqual(view.go.geometry().right(), view.power.geometry().left())
+        view.go.click()
+        start.assert_called_once_with()
+        view.list.grab()  # 位置在画的时候记下
+        click(view.list.more.center())
+        self.assertEqual(start.call_count, 2)
+        click(QPointF(40, view.list.more.center().y()))
+        with patch.object(live.executor, 'exclusive_owner', '其他程序'):
+            click(view.list.more.center())
+        self.assertEqual(start.call_count, 2)
+        view.play(once)
+        self.assertEqual(start.call_args.args, (once,))
+
+    def test_saved_assist_begins_once_the_game_is_connected(self):
+        """上次开着的开关，游戏连上后自己接着看。玩家停过以后不再替他开。"""
+        from ok import og
+        from src import windows
         for original in (True, False):
             with self.subTest(original=original):
                 page, live, _ = self.assist_page(original, saved=True)
+                ex = live.executor
+                ex.current_task, ex.onetime_task_queue = None, []
+                ex.connected.return_value = False
+                page._on_task_event()
                 self.assertTrue(live.enabled)
-                live.executor.start.assert_not_called()
-                self.check_hint(page, live, True)
+                self.check_hint(page, live, '等游戏打开，连上就开始')
+                self.enterContext(patch.object(og, 'device_manager', SimpleNamespace(
+                    hwnd_window=SimpleNamespace(exists=True), capture_method=None), create=True))
+                self.enterContext(patch.object(og, 'exit_event', threading.Event(), create=True))
+                self.enterContext(patch.object(og, 'ok', SimpleNamespace(args={'task': 0}), create=True))
+                notice = self.enterContext(patch('src.overlay_keys._emit_notice'))
+                self.enterContext(patch.object(windows, '_use_child_backend', return_value=False))
+                with patch.object(windows, '_capture_ready', return_value=True):
+                    with patch.object(sys, 'argv', ['main.py', '-t', 'DailyUnifiedTask']):
+                        windows._watch_when_ready()
+                    # 设了启动后自动跑一键日常：先让它跑，不抢着开始
+                    ex.connected.return_value = True
+                    with patch.object(sys, 'argv', ['main.py']), patch.dict(og.ok.args, task='DailyUnifiedTask'):
+                        windows._watch_when_ready()
+                    ex.connected.return_value = False
+                    ex.start.assert_not_called()
+                    ex.connected.return_value = True
+                    with patch.object(sys, 'argv', ['main.py']):
+                        windows._watch_when_ready()
+                        ex.start.assert_called_once_with()
+                        self.check_hint(page, live)
+                        self.assertIn('按 F10 停止', notice.call_args.args[0])
+                        ex.pause()
+                        windows._watch_when_ready()
+                ex.start.assert_called_once_with()
+                self.check_hint(page, live, '已暂停，点「继续辅助」', '继续辅助')
                 switch = page.detail.trigger_switch if original else page.desk.power
                 switch.click()
                 switch.click()
-                live.executor.start.assert_called_once_with()
-                self.check_hint(page, live, False)
+                self.assertEqual(ex.start.call_count, 2)
+                self.check_hint(page, live)
+
+    def test_title_bar_names_the_task_that_opens_the_game(self):
+        """任务正在打开游戏时照常显示任务名，不报游戏断开。没有任务时才提示断开。"""
+        from ok.ui.qt.shell import run_bar
+        _, live, once = self.assist_page(False)
+        ex = live.executor
+        ex.connected.return_value, ex.paused, live._enabled = False, False, True
+        for task, enabled in ((None, False), (once, False), (once, True)):
+            ex.current_task, once._enabled = task, enabled
+            state = run_bar.compute_run_state(ex, None, False, '游戏', 'ok-sp助手')
+            with self.subTest(enabled=enabled):
+                self.assertIs(state.task, once if enabled else None)
+                self.assertEqual(bool(state.message), not enabled)
+
+    def test_nothing_begins_without_a_switch(self):
+        from ok import og
+        from src import windows
+        page, live, _ = self.assist_page(False)
+        with patch.object(og, 'device_manager', SimpleNamespace(hwnd_window=SimpleNamespace(exists=True)), create=True), \
+                patch.object(og, 'exit_event', threading.Event(), create=True), \
+                patch.object(og, 'ok', SimpleNamespace(args={'task': 0}), create=True), \
+                patch.object(windows, '_use_child_backend', return_value=False), patch.object(sys, 'argv', ['main.py']):
+            windows._watch_when_ready()
+        live.executor.start.assert_not_called()
 
     def test_assist_does_not_resume_other_work(self):
         from ok import og
@@ -354,7 +493,7 @@ class PageTests(unittest.TestCase):
                 page.desk.power.click()
                 self.assertTrue(live.enabled)
                 ex.start.assert_not_called()
-                self.check_hint(page, live, True)
+                self.check_hint(page, live, '还没开始，点「开始辅助」', '开始辅助')
                 page.desk.power.click()
 
     def test_original_combat_window_starts_single_fight(self):
@@ -377,7 +516,10 @@ class PageTests(unittest.TestCase):
                 view = page.desk
                 row, = view.list.rows
                 self.assertEqual((row.task, row.name, row.live), (once, '自动战斗', False))
-                self.assertTrue(view.list.isVisible())
+                self.assertFalse(view.list.isVisible())
+                self.assertIs(page.selected_task, once)
+                self.assertIs(view.task, once)
+                self.assertEqual(view.go.accessibleName(), '运行')
                 self.assertTrue(view.go.isVisible())
                 view.go.click()
                 og.app.start_controller.start.assert_called_once_with(once)
@@ -403,31 +545,34 @@ class PageTests(unittest.TestCase):
     def test_advanced_row_uses_saved_manual_task(self):
         from ok import og
         from src.look import desk
+        from src.look.motion import clock
         from src.log_overlay import _task_name
         from src.overlay_keys import running_task
         page, live, once, path = self.combat_page()
         view = page.desk
         body = view.cards.body
-        tile = next(t for t in body.tiles if t.key == '高级设置')
-        self.assertIsNone(view.sheet)
-        view.open_sheet(body, tile, 0)
-        sheet = view.sheet
-        self.addCleanup(view.close_sheet, True)
-        row = sheet.action
+        row = body.action
         self.assertTrue(row.isVisible())
         self.assertTrue(row.settings.isVisible())
-        self.assertGreaterEqual(row.y(), sheet.fields[-1].geometry().bottom())
+        self.assertGreaterEqual(row.y(), body.fields[-1].geometry().bottom())
         self.assertEqual((row.name, row.text), ('只打一场', '打完这一场就停，开打前会自己切成简化模式'))
-        row.settings.click()
-        self.assertTrue(all(f.task is once for f in sheet.fields))
-        self.assertCountEqual([f.key for f in sheet.fields], [*desk.common(once), *once.advanced_keys])
         key = '总超时（秒）'
-        timeout = next(f.control for f in sheet.fields if f.key == key)
+        self.assertEqual(next(f.control.value for f in body.fields if f.key == key), 300)
+        self.assertIsNone(view.sheet)       # 所有设置都在这一页，不再另开小窗
+        row.settings.click()
+        clock.settle()
+        self.assertIs(view.task, once)
+        single = view.cards.body
+        self.assertTrue(all(f.task is once for f in single.fields))
+        self.assertCountEqual([*(f.key for f in single.fields), *single.combat_keys], [*desk.common(once), *once.advanced_keys])
+        timeout = next(f.control for f in single.fields if f.key == key)
         self.assertEqual(timeout.value, 123)
         timeout.turn(1)
         self.assertEqual(json.loads(path.read_text(encoding='utf-8'))[key], 183)
-        row.settings.click()
-        self.assertEqual(next(f.control.value for f in sheet.fields if f.key == key), 300)
+        page.select_task(live)
+        clock.settle()
+        self.assertEqual(next(f.control.value for f in view.cards.body.fields if f.key == key), 300)
+        row = view.cards.body.action
         row.go.click()
         og.app.start_controller.start.assert_called_once_with(once)
         self.assertFalse(live.enabled)
@@ -536,7 +681,7 @@ class PageTests(unittest.TestCase):
                 self.assertCountEqual(advanced, getattr(task, 'advanced_keys', ()))
         daily = tasks['DailyUnifiedTask']
         self.assertEqual(daily_order.DEFAULT, ('城市地产', '地产协助', '邮件', '声望奖励', '成就奖励', '自动重案回顾', '自动历练', '每日送礼', '城中漫游/足迹',
-                                               '侦探行令', '希尔伯特旅馆', '咖啡工坊', '速清空闲行程', '红藤秘弈', '自动刷狼人', '自动悬赏'))
+                                               '侦探行令', '咖啡工坊', '速清空闲行程', '红藤秘弈', '自动刷狼人', '希尔伯特旅馆', '自动悬赏'))
         self.assertEqual([k for k in daily_order.DEFAULT if daily.default_config[k]], ['城市地产', '邮件', '声望奖励', '成就奖励', '城中漫游/足迹', '侦探行令'])
         after = desk.after_items(daily)
         self.assertEqual([row[0] for row in after], list(daily_order.EXTRAS.values()))

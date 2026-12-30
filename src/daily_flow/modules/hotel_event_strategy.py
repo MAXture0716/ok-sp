@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import difflib
 import re
 from typing import Iterable
@@ -74,6 +75,10 @@ class EventOptionInfo:
     reason: str
     spend_risk: bool = False         # 是否暗示商店花钱/先付钱
     preference_tags: tuple[str, ...] = ()  # 可与队伍/策略偏好耦合的轻量标签
+
+    @cached_property
+    def option_key(self) -> str:
+        return normalize_event_text(self.option)
 
 
 @dataclass(frozen=True)
@@ -487,17 +492,11 @@ ALL_SPEAKERS: frozenset[str] = frozenset(
 ALL_KNOWN_SPEAKERS: tuple[str, ...] = tuple(
     sorted({s for ev in EVENTS for s in ev.speakers if s}, key=len, reverse=True)
 )
-_EVENTS_BY_SPEAKER: dict[str, list[EventInfo]] = {}
 
 for _ev_item in EVENTS:
-    for _sp in _ev_item.speakers:
-        _norm_sp = normalize_event_text(_sp)
-        if _norm_sp:
-            _EVENTS_BY_SPEAKER.setdefault(_norm_sp, []).append(_ev_item)
     for _op in _ev_item.options:
-        _norm_op = normalize_event_text(_op.option)
-        OPTIONS_BY_KEY[(_ev_item.event_id, _norm_op)] = _op
-        OPTION_OWNER.setdefault(_norm_op, []).append(_op)
+        OPTIONS_BY_KEY[(_ev_item.event_id, _op.option_key)] = _op
+        OPTION_OWNER.setdefault(_op.option_key, []).append(_op)
 
 # 通用安全语义规则（用于 OCR 部分缺字或未命中精确表时的保守兜底）
 _AVOID_KEYWORDS = (
@@ -525,6 +524,20 @@ def _option_match_score(norm_raw: str, norm_target: str) -> float:
     return ratio if ratio >= 0.72 else 0.0
 
 
+def _match_option(norm, options, used):
+    """按资料顺序选最高分，同一选项只匹配一次。"""
+    best, score = None, 0.0
+    for op in options:
+        if op.option_key in used:
+            continue
+        similarity = _option_match_score(norm, op.option_key)
+        if similarity > score:
+            best, score = op, similarity
+    if best is not None:
+        used.add(best.option_key)
+    return best, score
+
+
 def match_event(
     options: Iterable[str] = (),
     *,
@@ -533,7 +546,7 @@ def match_event(
     title: str | None = None,
 ) -> EventInfo | None:
     """结合说话人、标题、对白关键词与选项文本集合定位所属事件。"""
-    norm_opts = [normalize_event_text(o) for o in options if normalize_event_text(o)]
+    norm_opts = [key for o in options if (key := normalize_event_text(o))]
     norm_sp = normalize_event_text(speaker)
     norm_line = normalize_event_text(line)
     norm_title = normalize_event_text(title)
@@ -560,20 +573,10 @@ def match_event(
             sum_sim = 0.0
             used_targets: set[str] = set()
             for no in norm_opts:
-                top_sim = 0.0
-                top_key = ''
-                for op in ev.options:
-                    nop = normalize_event_text(op.option)
-                    if nop in used_targets:
-                        continue
-                    sim = _option_match_score(no, nop)
-                    if sim > top_sim:
-                        top_sim = sim
-                        top_key = nop
-                if top_sim > 0.0:
+                target, similarity = _match_option(no, ev.options, used_targets)
+                if target is not None:
                     matched_ops += 1
-                    sum_sim += top_sim
-                    used_targets.add(top_key)
+                    sum_sim += similarity
             if matched_ops:
                 sc += sum_sim * 12.0
                 if matched_ops == len(norm_opts):
@@ -677,19 +680,8 @@ def choose_event_option(
     if ev is not None:
         used_targets: set[str] = set()
         for raw in opts:
-            norm = normalize_event_text(raw)
-            best_op: EventOptionInfo | None = None
-            best_sim = 0.0
-            for op in ev.options:
-                nop = normalize_event_text(op.option)
-                if nop in used_targets:
-                    continue
-                sim = _option_match_score(norm, nop)
-                if sim > best_sim:
-                    best_sim = sim
-                    best_op = op
+            best_op, _ = _match_option(normalize_event_text(raw), ev.options, used_targets)
             if best_op is not None:
-                used_targets.add(normalize_event_text(best_op.option))
                 scores.append(score_event_option(
                     best_op,
                     preferred_tags=preferred_tags,

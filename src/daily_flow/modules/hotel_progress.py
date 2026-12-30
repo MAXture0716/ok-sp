@@ -44,13 +44,30 @@ class HotelProgress:
                                                  for old in old_groups))
 
     @staticmethod
-    def _other_group(kind, current, previous, left):
+    def _ocr_near(a, b):
+        """未收录牌名与旧牌只差一处单字替换或漏字时，不能排除同一张牌的 OCR 抖动。"""
+        if min(len(a), len(b)) < 2:
+            return False
+        if len(a) == len(b):
+            return sum(x != y for x, y in zip(a, b)) <= 1
+        short, long_ = (a, b) if len(a) < len(b) else (b, a)
+        return len(long_) - len(short) == 1 and any(long_[:i] + long_[i+1:] == short for i in range(len(long_)))
+
+    @classmethod
+    def _other_group(cls, kind, current, previous, left):
         added = current - previous
+        dropped = previous - current
         if len(added) != 1:
-            return bool(previous) and len(added) >= 2
+            if not previous or len(added) < 2:
+                return False
+            distinct = [name for name in added
+                        if not any(cls._ocr_near(name, old)
+                                   and (exact_item(kind, name) is None or exact_item(kind, old) is None)
+                                   for old in dropped)]
+            return len(distinct) >= 2
         if not left or len(current) != 3 or len(previous) != 3:
             return False
-        before, = previous - current
+        before, = dropped
         after, = added
         # 绿铜矿和斑铜矿只差一个字，不能排除误读。
         return (all(exact_item(kind, name) for name in current | previous)

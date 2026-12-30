@@ -1,15 +1,17 @@
 """读旅馆左上角的房号、难度和选门提示。找门和走路在 hotel_sight、hotel_walk。"""
 import re
 from os.path import commonprefix
-from unicodedata import normalize
-
 from src.daily_flow.modules.hotel_difficulty import LEVELS, level_in, two_bars
-from src.daily_flow.ocr import read_region_words as _read
+from src.daily_flow.ocr import norm, read as _read_scaled, read_region_words as _read
 
 _NAMES = '|'.join(LEVELS)
 _HARD = re.compile(rf'(?:{_NAMES})层级难度(III|II|IV|V)(?![IV])')
 _IV_NOISE = re.compile(rf'(?:{_NAMES})层级难度(?:IIV|I{{1,2}}V|IV\S*)')
 _CHAR = 22  # 左上角那一行一个字多宽（1080p 22，2K 21.75，4K 21.5）
+_SPECKS = '·•・.,:;-_ '  # 半透明 HUD 背景亮点常被 OCR 误识别为前导圆点（如 ·进度 / ·5/8）
+_COUNTER = re.compile(r'(?:进度([1-9][0-9]?)/{1,2}([1-9][0-9]?)|([1-9][0-9]?)/{1,2}([1-9][0-9]?)进度)')
+_STRICT_COUNTER = re.compile(r'进度([1-9][0-9]?)/{1,2}([1-9][0-9]?)')
+_SLASH_ONE = re.compile(r'(?:进度[1-9][0-9]?1[1-9][0-9]?|[1-9][0-9]?1[1-9][0-9]?进度)')
 PROMPT = '选择一扇门进入下一房间'
 _REWARD_OPTIONAL_PROMPT = '消耗精力换取奖励'
 _DOOR_NAMES = '战斗', '精英战斗', '菁英战斗', '首领战斗', '补给商店', '随机事件'
@@ -31,8 +33,7 @@ def parse_progress(words):
     """Read exactly one consistent hotel counter; enemy objectives are not counters."""
     if not level_in(''.join(words)):
         return None
-    # 半透明 HUD 背景亮点常被 OCR 误识别为前导圆点（如 ·进度 / ·5/8）。
-    cleaned = whole(w.strip('·•・.,:;-_ ') for w in words)
+    cleaned = whole(w.strip(_SPECKS) for w in words)
     # 原生 OCR 可能先返回数值，也可能先返回「进度」。不把远处的目标计数配给它。
     values = set()
     for i, word in enumerate(cleaned):
@@ -48,6 +49,32 @@ def parse_progress(words):
     return (current, total) if current <= total else None
 
 
+def _counter_text(words):
+    cleaned = whole(token for word in words if (token := norm(word).strip(_SPECKS)))
+    return ''.join(cleaned)
+
+
+def _parse_counter(text):
+    match = _COUNTER.fullmatch(text)
+    if not match:
+        return None
+    current, total = map(int, (match[1], match[2]) if match[1] else (match[3], match[4]))
+    return (current, total) if current <= total else None
+
+
+def _slash_as_one(frame, task, text):
+    """斜杠挨着数字，放大两倍有时读成 1：「进度3/8」成了「进度318」。画面不动就一直错。
+
+    这时换 1.5 倍单独再读一遍房号，两遍只差斜杠这一笔才算。"""
+    if not _SLASH_ONE.fullmatch(text):
+        return None, False
+    words = tuple(word for word, _ in _read_scaled(frame, task, (40, 110, 162, 217), scale=1.5))
+    parsed = _parse_counter(_counter_text(words))
+    if parsed and text in (f'进度{parsed[0]}1{parsed[1]}', f'{parsed[0]}1{parsed[1]}进度'):
+        return parsed, ''.join(words) == f'进度{parsed[0]}/{parsed[1]}'
+    return None, False
+
+
 def room_level(frame, task):
     """左上角写着的层级。"""
     if getattr(frame, 'shape', ())[:2] != (1080, 1920):
@@ -55,10 +82,22 @@ def room_level(frame, task):
     return level_in(''.join(_read(frame, task, 30, 108, 395, 281)))
 
 
+def _tier_band(frame, width, dx):
+    """难度数字和前面「辉煌岁月层级 难度」同色。画面被 HDR 或滤镜压暗时，按那行字换算回来，正常画面不动。"""
+    import numpy as np
+    line = frame[246:268, 56:232+dx, :3].reshape(-1, 3)
+    scale = line[np.argsort(line[:, 1])[-60:]].mean(axis=0) / (167, 229, 241)
+    band = frame[248:265, 236+dx:236+width+dx, :3]
+    if scale.min() < .6 or scale.min() >= .96:
+        return band
+    scale[scale >= .96] = 1
+    return np.minimum(band/scale, 255)
+
+
 def single_tier_bar(frame, dx=0):
     """dx 是难度比「辉煌岁月层级」那一行靠右多少：层级名多一个字，后面的都往右挪一个字。"""
     import numpy as np
-    band = frame[248:265, 236+dx:288+dx, :3]
+    band = _tier_band(frame, 52, dx)
     low, green = band.min(axis=2), band[:,:,1]
     # 半透明 HUD 后的亮柱会产生竖线。保留浅金色字形及白色高光。
     bright = (low > 145) & (green >= 205)
@@ -73,7 +112,7 @@ def single_tier_bar(frame, dx=0):
 
 
 def double_tier_bar(frame, dx=0):
-    band = frame[248:265, 236+dx:290+dx, :3]
+    band = _tier_band(frame, 54, dx)
     # 缩放会压暗细线。较暗的笔画还要有浅金色，避免把灰墙算进去。
     low, green = band.min(axis=2), band[:,:,1]
     bright = (low > 145) & (green >= 205)
@@ -146,7 +185,8 @@ def room_evidence(frame, task):
     words = _read(frame, task, 30, 108, 395, 281)
     name = level_in(''.join(words))
     if name is None:
-        return None, None
+        # 商人头上的「补给商店」会飘到层级名后面，把那一行读花。房号单独读得出来就照样算，难度留空。
+        return _counter_alone(frame, task, words) if '层级' in ''.join(words) else None, None
     dx = _CHAR*(len(name)-4)
     progress, tier = _room_evidence(frame, task, words, name, dx)
     # 深色木板房里 OCR 会把「难度 II」多读一条成 III，以画面上的竖线条数为准。
@@ -154,7 +194,7 @@ def room_evidence(frame, task):
 
 
 def _room_evidence(frame, task, words, name, dx):
-    progress = parse_progress(words)
+    progress = parse_progress(words) or _counter_alone(frame, task, words)
     if progress is None:
         # 背景亮线可使宽裁区丢失分子。只补缺失值，不覆盖冲突的完整计数。
         text = ''.join(words)
@@ -165,9 +205,7 @@ def _room_evidence(frame, task, words, name, dx):
         progress = parse_progress(detail)
         if not progress:
             return None, None
-        counter = whole(_read(frame, task, 40,110,162,217))
-        expected = f'{progress[0]}/{progress[1]}'
-        if sorted(counter) != sorted(('进度',expected)) and tuple(counter) != ('进度'+expected,):
+        if counter(frame, task) != progress:
             return None, None
         for word in words:
             if '/' in word:
@@ -232,10 +270,39 @@ def read_progress(frame, task):
     return room_evidence(frame, task)[0]
 
 
+def _counter_read(frame, task):
+    words = _read(frame, task, 40, 110, 162, 217)
+    raw = ''.join(words)
+    text = _counter_text(words)
+    if parsed := _parse_counter(text):
+        return parsed, bool(_STRICT_COUNTER.fullmatch(raw))
+    parsed, strict_scaled = _slash_as_one(frame, task, text)
+    return parsed, bool(parsed and strict_scaled and re.fullmatch(r'进度[1-9][0-9]?1[1-9][0-9]?', raw))
+
+
 def counter(frame, task):
     """只读左上角的房号，不看难度：走路时要快。斜杠可能被拆开读两遍。"""
-    match = re.fullmatch(r'进度([1-9]\d?)/{1,2}([1-9]\d?)', ''.join(_read(frame, task, 40,110,162,217)))
-    return match and tuple(map(int, match.groups()))
+    return _counter_read(frame, task)[0]
+
+
+def _counter_alone(frame, task, words):
+    """整块读不出房号时单独读那一小块。整块里写明的分子或分母和它对不上就不算，拆成两截、只剩一半也算写明。"""
+    alone, strict = _counter_read(frame, task)
+    if not alone:
+        return None
+    cleaned = whole(token for w in words if (token := w.strip(_SPECKS)))
+    if not any(t.startswith('进度') or re.fullmatch(r'[1-9][0-9]?/[1-9][0-9]?进度', t) for t in cleaned):
+        return None
+    text = ' '.join(cleaned)
+    seen = re.findall(r'(\d*)/+(\d*)', text) + [(n, '') for n in re.findall(r'进度 ?([1-9][0-9]?)(?![\d/])', text)]
+    current, total = map(str, alone)
+    if not all(a in ('', current) and b in ('', total) for a, b in seen):
+        return None
+    # 宽裁区缺少完整 X/Y（如背景亮线吞掉分子）时，依赖去噪或逆序才成立的小裁区读数交回 _room_evidence 的三裁区核验，
+    # 避免跳过细裁区的高难度（III/II/IV/V）证据或空/冲突拦截。
+    if not strict and not any(a and b for a, b in seen):
+        return None
+    return alone
 
 
 def objective(read, *texts):

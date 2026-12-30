@@ -19,12 +19,6 @@ from src.daily_flow.journal import (
     LEGACY_ESTATE_PENDING_PATH,
 )
 
-# 与保存端共用同一套配置摘要白名单键（含消费授权、共享预算与已选追加玩法）
-_DIGEST_OPTION_KEYS = (
-    *checkpoint_runtime.DIGEST_OPTION_KEYS,
-    *checkpoint_runtime.SPENDING_DIGEST_OPTION_KEYS,
-)
-
 
 def checkpoint_path_for(task=None, *, config_folder: Path | str | None = None) -> Path:
     """确定当前任务或配置目录对应的断点文件路径（默认 configs/daily-resume.json）。"""

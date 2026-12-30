@@ -1,0 +1,10 @@
+{
+  "tests/fixtures/vine/counts_1.png": {
+    "commit": "49eb74a2ca52434f81a04e3c4c8104ce31a374c2",
+    "sha256": "d9f4634298b035b83c5a1b96fc48cd3ea0c3463897e8313a9a12775c5d7aacec"
+  },
+  "tests/fixtures/vine/counts_2.png": {
+    "commit": "49eb74a2ca52434f81a04e3c4c8104ce31a374c2",
+    "sha256": "8cc697eed3258d91a32348fda77494f43a6298ed10e73e9c4e7178b7449a302d"
+  }
+}

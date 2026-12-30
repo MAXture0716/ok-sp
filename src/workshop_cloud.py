@@ -9,9 +9,12 @@ import re
 import secrets
 
 from src import workshop as ws
+from src.atomic_io import atomic_write_bytes
 
 DEFAULT = 'https://ok-sp-workshop.3131763179.workers.dev'
 MAX_ZIP = 8 * 1024 * 1024
+ROUTE_TYPE = ('gather_route', 2)
+ROUTE_LIMIT = 2 * 1024 * 1024
 LOCAL = 'http://127.0.0.1:8787'
 
 
@@ -135,13 +138,23 @@ def parse(row):
                 status=status, reason=row.get('reason') or '', size=integer('bytes', 1, MAX_ZIP))
 
 
+class NotFound(ValueError):
+    """服务明确表示该作品已不可见。"""
+
+
+def workshop_origin(origin=None):
+    """打开工坊网页只需校验地址，无需读取桌面会话。"""
+    origin = (origin or os.environ.get('OK_SP_WORKSHOP_URL') or DEFAULT).rstrip('/')
+    if origin != LOCAL and not re.fullmatch(r'https://[A-Za-z0-9.-]+(?::\d{1,5})?', origin):
+        raise ValueError('工坊需要 HTTPS 地址')
+    return origin
+
+
 class Client:
     def __init__(self, origin=None, folder=None, *, previews=None):
         # 仅由桌面端代码注册，不解析投稿提供的模块名或入口。
         self.previews = dict(previews or {})
-        self.origin = (origin or os.environ.get('OK_SP_WORKSHOP_URL') or DEFAULT).rstrip('/')
-        if self.origin != LOCAL and not re.fullmatch(r'https://[A-Za-z0-9.-]+(?::\d{1,5})?', self.origin):
-            raise ValueError('工坊需要 HTTPS 地址')
+        self.origin = workshop_origin(origin)
         directory = Path(folder or ws.ROOT.parent/'configs'/'workshop')
         self.path = directory/(sha256(self.origin.encode()).hexdigest()[:20]+'.bin')
         self.token = ''
@@ -152,16 +165,32 @@ class Client:
             except Exception:
                 self.token = ''
 
-    def request(self, endpoint, data=None, limit=2*1024*1024, binary=False, public=False):
+    def request(self, endpoint, data=None, limit=2*1024*1024, binary=False, public=False,
+                *, route_file=None):
         import requests
         headers = {'X-Workshop': '1'}
-        if endpoint.startswith(('works?', 'works/', 'download/')):
+        if endpoint.startswith(('works?', 'works/', 'download/', 'vote/')) or endpoint in ('publish', 'publish/quota'):
             headers['X-Workshop-Types'] = '1'
         if self.token and not public:
             headers['Authorization'] = 'Bearer '+self.token
+        body = {'json': data}
+        if route_file is not None:
+            if endpoint != 'publish' or not self.token or public:
+                raise ValueError('请先在创意工坊登录，再提交路线')
+            if not 0 < len(route_file) <= ROUTE_LIMIT:
+                raise ValueError('分享文件不能超过 2 MiB，请分段录制')
+            body = {'data': data, 'files': {'file': ('route.json', route_file, 'application/json')}}
         with requests.request('GET' if data is None else 'POST', self.origin+'/api/v1/'+endpoint,
-                              headers=headers, json=data, stream=True, timeout=(5, 18), allow_redirects=False) as res:
-            if res.status_code != 200:
+                              headers=headers, **body, stream=True, timeout=(5, 18), allow_redirects=False) as res:
+            if res.status_code in (404, 410) and endpoint.startswith('works/'):
+                raise NotFound('未找到作品')
+            if route_file is not None and res.status_code != 201:
+                raise ValueError({401: '登录已失效，请重新登录工坊', 403: '当前账号不能投稿',
+                                  409: '路线已投稿或版本重复，请查看我的投稿',
+                                  413: '路线文件过大，请分段录制', 429: '投稿次数受限，请稍后再试',
+                                  400: '工坊未接受路线，请核对格式与投稿信息'}.get(
+                                      res.status_code, '未确认投稿结果，请先查我的投稿'))
+            if route_file is None and res.status_code != 200:
                 raise ValueError('请求未完成，请检查登录状态或刷新目录')
             buf = bytearray()
             for chunk in res.iter_content(65536):
@@ -189,6 +218,19 @@ class Client:
 
     def vote(self, item, key, value):
         self.request(f'vote/{item.number}', {'key': key, 'value': value})
+
+    def versions(self, number):
+        """详情中的完整公开版本列表。缺失的版本不能用来回退。"""
+        try:
+            rows = self.request(f'works/{number}')['versions']
+        except NotFound:
+            return ()
+        if not isinstance(rows, list):
+            raise ValueError('版本列表无效')
+        items = tuple(parse(row) for row in rows if row['status'] == 'published')
+        if any(str(item.number) != str(number) for item in items):
+            raise ValueError('分享码与作品不一致')
+        return items
 
     def by_code(self, number):
         versions = self.request(f'works/{number}')['versions']
@@ -232,10 +274,7 @@ class Client:
         if os.name == 'nt':
             import win32crypt
             sealed = win32crypt.CryptProtectData(token.encode(), 'OK-SP', self.origin.encode(), None, None, 1)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix('.tmp')
-            tmp.write_bytes(sealed)
-            tmp.replace(self.path)
+            atomic_write_bytes(self.path, sealed)
         self.token = token
         return True
 
@@ -261,7 +300,8 @@ class Client:
         """下载并核对数据作品的外层格式，返回其中的 data。只做校验，不调用任何处理函数。"""
         if not self.supports_preview(item):
             raise ValueError('不支持该作品类型或格式版本')
-        if item.size > ws.LIMIT:
+        limit = ROUTE_LIMIT if (item.kind, item.schema) == ROUTE_TYPE else ws.LIMIT
+        if not 0 < item.size <= limit:
             raise ValueError('数据作品超过限制')
 
         doc = _read_json(self._download(item))

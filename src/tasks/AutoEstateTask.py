@@ -1,6 +1,5 @@
-from time import monotonic
-
 from ok import og
+from src.daily_flow.reconnect import monotonic
 from src.tasks.BaseSPTask import BaseSPTask
 from ok.ui.qt.kit import icon
 import psutil
@@ -8,7 +7,7 @@ import pywintypes
 
 from src.daily_flow.actions import ActionGateway, acquire_window_lease
 from src.daily_flow.estate_runner import run_estate_cycle
-from src.daily_flow.frame_gate import FrameGate
+from src.daily_flow.frame_gate import FrameGate, read_frame
 from src.daily_flow.journal import ActionJournal, NoPendingJournal
 from src.estate_local import LocalInput, guard
 from src.estate_live import integrity
@@ -24,10 +23,10 @@ class AutoEstateTask(BaseSPTask):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')
         self.name = '自动地产收益领取（独立窗口）'
-        self.description = '从主界面自动导航、领取、核账并返回。仅操作本次创建的测试窗口。'
+        self.description = '从主界面自动导航、领取、确认冷却并返回。仅操作本次创建的测试窗口。'
 
     def run(self):
-        flow = EstateRun(monotonic(), stop_uncertain=self.live)
+        flow = EstateRun(monotonic(), stop_uncertain=self.live, income_status_only=True, cooldown_only=True)
         driver = None
         try:
             with acquire_window_lease() as lease:
@@ -54,11 +53,10 @@ class AutoEstateTask(BaseSPTask):
                     def next_image():
                         if self.live:
                             driver.check()
+                            frame = read_frame(gate, self, driver, lease.assert_valid)
                         else:
                             guard(driver.target)
-                        frame = self.next_frame()
-                        frame = gate.accept(frame, self.executor,
-                                            client_size=driver.size if self.live else (1920, 1080))
+                            frame = gate.accept(self.next_frame(), self.executor, client_size=(1920, 1080))
                         from src.resolution import supported_size
                         if (frame.shape[:2] != (1080,1920) or not supported_size(driver.size if self.live else (1920,1080))
                                 or self.executor.method.hwnd_window is not driver.hwnd_window
@@ -94,4 +92,4 @@ class GameEstateTask(AutoEstateTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = '自动地产收益领取'
-        self.description = '使用前台键鼠领取一次地产收益，核对到账后返回主界面。'
+        self.description = '使用前台键鼠领取一次地产收益，确认冷却后返回主界面。'

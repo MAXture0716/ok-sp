@@ -1,4 +1,4 @@
-"""发布时只打一次包，四组包内测试都通过后才发布。"""
+"""发布时只打一次包，五组包内测试都通过后才发布。"""
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
 import os
@@ -42,13 +42,22 @@ class WorkflowTests(unittest.TestCase):
         for item in ('stable-versions.txt', 'Copy-Item tools/release_cache.py', 'BUILD_RULES='):
             self.assertLess(self.build.index(item), switch)
         self.assertLess(switch, self.build.index('--preflight'))
-        self.assertIn("ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}", self.publish)
-        # 演练也走到下载和复核，只有两个往外发的步骤限定推送标签时才运行。
+        self.assertIn("ref: ${{ inputs.approved_commit || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || '' }}", self.publish)
+        # 演练也走到下载和复核，只有标签推送和明确批准的云端发布可以对外写入。
         head, *steps = re.split(r'\n(?=      - )', self.publish)
         self.assertNotIn('if:', head)
-        limited = [step for step in steps if "\n        if: github.event_name == 'push' && github.ref_type == 'tag'\n" in step]
+        gate = ("if: (github.event_name == 'push' && github.ref_type == 'tag') || "
+                "(github.event_name == 'pull_request_review' && inputs.approved_commit != '')")
+        limited = [step for step in steps if gate in step]
         self.assertEqual(limited, steps[-2:])
         self.assertEqual([step for step in steps if 'GH_TOKEN:' in step], limited)
+        self.assertIn('workflow_call:', self.build)
+        self.assertIn("github.event.review.state == 'approved'", self.build)
+        self.assertIn('inputs.approved_tag || inputs.tag || github.ref_name', self.build)
+        self.assertIn('git rev-parse HEAD) -cne $env:APPROVED_COMMIT', self.build)
+        self.assertIn('$remote -cne $env:APPROVED_COMMIT', limited[0])
+        self.assertNotIn('GITHUB_REF_NAME', self.publish)
+        self.assertEqual(limited[1].count('tag="$RELEASE_TAG"'), 2)
 
     def test_attachments_and_notes_are_downloaded_to_fixed_places(self):
         def places(action, field):
@@ -117,10 +126,13 @@ class WorkflowTests(unittest.TestCase):
 
     def test_all_files_run_once_with_packaged_python(self):
         patterns = re.findall(r"^ +pattern: '([^']+)'$", self.parts, re.M)
-        self.assertEqual(len(patterns), 4)
+        self.assertEqual(len(patterns), 5)
+        pr_tests = (TESTS.parent / '.github/workflows/pr-tests.yml').read_text(encoding='utf-8')
+        self.assertEqual(patterns, re.findall(r"^ +pattern: '([^']+)'$", pr_tests, re.M),
+                         'PR 和发布包应使用相同的 Windows 测试分组')
         self.assertIn('PATTERN: ${{ matrix.pattern }}', self.parts)
         self.assertIn('Set-Location "$app/working"', self.parts)
-        self.assertIn('& "$app/python/python.exe"', self.parts)
+        self.assertIn('& "$app/python/python.exe" -B -X utf8 -X faulthandler -c', self.parts)
         self.assertIn('assert pyappify.is_package_install()', self.parts)
         self.assertIn("discover('tests', pattern=os.environ['PATTERN'])", self.parts)
         self.assertIn('sys.exit(not r.wasSuccessful() or not r.testsRun)', self.parts)

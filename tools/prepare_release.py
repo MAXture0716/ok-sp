@@ -31,6 +31,14 @@ def number(tag):
     return tuple(map(int, tag[1:].split('.')))
 
 
+def next_patch(root):
+    tags = (root / STABLE_TAGS).read_text(encoding='utf-8').splitlines()[1:]
+    if not tags or not re.fullmatch(STABLE, tags[-1]):
+        raise ValueError('无法从正式版名单确定下一版本')
+    major, minor, patch = number(tags[-1])
+    return f'v{major}.{minor}.{patch + 1}'
+
+
 def previous_version(version):
     if not re.fullmatch(STABLE, version):
         raise ValueError('只接受正式版本号，例如 v0.0.37')
@@ -110,6 +118,7 @@ if __name__ == '__main__':
     parser.add_argument('--write', action='store_true', help='写入版本文件')
     args = parser.parse_args()
     try:
-        print(prepare(args.version, Path.cwd(), args.write), end='')
+        root = Path.cwd()
+        print(prepare(args.version or next_patch(root), root, args.write), end='')
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'准备失败：{error}\n')

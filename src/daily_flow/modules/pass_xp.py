@@ -8,7 +8,7 @@ WEEKLY_LIMIT = 12000
 
 
 def read_pass_xp(frame, task, is_record):
-    """行录 is_record=True，纪事 False。只返回同一帧完整的 (等级, 当前经验, 本周经验)。"""
+    """行录 is_record=True，纪事 False。纪事周经验已满时，允许等级或当前经验缺失。"""
     if frame is None or frame.shape[:2] != (1080, 1920):
         return None
     import cv2
@@ -30,6 +30,8 @@ def read_pass_xp(frame, task, is_record):
         return None
     level = number(50, 226, 116, 280, r'([1-9][0-9]{0,2})')
     xp = number(127, 249, 225, 279, r'([0-9]{1,3})/1000')
+    if not is_record and weekly == WEEKLY_LIMIT:
+        return level, xp, weekly
     if level is None or xp is None:
         return None
     if is_record and number(213, 343, 316, 401, r'([1-9][0-9]{0,2})') != level:

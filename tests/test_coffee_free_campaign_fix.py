@@ -185,7 +185,7 @@ class CoffeeFreeCampaignFixTests(unittest.TestCase):
         self.assertFalse(journal.has_pending())
         self.assertTrue(journal.coffee_reward().has_pending())
         paid_task = NS(config={'领取次数': 1}, sleep=Mock())
-        ready = coffee_reward.Reward('ready', 120, 20, (1298, 988), 0)
+        ready = coffee_reward.Reward('ready', 120, 300, 20, (1298, 988), 0)
         with self.assertRaises(PendingOperationError):
             coffee_reward.claim_once(paid_task, Mock(), NS(assert_valid=Mock()),
                                      journal, lambda: ready, Mock(), 20)

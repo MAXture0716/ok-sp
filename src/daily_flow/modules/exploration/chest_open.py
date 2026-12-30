@@ -14,10 +14,13 @@ from src.daily_flow.journal_parse import ID, LONG_DIGITS
 
 WORLD, REWARD = 'world', 'reward'  # REWARD：盖住画面的奖励弹层
 UNKNOWN, NONE, SHOWN, RECEIVED = 'unknown', 'none', 'shown', 'received'  # 奖励证据
+LISTED = 'listed'  # reward_owner：物品列表不指明位置。操作后新出现的只算候选，目标另行确认已开或消失后才算到账
 CONFIRM_FRAMES = 2  # 连续新帧数；发送前网关另取一张
 GONE_FRAMES = 4  # 消失须连续确认的新帧数，防止识别漏掉几帧，初值
 CONFIRM_BUDGET, VERIFY_BUDGET, INTERVAL = 12, 40, .15  # 初值，待录像校准
 STILL_PIXELS = 4  # 1920×1080 坐标下镜头不动时允许的识别抖动，初值
+REWARD_SECONDS = 3.  # 操作后这么久以内新出现的物品列表才算这次的
+VERIFY_SECONDS = 6.  # 核验总时限，与次数先到为准：等列表 3 秒，再留出最慢几次读取和一次复核
 EVIDENCE_SECONDS = 1.  # 发送前复读从取帧、识别到交给输入驱动的总时限，初值
 
 
@@ -26,6 +29,7 @@ class State(Enum):
     UNOPENED = 'unopened'
     OPENED = 'opened'
     RESTRICTED = 'restricted'
+    CHANGED = 'changed'  # 镜头没动，但和第一张不一样了；不说明是打开、消失还是被挡住
 
 
 @dataclass(frozen=True)
@@ -48,10 +52,12 @@ class View:
     chests: tuple = ()
     prompt: Prompt | None = None
     reward: str = UNKNOWN  # NONE 表示确认此刻没有奖励反馈
-    reward_owner: int | tuple | None = None  # chests 的序号；箱子已不在画面时写它原来的框
+    reward_owner: int | tuple | str | None = None  # chests 的序号、消失前的框，或不指明来源的 LISTED
     still: bool = False  # 已用箱子以外的固定地标确认，镜头与本次第一张画面相比没有动；第一张为真表示地标看得清，可作基准
     empty: tuple = ()  # 已确认看得见、没有遮挡、也没有箱子的位置，写原来的框
     no_prompt: bool = False  # 已确认此刻没有交互提示；prompt 为 None 只表示没读到
+    ground: bool = False  # 已确认目标脚下没有动。远处的墙不动时 still 也可能为真，人其实横移了
+    items: tuple[tuple[str, int], ...] = ()  # 右侧物品列表，从上到下的 (名称, 数量)。名称可能只读到滚动的一段
 
     @property
     def clear(self):
@@ -67,6 +73,58 @@ class Outcome:
     reward: str = UNKNOWN
     pending: bool = False
     reason: str = ''
+    items: tuple[tuple[str, int], ...] = ()  # 同一份新列表里连续读准的行，只说明显示了这些数量
+
+
+class _Listing:
+    """核对操作后新出现的物品列表。只用同一行连续两次同名同量的证据，不推断箱子是否打开。"""
+
+    def __init__(self):
+        self.items = ()
+        self.conflict = False
+        self.started = None
+        self.previous = ()
+        self.counts = ()
+        self.known = {}
+
+    def observe(self, view, elapsed):
+        previous, self.previous = self.previous, ()
+        if view.reward == NONE and view.clear:
+            self.started = None  # 这份列表消失了。即使只读全过一帧，也保留它的行和数量。
+            return
+        if view.reward_owner != LISTED:
+            return  # 中间一帧读不准，不能连算两次，也不重置出现时间
+        if self.started is None:
+            if self.counts:
+                self.conflict = True  # 消失后再次出现算另一份，即使两份内容相同也分不清来源
+                return
+            self.started = elapsed
+        if self.started > REWARD_SECONDS or not view.clear:
+            return
+
+        rows = view.items
+        if (view.reward not in (SHOWN, RECEIVED) or not isinstance(rows, tuple) or not rows
+                or not all(isinstance(row, tuple) and len(row) == 2 and isinstance(row[0], str) and row[0].strip()
+                           and type(row[1]) is int and row[1] > 0 for row in rows)):
+            self.conflict = True
+            return
+        counts = tuple(n for _, n in rows)
+        positions = {name: i for i, (name, _) in enumerate(rows)}
+        if (len(positions) != len(rows) or (self.counts and self.counts != counts)
+                or any(self.known.get(name, i) != i for name, i in positions.items())):
+            self.conflict = True
+            return
+        self.known.update(positions)
+        self.previous, self.counts = rows, counts
+        # 长名称滚动时不猜全名。只保留连续稳定的行，后续画面仍须能核对至少两项。
+        if self.items:
+            self.items = tuple(row for row in self.items if row in rows)
+            if len(self.items) < 2:
+                self.conflict = True
+        else:
+            agreed = tuple(row for row, old in zip(rows, previous) if row == old)
+            if len(agreed) >= 2:
+                self.items = agreed
 
 
 def _near(a, b, limit=STILL_PIXELS):
@@ -129,6 +187,11 @@ class _Track:
         return (elsewhere and self.absent(view)
                 and any(_near(box, self.first[self.index].box) for box in view.empty))
 
+    def changed(self, view):
+        """目标不再是第一张的样子而脚下没动，提示也没了，其他箱子没变。可能只是被挡住，所以不算打开。"""
+        return (view.clear and view.ground is True and self.placed(view) and view.chests[self.index].state is State.CHANGED
+                and view.prompt is None and view.no_prompt is True)
+
     def gained(self, view):
         """归到本目标的奖励证据。看不到目标时，须指明是它原来的位置。弹层上看不到地标，只作证据，不作结论。"""
         owner = view.reward_owner
@@ -147,7 +210,8 @@ def _verdict(view, index, key):
     if state in (State.OPENED, State.RESTRICTED):
         return state
     if (state is State.UNOPENED and prompt is not None and prompt.owner == index and prompt.opens_chest is True
-            and prompt.free is True and prompt.key == key and view.reward == NONE):
+            and prompt.free is True and prompt.key == key and view.reward == NONE and not view.items
+            and view.reward_owner != LISTED):
         return 'ready'
     return None
 
@@ -233,36 +297,61 @@ def _open(task, gateway, lease, driver, recognise, target_id, action_id, at, key
                              target_ok=lambda seen, boxes: bool(boxes)
                              and _verdict(seen, track.index, key) == 'ready').token
 
+    pressed, listing = gateway.clock(), _Listing()
+    changed = False  # 目标和第一张不一样了。即使有新列表也只是候选
     opened = vanished = looked = False  # looked：连续读成已开，不要求镜头确认，只用来发现矛盾
     reward, hits = UNKNOWN, {}
+
+    def confirm(items=()):
+        gateway.journal.confirm(token, '同一目标连续新帧由未开变为已开或消失，且奖励到账')
+        done.add(target_id)
+        return Outcome(target_id, True, True, RECEIVED, reason='已开，奖励已到账', items=items)
+
     try:
         for _ in range(VERIFY_BUDGET):
+            if gateway.clock() - pressed > VERIFY_SECONDS:
+                break
             task.sleep(INTERVAL)
             view = look()
+            listing.observe(view, gateway.clock() - pressed)  # 目标矛盾时也要核对最后一帧的数量
             back = track.back(view)
-            if State.RESTRICTED in back or (looked and State.UNOPENED in back) or (vanished and back):
-                opened = False  # 读数前后矛盾，不采信。操作前已确认不是受限的箱子
+            if State.RESTRICTED in back or (looked and State.UNOPENED in back) or (
+                    vanished and back) or (changed and back - {State.CHANGED, State.OPENED}):
+                opened = changed = vanished = False  # 读数前后矛盾，不采信。操作前已确认不是受限的箱子
                 break
             state = view.chests[track.index].state if view.clear and track.placed(view) else State.UNKNOWN
-            facts = state, track.gained(view), view.clear and track.gone(view), 'looked' if State.OPENED in back else None
+            if listing.conflict:
+                break
+            gained = track.gained(view)
+            facts = (state, gained, view.clear and track.gone(view), 'looked' if State.OPENED in back else None,
+                     'changed' if track.changed(view) else None)
             hits = {fact: hits.get(fact, 0) + 1 for fact in facts}
             for level in (SHOWN, RECEIVED):
                 if hits.get(level, 0) >= CONFIRM_FRAMES and reward != RECEIVED:
                     reward = level
             looked = looked or hits.get('looked', 0) >= CONFIRM_FRAMES
             vanished = vanished or hits.get(True, 0) >= GONE_FRAMES
+            changed = changed or hits.get('changed', 0) >= CONFIRM_FRAMES
             opened = (opened or hits.get(State.OPENED, 0) >= CONFIRM_FRAMES
                       or vanished and reward in (SHOWN, RECEIVED))
             if opened and reward == RECEIVED and view.clear and (track.placed(view) or track.absent(view)):
-                gateway.journal.confirm(token, '同一目标连续新帧由未开变为已开或消失，且奖励到账')
-                done.add(target_id)
-                return Outcome(target_id, True, True, reward, reason='已开，奖励已到账')
+                return confirm()
+        # 列表没有归属。等核验窗口结束再使用，避免前两帧一致、后帧冲突时过早清除记录。
+        if listing.items and not listing.conflict:
+            if reward != RECEIVED:
+                reward = SHOWN
+            if view.clear and ((opened and state is State.OPENED) or (vanished and track.gone(view))):
+                running()
+                return confirm(listing.items)
     except Exception as error:
         with suppress(Exception):  # 记录仍在，不覆盖原异常
             gateway.journal.mark_uncertain(token, f'核验中断：{type(error).__name__}')
         raise
-    reason = ('已开且奖励已到账，但没有回到可核对的画面' if opened and reward == RECEIVED
+    reason = ('物品列表或数量冲突，奖励未核实' if listing.conflict
+              else '已开且奖励已到账，但没有回到可核对的画面' if opened and reward == RECEIVED
               else '已开，奖励未确认到账' if opened else '奖励已到账，开箱状态未确认' if reward == RECEIVED
-              else '目标已消失，没有奖励证据' if vanished else '开箱结果不明')
+              else '目标已消失，没有奖励证据' if vanished else '目标变了、有新列表，不能证明已打开' if changed and listing.items
+              else '目标变了，没有新列表' if changed else '开箱结果不明')
     gateway.journal.mark_uncertain(token, reason)
-    return Outcome(target_id, True, opened, reward, True, f'{reason}，保留待核验记录，不重试')
+    return Outcome(target_id, True, opened, reward, True, f'{reason}，保留待核验记录，不重试',
+                   items=() if listing.conflict else listing.items)

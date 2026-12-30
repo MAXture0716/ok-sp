@@ -26,11 +26,26 @@ class UnifiedCaptureTests(unittest.TestCase):
             is_executor_thread=lambda: True, current_task=None, current_job=None))))
         return dm
 
+    def test_switch_post_and_restore_selection(self):
+        config = windows.game_config()
+        dm = self.manager(config)
+        with patch.object(dm, 'start'):
+            dm.set_interaction('后台PostMessage')
+            self.assertIs(dm.win_interaction_class, windows.后台PostMessage)
+            restored = self.manager(config, interaction=dm.config['interaction'])
+            self.assertTrue(restored.win_interaction_class.post_enabled())
+            dm.set_interaction('后台WindowPos')
+            restored = self.manager(config, interaction=dm.config['interaction'])
+            self.assertIs(restored.win_interaction_class, windows.后台WindowPos)
+            self.assertTrue(restored.win_interaction_class.window_pos)
+            dm.set_interaction('地产前台键鼠')
+            self.assertIs(dm.win_interaction_class, windows.地产前台键鼠)
+
     def test_child_entry_offers_both_and_pairs_the_input(self):
         config = windows.connect_child_session()
         dm = self.manager(config, capture='WGC')
         self.assertEqual(dm.available_capture_methods(), ['WGC', 'ChildSession'])
-        self.assertEqual(dm.available_interaction_methods(), ['地产前台键鼠'])
+        self.assertEqual(dm.available_interaction_methods(), ['地产前台键鼠', '后台PostMessage', '后台WindowPos'])
         dm.set_capture('ChildSession')
         self.assertEqual(dm.available_interaction_methods(), ['ChildSession'])
         dm.set_capture('WGC')

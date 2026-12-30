@@ -1,8 +1,8 @@
 import sys
 import unittest
 from itertools import chain, repeat
-from types import ModuleType
-from unittest.mock import Mock, patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 
@@ -11,7 +11,295 @@ from src import launcher
 from src.daily_flow.window_retry import INTERRUPTIONS, WindowTemporarilyBlocked, blocked
 
 
+class LauncherClickTests(unittest.TestCase):
+    point = (420, 320)
+
+    def setUp(self):
+        self.gui, self.api, self.proc, self.user32 = Mock(), Mock(), Mock(), Mock()
+        self.gui.IsIconic.return_value = False
+        self.gui.IsWindow.return_value = True
+        self.gui.GetForegroundWindow.return_value = 99
+        self.gui.GetCursorPos.return_value = self.point
+        self.gui.WindowFromPoint.return_value = 7
+        self.api.GetCurrentThreadId.return_value = 100
+        self.proc.GetWindowThreadProcessId.side_effect = lambda h: (200 if h == 99 else 300, h)
+        try:
+            from pywintypes import error
+        except ImportError:
+            error = OSError
+        self.error = error(0, "SetForegroundWindow", "No error message is available")
+        self.gui.SetForegroundWindow.side_effect = self.error
+        self.enterContext(patch.dict(sys.modules, win32api=self.api, win32gui=self.gui,
+                                     win32con=Mock(), win32process=self.proc))
+        self.enterContext(patch.object(agent, "ctypes", Mock(windll=Mock(user32=self.user32))))
+        self.enterContext(patch.object(agent, "_root_window", side_effect=int))
+        self.keys = self.enterContext(patch.object(agent, "_pressed_vks", return_value=set()))
+        self.enterContext(patch.object(agent.time, "sleep"))
+
+    def assert_no_mouse(self):
+        self.api.SetCursorPos.assert_not_called()
+        self.user32.mouse_event.assert_not_called()
+
+    def assert_no_activation(self):
+        self.gui.ShowWindow.assert_not_called()
+        self.gui.BringWindowToTop.assert_not_called()
+        self.gui.SetForegroundWindow.assert_not_called()
+        self.proc.AttachThreadInput.assert_not_called()
+        self.user32.keybd_event.assert_not_called()
+
+    def assert_refused(self, reason="launcher window is not in front", **kwargs):
+        with self.assertRaisesRegex(RuntimeError, reason):
+            agent._click_launcher_button(7, self.point, **kwargs)
+        self.assert_no_mouse()
+
+    def test_already_in_front_only_checks_keys_before_move_and_down(self):
+        self.gui.GetForegroundWindow.return_value = 7
+        self.keys.side_effect = [set(), set()]
+        agent._click_launcher_button(7, self.point)
+        self.assert_no_activation()
+        self.assertEqual(self.keys.call_count, 2)
+        self.assertEqual([c.args[0] for c in self.user32.mouse_event.call_args_list], [2, 4])
+
+    def test_desktop_never_activates_even_if_focus_lost_after_move(self):
+        before_down = Mock(return_value=True)
+        self.assert_refused(before_down=before_down)
+        before_down.assert_not_called()
+        self.gui.GetForegroundWindow.side_effect = [7, 99]
+        with self.assertRaisesRegex(RuntimeError, "launcher window is not in front"):
+            agent._click_launcher_button(7, self.point, before_down=before_down)
+        before_down.assert_called_once_with()
+        self.assert_no_activation()
+        self.user32.mouse_event.assert_not_called()
+
+    def test_manual_input_blocks_even_restore_and_raise(self):
+        self.gui.IsIconic.return_value = True
+        for key, reason in ((agent.F10_VK, "F10"), (0x57, "manual key/button"), (1, "manual key/button")):
+            with self.subTest(key=key):
+                self.keys.return_value = {key}
+                self.assert_refused(reason)
+                self.assert_no_activation()
+
+    def test_show_or_raise_failure_does_not_skip_direct_focus(self):
+        def focus(hwnd):
+            self.gui.GetForegroundWindow.return_value = hwnd
+
+        self.gui.SetForegroundWindow.side_effect = focus
+        for op in (self.gui.IsIconic, self.gui.ShowWindow, self.gui.BringWindowToTop):
+            with self.subTest(op=op):
+                self.gui.GetForegroundWindow.return_value = 99
+                op.reset_mock()
+                op.side_effect = self.error
+                with patch.dict(sys.modules, win32process=None):
+                    agent._click_launcher_button(7, self.point)
+                op.side_effect = None
+                op.assert_called()
+        self.assertEqual(self.gui.SetForegroundWindow.call_count, 3)
+        self.assertEqual(self.user32.mouse_event.call_count, 6)
+        self.user32.keybd_event.assert_not_called()
+
+    def test_attach_recovers_and_detaches_in_reverse_order(self):
+        def focus(hwnd):
+            if self.proc.AttachThreadInput.call_args_list != [call(100, 200, True), call(100, 300, True)]:
+                raise self.error
+            self.gui.GetForegroundWindow.return_value = hwnd
+
+        self.gui.SetForegroundWindow.side_effect = focus
+        agent._click_launcher_button(7, self.point)
+        self.assertEqual(self.proc.AttachThreadInput.call_args_list, [
+            call(100, 200, True), call(100, 300, True), call(100, 300, False), call(100, 200, False)])
+        self.user32.keybd_event.assert_not_called()
+        self.assertEqual(self.user32.mouse_event.call_count, 2)
+
+    def test_stale_foreground_handle_does_not_block_target_attach(self):
+        def thread(hwnd):
+            if hwnd == 99:
+                raise self.error
+            return 300, hwnd
+
+        self.proc.GetWindowThreadProcessId.side_effect = thread
+        # 即使 SetForegroundWindow 没抛错，也要以前台句柄为准。
+        self.gui.SetForegroundWindow.side_effect = None
+        self.assert_refused()
+        self.assertEqual(self.proc.AttachThreadInput.call_args_list, [call(100, 300, True), call(100, 300, False)])
+        self.user32.keybd_event.assert_not_called()
+
+    def test_failed_attach_does_not_skip_other_thread_or_detach_failed_side(self):
+        for failed, other in ((200, 300), (300, 200)):
+            with self.subTest(failed=failed):
+                attach = self.proc.AttachThreadInput
+                attach.reset_mock()
+                attach.side_effect = [self.error, None, None] if failed == 200 else [None, self.error, None]
+                self.assert_refused()
+                self.assertEqual(attach.call_args_list, [
+                    call(100, 200, True), call(100, 300, True), call(100, other, False)])
+                self.user32.keybd_event.assert_not_called()
+
+    def test_detach_error_still_releases_other_thread_and_stops(self):
+        attach = self.proc.AttachThreadInput
+        attach.side_effect = [None, None, self.error, None]
+        self.gui.GetForegroundWindow.side_effect = [99, 99, 7]
+        self.assert_refused()
+        self.assertEqual(attach.call_args_list, [
+            call(100, 200, True), call(100, 300, True), call(100, 300, False), call(100, 200, False)])
+        self.user32.keybd_event.assert_not_called()
+
+    def test_only_distinct_valid_threads_attached(self):
+        for current, fg, target, expected in (
+            (0, 200, 300, []), (100, 0, 300, [300]), (100, 200, 0, []),
+            (100, 200, 200, [200]), (100, 100, 300, [300]), (100, 100, 100, []),
+        ):
+            with self.subTest(tids=(current, fg, target)):
+                self.api.GetCurrentThreadId.return_value = current
+                self.proc.GetWindowThreadProcessId.side_effect = lambda h: (fg if h == 99 else target, h)
+                attach = self.proc.AttachThreadInput
+                attach.reset_mock()
+                self.assert_refused()
+                self.assertEqual(attach.call_args_list, [call(current, tid, flag)
+                                                         for tid in expected for flag in (True, False)])
+                self.user32.keybd_event.assert_not_called()
+
+    def test_missing_thread_api_or_foreground_query_error_is_not_null_foreground(self):
+        with patch.dict(sys.modules, win32process=None):
+            self.assert_refused()
+        for query in (0, 1, 2):
+            with self.subTest(query=query):
+                self.gui.GetForegroundWindow.side_effect = [99] * query + [self.error]
+                self.assert_refused()
+        self.user32.keybd_event.assert_not_called()
+
+    def test_invalid_target_prevents_alt(self):
+        self.gui.GetForegroundWindow.return_value = 0
+        self.proc.GetWindowThreadProcessId.side_effect = self.error
+        self.assert_refused()
+        self.proc.AttachThreadInput.assert_not_called()
+        self.user32.keybd_event.assert_not_called()
+
+    def test_window_closed_before_recovery_or_before_alt(self):
+        self.gui.GetForegroundWindow.return_value = 0
+        self.gui.IsWindow.side_effect = [False, True, False]
+        self.assert_refused()
+        self.assert_no_activation()
+        self.assert_refused()
+        self.user32.keybd_event.assert_not_called()
+
+    def test_foreground_changes_during_key_check_prevent_alt(self):
+        self.gui.GetForegroundWindow.return_value = 0
+
+        def check():
+            if self.proc.AttachThreadInput.call_count == 2:
+                self.gui.GetForegroundWindow.return_value = 99
+            return set()
+
+        self.keys.side_effect = check
+        self.assert_refused()
+        self.user32.keybd_event.assert_not_called()
+
+    def test_null_foreground_unlocks_with_one_alt_pair(self):
+        self.gui.GetForegroundWindow.return_value = 0
+
+        def focus(hwnd):
+            if self.user32.keybd_event.call_count != 2:
+                raise self.error
+            self.gui.GetForegroundWindow.return_value = hwnd
+
+        self.gui.SetForegroundWindow.side_effect = focus
+        agent._click_launcher_button(7, self.point)
+        self.assertEqual(self.user32.keybd_event.call_args_list, [call(0x12, 0, 0, 0), call(0x12, 0, 2, 0)])
+        self.assertEqual(self.user32.mouse_event.call_count, 2)
+
+    def test_alt_failure_or_denied_focus_always_pairs_keys_and_never_clicks(self):
+        self.gui.GetForegroundWindow.return_value = 0
+        for down, up in ((self.error, None), (None, self.error), (None, None)):
+            with self.subTest(down=down, up=up):
+                self.user32.keybd_event.reset_mock()
+                self.user32.keybd_event.side_effect = [down, up]
+                self.assert_refused()
+                self.assertEqual(self.user32.keybd_event.call_args_list, [call(0x12, 0, 0, 0), call(0x12, 0, 2, 0)])
+
+    def test_manual_input_during_recovery_stops_before_next_attempt(self):
+        self.gui.GetForegroundWindow.return_value = 0
+        for checks, key, expected_alt, expected_fg in (
+            (1, agent.F10_VK, 0, 0),
+            (2, agent.F10_VK, 0, 1),
+            (3, agent.F10_VK, 0, 1),
+            (4, agent.F10_VK, 0, 2),
+            (5, agent.F10_VK, 2, 2),
+            (5, agent.VK_MENU, 2, 2),
+        ):
+            with self.subTest(checks=checks, key=key):
+                self.gui.SetForegroundWindow.reset_mock()
+                self.proc.AttachThreadInput.reset_mock()
+                self.user32.keybd_event.reset_mock()
+                self.keys.side_effect = [set()] * checks + [{key}]
+                self.assert_refused("F10" if key == agent.F10_VK else "manual key/button")
+                self.assertEqual(self.user32.keybd_event.call_count, expected_alt)
+                self.assertEqual(self.gui.SetForegroundWindow.call_count, expected_fg)
+                if checks == 3:
+                    # 线程绑定后、activate 前发现手动输入，必须先解绑再停止。
+                    self.assertEqual(
+                        self.proc.AttachThreadInput.call_args_list,
+                        [call(100, 300, True), call(100, 300, False)],
+                    )
+
+    def test_cursor_win32_error_maps_cleanly_without_raw_error(self):
+        self.gui.GetForegroundWindow.return_value = 7
+        for op in (self.api.SetCursorPos, self.gui.GetCursorPos):
+            with self.subTest(op=op):
+                op.side_effect = self.error
+                with self.assertRaisesRegex(RuntimeError, "cursor did not land on launcher start button"):
+                    agent._click_launcher_button(7, self.point)
+                self.user32.mouse_event.assert_not_called()
+                op.side_effect = None
+        comtypes = Mock()
+        rect = SimpleNamespace(left=410, top=310, right=430, bottom=330)
+        entry = (7, "silverpalacelauncherglobal.exe", "白银之城", "")
+        self.api.SetCursorPos.side_effect = self.error
+        with (
+            patch.dict(sys.modules, {"comtypes": comtypes, "comtypes.client": comtypes.client}),
+            patch.object(agent, "_visible_launcher_entries", return_value=[entry]),
+            patch.object(agent, "_launcher_button_status", return_value=("Start Game", rect)),
+        ):
+            result = agent._launcher_control_on_sta(True, expected_edition="global", expected_hwnd=7)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["invoked"])
+        self.assertIn("鼠标未停在启动按钮上", result["reason"])
+        self.assertNotIn("SetForegroundWindow", result["reason"])
+        self.user32.mouse_event.assert_not_called()
+
+    def test_sta_reports_foreground_refusal_without_click_or_raw_error(self):
+        comtypes = Mock()
+        rect = SimpleNamespace(left=410, top=310, right=430, bottom=330)
+        entry = (7, "silverpalacelauncherglobal.exe", "白银之城", "")
+        with (
+            patch.dict(sys.modules, {"comtypes": comtypes, "comtypes.client": comtypes.client}),
+            patch.object(agent, "_visible_launcher_entries", return_value=[entry]),
+            patch.object(agent, "_launcher_button_status", return_value=("Start Game", rect)),
+        ):
+            result = agent._launcher_control_on_sta(True, expected_edition="global", expected_hwnd=7)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["invoked"])
+        self.assertIn("前台", result["reason"])
+        self.assertNotIn("SetForegroundWindow", result["reason"])
+        self.user32.keybd_event.assert_not_called()
+        self.assert_no_mouse()
+
+
 class LauncherTests(unittest.TestCase):
+    def test_background_login_only_uses_message_driver_and_releases_it(self):
+        task, interaction = Mock(), Mock()
+        driver = interaction.background_input.return_value
+        driver.identity.started = 0.
+        driver.size = (1920, 1080)
+        task.executor._last_frame_time = 1
+        task.next_frame.return_value = np.zeros((1080, 1920, 3), np.uint8)
+        with patch('src.title_readonly.title_entry_snapshot', return_value=False), \
+                patch('src.monthly_card.MonthlyCard') as card:
+            card.return_value.target.return_value = None
+            launcher.enter_game(interaction, task, already_running=True, background=True)
+        interaction.foreground_input.assert_not_called()
+        driver.on_destroy.assert_called_once()
+        driver.click_client.assert_not_called()
+
     def test_stop_or_overlay_after_move_prevents_mouse_down(self):
         point = (420, 320)
         for reason in ("F10", "covered"):
@@ -38,6 +326,7 @@ class LauncherTests(unittest.TestCase):
         driver = interaction.foreground_input.return_value
         driver.size = (2560, 1440)
         driver.hwnd_window.visible_monitors = [driver]
+        driver.identity.started = 0
         task.executor._last_frame_time = 1
         task.next_frame.return_value = np.zeros((1440, 2560, 3), np.uint8)
         with (
@@ -101,12 +390,14 @@ class TitleHarness:
     """
 
     def __init__(self, size=(1280, 720), *, title_until=None, home_at=None,
-                 home_after_click=5.0, already_running=False):
+                 home_after_click=5.0, already_running=False, age=5000):
         self.task, self.interaction = Mock(), Mock()
         self.task.ocr = lambda **_: []  # 没有月卡弹窗
         self.driver = driver = self.interaction.foreground_input.return_value
         driver.size = size
         driver.hwnd_window.visible_monitors = [driver]
+        # 游戏进程已启动多少秒，随模拟时钟增长
+        driver.identity.started = -age
         self.task.executor._last_frame_time = 0
         self.task.next_frame.side_effect = self.capture
         self.task.sleep.side_effect = lambda s: self.events.append(("sleep", s))
@@ -213,7 +504,7 @@ class TitleHarness:
         INTERRUPTIONS.clear()
         with (
             patch.dict(sys.modules, {"src.estate_live": live}),
-            patch.object(launcher.time, "monotonic", side_effect=self.now),
+            patch.object(launcher, "time", SimpleNamespace(monotonic=self.now, time=self.now)),
             patch(
                 "src.title_readonly.title_entry_snapshot", side_effect=self.title
             ) as title,
@@ -518,6 +809,36 @@ class EnterGameFocusTests(unittest.TestCase):
                 self.assertEqual(len(h.clicks), 1)
                 self.assert_clean(h)
 
+    def test_game_the_player_just_started_is_given_time_to_load(self):
+        """12-27 实机：玩家点了启动器就点「运行」，游戏还在加载，任务直接开始，认不出画面就停了。"""
+        def run(age, screen, title_from=20):
+            h = TitleHarness(already_running=True, age=age)
+            h.title = lambda frame, task: not h.clicks and h.now() >= title_from
+            with patch("src.title_readonly.title_screen", side_effect=lambda f, t: (screen(h.now()), ())):
+                self.assertIsNone(h.run())
+            return h
+        for state in ("other", "unreadable"):
+            with self.subTest(state=state):
+                h = run(10, lambda now: state)
+                self.assertEqual(len(h.clicks), 1)
+                self.assertGreaterEqual(h.clicks[0], 20)
+                self.assertEqual([e[1] for e in h.events if e[0] == "log"].count("游戏刚启动，还在加载，等待进入游戏"), 1)
+                self.assert_clean(h)
+        for name, age, screen, leaves in (
+                ("已经在游戏里", 10, lambda now: "game", 0),
+                ("加载完直接进了游戏", 60, lambda now: "other" if now < 8 else "game", 8),
+                ("启动很久了，认不出也照常开始", 121, lambda now: "other", 0),
+                ("等到两分钟还认不出，照常开始", 110, lambda now: "other", 10)):
+            with self.subTest(name):
+                h = run(age, screen, title_from=9999)
+                self.assertEqual((h.clicks, round(h.now())), ([], leaves))
+        h = TitleHarness(already_running=True, age=10)
+        h.title = lambda frame, task: False
+        h.driver.check.side_effect = lambda: (_ for _ in ()).throw(RuntimeError("按下 F10")) if h.now() >= 3 else None
+        with patch("src.title_readonly.title_screen", return_value=("other", ())):
+            self.assertIn("F10", str(h.run()))
+        self.assertEqual((h.clicks, h.now()), ([], 3))
+
     def test_running_game_off_title_returns_without_input(self):
         for size in self.SIZES:
             with self.subTest(size=size):
@@ -538,6 +859,62 @@ class GlobalLauncherTests(unittest.TestCase):
                       *(self.box(name, 1836, 258 + 100*i)
                         for i, name in enumerate(("公告", "设置", "登出", "修复")))]
 
+    def test_blink_after_wake_recovers_start_without_another_wake(self):
+        h = TitleHarness(home_at=30)
+        h.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
+        wake = ("other", self.title)
+        start = ("other", self.title + [self.box("CLICK TO START", 744, 742, 432, 40)])
+        # 每 4 秒亮 2 秒。只按整秒重试时，等待 3 秒后的复核会一直撞上暗帧。
+        def blinking(frame, task):
+            return start if 1 <= h.now() % 4 < 3 else wake
+
+        with patch("src.title_readonly.title_screen", side_effect=blinking):
+            self.assertIsNone(h.run())
+        self.assertEqual([c.args[1] for c in h.driver.click_client.call_args_list], [(960, 660), (960, 762)])
+        self.assertGreaterEqual(h.clicks[1] - h.clicks[0], 10)
+        self.assertEqual(h.pages[-2:], ["reward_home", "reward_home"])
+
+    def test_prompt_appearing_during_delay_needs_stable_new_point_and_guard(self):
+        wake = ("other", self.title)
+        start = ("other", self.title + [self.box("CLICK TO START", 744, 742, 432, 40)])
+        moved = ("other", self.title + [self.box("CLICK TO START", 724, 742, 432, 40)])
+        dialog = ("other", start[1] + [self.box("确认", 800, 710)])
+        for frames, expected in (
+            ([wake, start, start, start], (960, 762)),
+            ([wake, start, wake, start, start], (960, 762)),
+            ([wake, start, moved], None),
+            ([wake, start, start, dialog], None),
+            ([start, wake, dialog], None),
+            ([start, wake, wake, wake, wake], None),
+        ):
+            with self.subTest(frames=frames):
+                h = TitleHarness(home_at=8)
+                h.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
+                with patch("src.title_readonly.title_screen", side_effect=chain(frames, repeat(("other", [])))):
+                    self.assertIsNone(h.run())
+                self.assertEqual(len(h.clicks), 1 if expected else 0)
+                if expected is not None:
+                    self.assertEqual(h.driver.click_client.call_args.args[1], expected)
+
+    def test_focus_lost_during_blink_restarts_checks_before_click(self):
+        h = TitleHarness()
+        h.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
+        h.blocked_between = (3.2, 5)
+        start = ("other", self.title + [self.box("CLICK TO START", 744, 742, 432, 40)])
+        frames = chain([start, ("other", self.title)], repeat(start))
+        with patch("src.title_readonly.title_screen", side_effect=frames):
+            self.assertIsNone(h.run())
+        self.assertEqual(len(h.clicks), 1)
+        self.assertGreaterEqual(h.clicks[0], 10)
+        self.assertEqual(h.driver.click_client.call_args.args[1], (960, 762))
+
+    def test_stuck_wake_does_not_spend_second_click(self):
+        h = TitleHarness(home_at=35)
+        h.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
+        with patch("src.title_readonly.title_screen", return_value=("other", self.title)):
+            self.assertIsNone(h.run())
+        self.assertEqual(len(h.clicks), 1)
+
     def test_global_uses_normal_title_handoff_after_transient_ocr_miss(self):
         harness = TitleHarness()
         harness.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
@@ -552,10 +929,22 @@ class GlobalLauncherTests(unittest.TestCase):
         self.assertEqual(harness.driver.click_client.call_args.args[1], (960, 762))
         self.assertEqual(harness.pages[-2:], ["reward_home", "reward_home"])
 
+    def test_global_existing_window_rechecks_after_first_frame_missed_title(self):
+        harness = TitleHarness(already_running=True, age=180)
+        harness.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
+        title = ("other", self.title + [self.box("CLICK TO START", 744, 742, 432, 40)])
+        with patch("src.title_readonly.title_screen", side_effect=chain([("other", ())], repeat(title))):
+            self.assertIsNone(harness.run())
+        self.assertEqual(len(harness.clicks), 1)
+        self.assertGreaterEqual(harness.clicks[0], 3.5)
+        self.assertEqual(harness.pages[-2:], ["reward_home", "reward_home"])
+
     def test_global_title_without_prompt_requires_one_server_and_no_dialog(self):
+        from src.title_readonly import global_title_target
+
         self.title[1].name = "其他区服"
-        self.assertEqual(launcher._global_title_point(self.title), (960, 660))
+        self.assertEqual(global_title_target(self.title), ("wake", (960, 660)))
         for i in range(len(self.title)):
-            self.assertIsNone(launcher._global_title_point(self.title[:i] + self.title[i+1:]))
+            self.assertEqual(global_title_target(self.title[:i] + self.title[i+1:]), (None, None))
         for extra in (self.box("确认", 800, 710), self.box("Europe", 910, 871)):
-            self.assertIsNone(launcher._global_title_point(self.title + [extra]))
+            self.assertEqual(global_title_target(self.title + [extra]), (None, None))

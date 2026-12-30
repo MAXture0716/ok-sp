@@ -30,8 +30,7 @@ class Ahead:
         win = self.win
         return (win.isVisible() and win.isActiveWindow() and not clock.moving and self.at == QCursor.pos()
                 and not QApplication.mouseButtons().value and not QApplication.activePopupWidget()
-                and not win.app.start_controller.starting and win.executor.paused
-                and win.executor.current_task is None and not busy(win.executor))
+                and not win.app.start_controller.starting and not busy(win.executor))
 
     def look(self):
         from PySide6.QtGui import QCursor

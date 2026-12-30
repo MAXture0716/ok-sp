@@ -1,5 +1,8 @@
-"""普通桌面启动时先显示提示，主窗口画好以后再准备文字识别。"""
-import threading
+"""普通桌面启动时先显示卡片，主窗口画好以后再准备文字识别。"""
+import subprocess
+import sys
+
+SWAP = 540  # 主窗口淡入要多少毫秒。start_card.py 里用的时间比它短，到点后窗口一定完整显示
 
 
 def desktop(main, folder):
@@ -13,67 +16,38 @@ def desktop(main, folder):
     if win32api.GetLastError() == 183:
         lock.Close()
         return
-    done = threading.Event()
+    card, closed = _card(folder), False
 
-    def close():
-        if not done.is_set():
-            done.set()
-            picture.join()
-            lock.Close()
+    def close(window=0):
+        """window 是画好第一帧、还透明着的主窗口，交给卡片淡入。返回卡片还在不在。"""
+        nonlocal closed
+        if closed:
+            return False
+        closed = True
+        lock.Close()
+        if card is None:
+            return False
+        try:
+            card.stdin.write(f'{window}\n'.encode())
+            card.stdin.close()
+        except OSError:
+            return False
+        return card.poll() is None
 
-    picture = threading.Thread(target=_picture, args=(folder / 'assets/ok-sp.ico', done), daemon=True)
-    picture.start()
     try:
         main(close)
     finally:
         close()
 
 
-def _picture(path, done):
-    """单独处理窗口消息，等 Python 导入 Qt 时也能重画。"""
-    import win32api
-    import win32con as c
-    import win32gui as gui
-
-    def paint(hwnd, *_):
-        dc, state = gui.BeginPaint(hwnd)
-        try:
-            gui.DrawIconEx(dc, 22, 22, icon, 52, 52, 0, None, c.DI_NORMAL)
-            gui.SetBkMode(dc, c.TRANSPARENT)
-            gui.SelectObject(dc, font)
-            gui.SetTextColor(dc, win32api.RGB(246, 223, 174))
-            gui.DrawText(dc, 'ok-sp 助手', -1, (94, 20, 320, 47), c.DT_SINGLELINE)
-            gui.SetTextColor(dc, win32api.RGB(245, 242, 235))
-            gui.DrawText(dc, '正在启动，请稍候…', -1, (94, 50, 320, 80), c.DT_SINGLELINE)
-        finally:
-            gui.EndPaint(hwnd, state)
-        return 0
-
-    icon = gui.LoadImage(0, str(path), c.IMAGE_ICON, 52, 52, c.LR_LOADFROMFILE)
-    face = gui.LOGFONT()
-    face.lfFaceName, face.lfHeight = 'Microsoft YaHei UI', -18
-    font = gui.CreateFontIndirect(face)
-    window = gui.WNDCLASS()
-    window.hInstance = win32api.GetModuleHandle(None)
-    window.lpszClassName = 'OkSpStarting'
-    window.hbrBackground = gui.CreateSolidBrush(win32api.RGB(18, 41, 78))
-    window.lpfnWndProc = {c.WM_PAINT: paint}
-    gui.RegisterClass(window)
+def _card(folder):
+    """卡片是单独的小进程，导入界面时主程序会一顿一顿，它照样动。开不起来就不显示，不影响启动。"""
     try:
-        x, y = (win32api.GetSystemMetrics(0) - 320) // 2, (win32api.GetSystemMetrics(1) - 96) // 2
-        hwnd = gui.CreateWindowEx(c.WS_EX_NOACTIVATE | c.WS_EX_TOOLWINDOW | c.WS_EX_TOPMOST,
-                                  window.lpszClassName, '', c.WS_POPUP | c.WS_DISABLED,
-                                  x, y, 320, 96, 0, 0, window.hInstance, None)
-        if not done.is_set():
-            gui.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE)
-            gui.UpdateWindow(hwnd)
-            while not done.wait(.05):
-                gui.PumpWaitingMessages()
-        gui.DestroyWindow(hwnd)
-    finally:
-        gui.UnregisterClass(window.lpszClassName, window.hInstance)
-        gui.DeleteObject(font)
-        gui.DestroyIcon(icon)
+        return subprocess.Popen([sys.executable, '-I', '-S', '-X', 'utf8', str(folder/'src'/'start_card.py'), str(folder)],
+                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+    except OSError:
+        return None
 
 
 def create(factory, config, close):
@@ -89,9 +63,15 @@ def create(factory, config, close):
     app.app.start_controller.ocr_loading = lambda: (
         executor._ocr_init_thread is None or executor._ocr_init_thread.is_alive())
 
-    def painted():
-        close()
-        executor.init_default_ocr()
+    def painted(window):
+        from PySide6.QtCore import QTimer
+        if close(int(window.winId())):
+            # 淡入的时候不加载识别，免得卡顿。卡片中途退出时，到点也会完整显示。
+            QTimer.singleShot(SWAP, window, lambda: window.setWindowOpacity(1))
+            QTimer.singleShot(SWAP, executor.init_default_ocr)
+        else:
+            window.setWindowOpacity(1)
+            executor.init_default_ocr()
 
     from ok import og
     og.my_app.first_paint = painted

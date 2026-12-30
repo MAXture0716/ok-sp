@@ -1,11 +1,76 @@
 """只处理漫游页可见的满进度任务和亮起的足迹礼盒。"""
-from src.daily import DONE, READY, TIERS, TODO, Word, _list_tasks, words_from_boxes
+from src.daily import DONE, RATIO, READY, TIERS, TODO, Word, _list_tasks, _ratio, words_from_boxes
+from src.daily_flow.reconnect import recoveries
 from src.daily_flow.modules.reward_types import OVERLAY, ROAM, UNKNOWN, Snapshot, Target
 from src.daily_flow.modules.pc_page import _red, page
 from src.daily_flow.modules import roam_paging
 
 
-def _claims(frame, rows, hit):
+def _footprint_bands(red):
+    """首屏与补满列表共用足迹图标的位置和峰值反差。"""
+    import numpy as np
+
+    contrast = red[:, 1240:1290].max(1) - red[:, 1200:1230].mean(1)
+    lines = np.flatnonzero(contrast[287:862] > 32) + 287
+    for band in np.split(lines, np.flatnonzero(np.diff(lines) > 5) + 1):
+        if 50 <= len(band) <= 64:
+            yield int((band[0] + band[-1]) // 2), contrast[band].max()
+
+
+def _tick(frame, y):
+    # 灰勾的两笔都应比上方的底色亮。只在满进度且足迹图标变暗时检查。
+    if not 63 <= y <= 1036:
+        return False
+
+    def light(x, dy):
+        return frame[y+dy-3:y+dy+4, x-3:x+4, :3].mean()
+    return all(light(x, dy) > light(x, dy-30) + 6
+               for x, dy in ((1480, 20), (1510, 40), (1570, 0), (1600, -30)))
+
+
+def _tick_marks(frame, rows, claimed_ys=()):
+    marks = []
+    dim_icons = None
+    for row in sorted((w for w in rows if w.x < .56 and w.text.startswith('进度')), key=lambda w: w.y):
+        y = round(row.y*1080) - 42
+        if not 342 <= y <= 780 or any(abs(y - cy) <= 24 for cy in claimed_ys):
+            continue
+        if frame[y-13:y+14, 1488:1503, :3].mean() >= 163 or not _tick(frame, y):
+            continue
+        # 纵向渐变也能通过灰勾亮度比较。还要在同一行找到轮廓完整、已经变暗的足迹图标。
+        if dim_icons is None:
+            dim_icons = [cy for cy, peak in _footprint_bands(frame[:, :, 2]) if peak < 125]
+        if not any(abs(y-cy) <= 24 for cy in dim_icons):
+            continue
+        band = [w for w in rows if abs(w.y-y/1080) < .072]
+        mark = Word('sp_claimed', 1542/1920, y/1080)
+        items = list(_list_tasks(band, (mark,)))
+        if len(items) == 1 and items[0].state == DONE and '足迹 +' in items[0].value:
+            if int(items[0].value.split('+')[-1]) > 0:
+                marks.append(mark)
+    return marks
+
+
+def _row_ratio(row, rows):
+    digits = row.text[2:].lstrip(':')
+    split = [w.text for w in rows if row.x < w.x < .56 and abs(w.y-row.y) < .023 and RATIO.fullmatch(w.text)]
+    ratio = _ratio(digits or (split[0] if len(split) == 1 else ''))
+    return None if not ratio or any(_ratio(p) != ratio for p in split) else ratio
+
+
+def _has_non_claim(rows, progress):
+    for w in rows:
+        if w.x <= .75 or w.text not in ('前往', '进行中', '已领取'):
+            continue
+        ratios = [r for p in progress if abs(p.y-w.y) < .072 and (r := _row_ratio(p, rows))]
+        if len(ratios) == 1:
+            n, goal = ratios[0]
+            if (w.text == '已领取' and n == goal) or (w.text in ('前往', '进行中') and n < goal):
+                return True
+    return False
+
+
+def _claims(frame, rows, hit, ticks=None):
     # 以实际进度行为基准寻找按钮。模板给出点击位置，OCR 负责名称、进度和足迹。
     progress = [w for w in rows if w.x < .56 and w.text.startswith('进度')]
     if not progress:
@@ -34,9 +99,15 @@ def _claims(frame, rows, hit):
     for w in rows:
         if w.x > .75 and w.text == '领取' and not any(abs(w.y*1080-p[1]) <= 24 for _, _, p in claims):
             return None
-    if not claims and (not any(w.x > .75 and w.text in ('前往', '进行中', '已领取') for w in rows)
-                       or hit('roam_claim', 1470, 300, 1601, 823, threshold=.82)):
-        return None
+    if not claims:
+        if hit('roam_claim', 1470, 300, 1601, 823, threshold=.82):
+            return None
+        if not _has_non_claim(rows, progress):
+            found = _tick_marks(frame, rows)
+            if not found:
+                return None
+            if ticks is not None:
+                ticks.extend(found)
     return claims
 
 
@@ -48,13 +119,27 @@ def _rows_all_read(rows, marks):
         for line in lines)
 
 
+def _first_open(rows):
+    # 先用奖励、按钮和进度定位首行，避免漏读其中一项时错用下一行。
+    # 沿用 _claims 的按钮范围和行高，进度上方 42 像素是按钮搜索区中心。
+    centers = [w.y*1080 for w in rows if .635 < w.x < .89]
+    centers.extend(w.y*1080-42 for w in rows if .26 < w.x < .56 and w.text.startswith('进度'))
+    first = min((y for y in centers if 342 <= y <= 780), default=None)
+    if first is None:
+        return False
+    band = [w for w in rows if abs(w.y-first/1080) < .072]
+    return any(item.state == TODO for item in _list_tasks(band, ()))
+
+
 def _footprint_total(frame, task):
     # 与地产数字一样直接识别单行。NPU 固定尺寸的文本检测会漏掉细体 0、20、100。
     crop = frame[776:855, 315:443, :3]
-    rows = task.executor.ocr_lib('default').ocr(crop, det=False)[0]
+    result = task.executor.ocr_lib('default').ocr(crop, det=False)
+    rows = result[0] if result else None
     if not rows or len(rows) != 1:
         return None
     text, score = rows[0]
+    text = text.strip() if isinstance(text, str) else ''
     if score >= .90 and text.isascii() and text.isdecimal() and len(text) <= 3:
         return int(text)
     return None
@@ -68,7 +153,7 @@ def read_roam(frame, task, hit):
         return Snapshot()
 
     def words(x, y, r, b, scale):
-        crop = cv2.resize(frame[y:b, x:r], None, fx=scale, fy=scale)
+        crop = cv2.resize(frame[y:b, x:r, :3], None, fx=scale, fy=scale)
         boxes = task.ocr(frame=crop, threshold=.80, log=False, screenshot=False)
         return [Word(w.text, (x+w.x*(r-x))/1920, (y+w.y*(b-y))/1080)
                 for w in words_from_boxes(boxes, crop.shape[1], crop.shape[0])]
@@ -77,11 +162,12 @@ def read_roam(frame, task, hit):
     if total is None:
         return uncertain('足迹总数未读清')
     rows = words(516, 285, 1645, 866, 1.1)
-    claims = _claims(frame, rows, hit)
+    ticks = []
+    claims = _claims(frame, rows, hit, ticks)
     if claims is None:
         return uncertain(f'足迹 {total}，任务进度、奖励或按钮未确认')
 
-    ready, done = [], []
+    ready, done, missed_locked = [], [], 0
     for level, y in zip(reversed(TIERS), (342, 429, 515, 601, 688)):
         region = (291, y-34, 365, y+34)
         dot = _red(frame, 352, y-21)
@@ -94,7 +180,12 @@ def read_roam(frame, task, hit):
             ready.append((level, y))
         elif tick and not dot and level <= total:
             done.append(level)
-        elif dot or tick or level <= total or not hit('gift_locked', *region, threshold=.75):
+        elif not dot and not tick and level > total:
+            if not hit('gift_locked', *region, threshold=.75):
+                missed_locked += 1
+                if missed_locked > 1:
+                    return uncertain(f'足迹 {total}，{level} 档状态未确认')
+        else:
             return uncertain(f'足迹 {total}，{level} 档状态未确认')
     targets = ()
     if claims:
@@ -103,6 +194,7 @@ def read_roam(frame, task, hit):
         targets = (Target('footprint_claim', (328, ready[0][1])),)
     payload = (total, tuple((n, v) for n, v, _ in claims), tuple(v for v, _ in ready), tuple(done))
     marks = [Word('sp_claim', x/1920, y/1080) for _, _, (x, y) in claims]
+    marks.extend(ticks or _tick_marks(frame, rows, {y for _, _, (_, y) in claims}))
     listing = tuple(_list_tasks(rows, marks))
     if len(done) == len(TIERS):
         # 五档均已勾选时仍可能有任务可领。保留同帧可见行，核对领取后列表的变化。
@@ -111,7 +203,8 @@ def read_roam(frame, task, hit):
         targets += roam_paging.scroll_targets()
     view = page(ROAM, targets, payload)
     # 可见行另外带上，不算进读数：供翻页核对（#169），也用来判断列表下方是否可能还有可领的行。
-    return roam_paging.RoamView(view.page, view.targets, payload, listing, _rows_all_read(rows, marks))
+    return roam_paging.RoamView(view.page, view.targets, payload, listing, _rows_all_read(rows, marks),
+                                not claims and _first_open(rows))
 
 
 def _full_receipt(before, after):
@@ -237,8 +330,9 @@ class Arrival:
         if code != SWEPT:
             self.total = None
             return code == ARRIVED
-        if view.payload[0] != self.total:
-            self.total, self.since = view.payload[0], self.clock()
+        total = view.payload[0], recoveries()
+        if total != self.total:
+            self.total, self.since = total, self.clock()
         return self.clock() - self.since >= SETTLED_SECONDS
 
 

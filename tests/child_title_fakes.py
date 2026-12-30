@@ -193,7 +193,7 @@ class TitleCase(unittest.TestCase):
         self.start(patch.object(child_start, '_listen_f10', self.keys.listen))
         self.og = SimpleNamespace(executor=None)
         self.start(patch('ok.og', self.og))
-        self.start(patch.object(rt.time, 'sleep', side_effect=self.advance))
+        self.start(patch.object(rt, 'time', SimpleNamespace(sleep=self.advance)))
         for module in (child_title, child_start):
             self.start(patch.object(module, 'time', SimpleNamespace(monotonic=lambda: self.now)))
         self.start(patch.object(child_title, 'LOAD_TIMEOUT', 30.))

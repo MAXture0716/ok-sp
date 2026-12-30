@@ -2,12 +2,25 @@
 from unicodedata import normalize
 
 import numpy as np
-from src.daily_flow.modules import combat, fight_icon, hotel_door, hotel_special
+from src.daily_flow.modules import combat, fight_icon, finisher, hotel_door, hotel_special, hotel_support
 from src.daily_flow.ocr import read_region_words as _read
 from src.resolution import source_size
 
 DODGE = 'Shift 闪避（时缓中央提示）'
 HUD_TIMEOUT = '旅馆战斗画面未恢复，已松键，未确认战斗结果'
+
+
+def extra_e_key(frame, find, fallback=None):
+    """首战只补查 720p 小图。战斗中还可用原有的字形和键框识别。"""
+    if source_size() == (1280, 720):
+        if fight_icon.cleared(frame):
+            return None
+        # 720p 放大后，整块键帽连边框常只有 0.65。用同尺寸实录的字母内部再核对一次。
+        small = find('e_small', 1740, 870, 1855, 928, .90)
+        if small:
+            return small
+    if fallback:
+        return fallback(frame)
 
 
 def read_dodge(frame, task):
@@ -30,14 +43,16 @@ def read_dodge(frame, task):
 
 
 class RoomPlayer(combat.Player):
-    """只打有倒计时的战斗。外层先核实简化模式，Q/E 和追击都交给游戏。"""
+    """只打有倒计时的战斗。外层先核实简化模式，追击交给游戏。"""
     place, quick, frame_limit, gave_up = '旅馆', True, .25, HUD_TIMEOUT
 
-    def __init__(self, boss=None, task=None):
+    def __init__(self, boss=None, task=None, support=None):
         """boss 核对首领房的目标行。平时只用来认是不是在打；开打时给出 task，才按设置读闪避。"""
         prompts, self.boss, self.dodge = {}, boss, False
+        self.support = None
         if task is not None:
             config, features = task.config, task.executor.feature_set
+            self.support = support or hotel_support.Support(config)
             if not all(features.feature_exists('sp_auto_'+k) for k in combat.HUD_NEEDS):
                 raise RuntimeError('缺少本地限时战斗模板')
             self.dodge = config.get(DODGE, config.get(combat.OPTIONAL['dodge'])) is True
@@ -48,7 +63,31 @@ class RoomPlayer(combat.Player):
         super().__init__(prompts)
 
     def options(self, task):
-        return {**super().options(task), combat.SINGLE: False, combat.FINISH: False, combat.OPTIONAL['dodge']: self.dodge}
+        config = super().options(task)
+        if self.support is None:
+            config = {**config, '大招 Q': False, '技能 E': False}
+        return {**config, combat.SINGLE: False, combat.FINISH: False, combat.OPTIONAL['dodge']: self.dodge}
+
+    def step(self, frame, task, hit, now=None):
+        if now is not None:
+            hotel_special.check_settlement(frame, task)
+        state = super().step(frame, task, hit, now)
+        if not self.support or not self.support.enabled or now is None:
+            return state
+        active = state['page'] == 'combat' and not state.get('bridged')
+        reading = hotel_support.read(frame) if active else None
+        key = self.support.observe(task, now, reading)
+        if not key or state['parry'] or state['dodge']:
+            return state
+        # 关掉自动防御、追击，也不能抢这些提示。目标计数到齐时轮盘可能还没消失。
+        parry, dodge = self._switches(task)
+        if (not parry and combat.center_parry(hit) or not dodge and (combat.center_dodge(hit) or read_dodge(frame, task))
+                or fight_icon.cleared(frame) or finisher.find(frame)):
+            return state
+        return dict(state, tap=combat.Attack(key, f'{key} 号支援技'), wheel=reading)
+
+    def tap_sent(self, task, state, now):
+        self.support.sent(task, now, state['wheel'])
 
     def extra(self, name, frame, task, find):
         if name == 'clock':
@@ -59,9 +98,9 @@ class RoomPlayer(combat.Player):
             return self.boss and self.boss(frame)
         if name == 'dodge':
             return read_dodge(frame, task)
-        if name == 'e_key' and source_size() == (1280, 720) and not fight_icon.cleared(frame):
-            # 720p 放大后，整块键帽连边框常只有 0.65。用同尺寸实录的字母内部再核对一次。
-            return find('e_small', 1740, 870, 1855, 928, .90)
+        if name == 'e_key':
+            return extra_e_key(frame, find, fight_icon.e_key)
+        return super().extra(name, frame, task, find)
 
     def handoff(self, frame, task):
         """仅提示外层重新采样。战斗横幅、选卡标题都不能证明整趟旅馆已通关。"""

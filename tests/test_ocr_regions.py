@@ -5,6 +5,71 @@ from types import SimpleNamespace
 import numpy as np
 
 from src.daily_flow import ocr
+from src.daily_flow.modules import bounty_ui, gift_ui
+
+
+class PointTests(unittest.TestCase):
+    """用像素记下原图坐标，裁图和中心点以迁移前的悬赏读数为准。"""
+    area = (51, 63, 131, 103)
+
+    def setUp(self):
+        y, x = np.mgrid[:160, :200]
+        self.frame = np.dstack((x, y, x+y, x)).astype(np.uint8)
+        self.boxes = [SimpleNamespace(name=' 图\t破　幕\nＡ', x=3, y=4, width=9, height=7),
+                      SimpleNamespace(name='破幕记录', x=39, y=10, width=12, height=8)]
+
+    def ocr(self, *, frame, threshold, log, screenshot):
+        self.seen = frame.shape, frame[0, 0, :2].tolist(), frame[-1, -1, :2].tolist(), threshold
+        self.assertFalse(log)
+        self.assertFalse(screenshot)
+        return self.boxes
+
+    def test_bounty_exports_the_shared_functions(self):
+        self.assertIs(bounty_ui.read, ocr.read)
+        self.assertIs(bounty_ui.find, ocr.find)
+
+    def test_crop_and_round_after_adding_the_origin(self):
+        words = ocr.read(self.frame, self, self.area)
+        self.assertEqual(self.seen, ((40, 80, 3), [51, 63], [130, 102], .8))
+        self.assertEqual(words, [('图破幕Ａ', (58, 70)), ('破幕记录', (96, 77))])
+        self.assertEqual(ocr.read_region_words(self.frame, self, *self.area), ('图破幕A', '破幕记录'))
+        self.assertEqual(self.seen, ((80, 160, 3), [51, 63], [130, 102], .75))
+
+    def test_scale(self):
+        words = ocr.read(self.frame, self, self.area, scale=2.5)
+        self.assertEqual(self.seen, ((100, 200, 3), [51, 63], [130, 102], .8))
+        self.assertEqual(words, [('图破幕Ａ', (54, 66)), ('破幕记录', (69, 69))])
+
+    def test_tilt_and_scale_share_the_same_coordinates(self):
+        for scale, shape, points in ((1, (40, 80), [(58, 70), (96, 77)]),
+                                     (2, (80, 160), [(55, 67), (74, 70)]),
+                                     (2.5, (100, 200), [(54, 66), (69, 69)])):
+            with self.subTest(scale=scale):
+                words = ocr.read(self.frame, self, self.area, tilt=14, scale=scale, threshold=.5)
+                self.assertEqual(self.seen, ((*shape, 3), [47, 73], [133, 92], .5))
+                self.assertEqual([point for _, point in words], points)
+
+    def test_tilt_near_the_frame_edge_does_not_crop_empty(self):
+        frame = np.zeros((160, 200, 3), np.uint8)
+        for area, shape in (((25, 20, 120, 80), (60, 95)), ((0, 0, 60, 50), (50, 60)),
+                            ((150, 100, 190, 150), (50, 40)), ((180, 140, 195, 155), (15, 15))):
+            with self.subTest(area=area):
+                self.seen = None
+                self.boxes = []
+                self.assertEqual(ocr.read(frame, self, area, tilt=14), [])
+                self.assertEqual(self.seen, ((*shape, 3), [0, 0], [0, 0], .8))
+
+    def test_only_one_box_may_contain_the_text(self):
+        first, second = self.boxes
+        for boxes in ([first, second], [first, first], [], None):
+            self.boxes = boxes
+            self.assertIsNone(ocr.find(self.frame, self, self.area, '破幕'))
+        second.name = '其他'
+        self.boxes = [first, second]
+        self.assertEqual(ocr.find(self.frame, self, self.area, '破幕', scale=2.5), (54, 66))
+        self.assertIsNone(gift_ui.find(self.frame, self, self.area, '破幕'))
+        first.name = '破？幕'
+        self.assertIsNone(ocr.find(self.frame, self, self.area, '破幕'))
 
 
 class RegionTests(unittest.TestCase):

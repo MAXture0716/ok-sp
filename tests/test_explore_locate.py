@@ -12,6 +12,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from src.daily_flow.modules.exploration import locate
 from src.daily_flow.modules.exploration.geo import angle_diff
 from src.daily_flow.modules.exploration.locate import (GROUND, REASONS, Fix, Match, Matcher, MinimapSpec, Rules,
                                                        Tracker, verdict)
@@ -88,6 +89,221 @@ class MatcherTest(unittest.TestCase):
         for place in ((400, 300), (800, 600)):
             self.assertEqual(matcher.locate(render(ground, FIXED, (*place, 0))).reason, 'ambiguous')
         self.near(matcher.locate(render(ground, FIXED, (640, 200, 0))), (640, 200))
+
+    def test_quick_first_pass_agrees_with_the_full_search(self):
+        # 全图先在更小的地图上初筛；结论须与逐个方向搜完整个粗级别相同，包括相似街区。
+        alike = self.ground.copy()
+        alike[450:680, 650:880] = np.rot90(alike[185:415, 285:515])
+        rng = np.random.default_rng(10)
+        reasons = set()
+        for ground, spec, places in ((self.ground, TURNING, PLACES), (alike, TURNING, ((400, 300), (765, 565), (640, 200))),
+                                     (street(80), FIXED, ((420, 300), (900, 500)))):
+            quick, full = Matcher(ground, spec), Matcher(ground, spec)
+            self.assertGreater(quick.scout, quick.coarse)
+            full.scout = full.coarse
+            for place in places:
+                crop = render(ground, spec, (*place, 75.0 if spec.rotates else 0.0), rng=rng)
+                peaks = quick._coarse(crop.astype(np.float32), None, None)
+                best = full._coarse(crop.astype(np.float32), None, None)[0]
+                self.assertAlmostEqual(peaks[0][0], best[0], delta=.001)
+                a, b = quick.locate(crop), full.locate(crop)
+                self.assertEqual(a.reason, b.reason)
+                self.assertAlmostEqual(a.score, b.score, delta=.02)
+                self.assertAlmostEqual(a.runner_up, b.runner_up, delta=.05)
+                if a.ok:  # 分不清时，几处一样好，选中哪一处都可以
+                    self.assertLess(hypot(a.position[0] - b.position[0], a.position[1] - b.position[1]), 1)
+                reasons.add(a.reason)
+        self.assertEqual(reasons, {'ok', 'ambiguous'})
+
+    def test_first_pass_keeps_enough_candidates(self):
+        # 18 处缩小后几乎一样、细看不同的街区，排在真正的相似街区前面。候选留得太少就会漏掉它，误以为只有一处。
+        rng = np.random.default_rng(3)
+        ground = synthetic_map(3, 1200, 900).astype(np.float32)
+        grain = cv2.GaussianBlur(rng.normal(0, 1, (170, 170)), (0, 0), 1.6)
+        block = np.clip(ground[100:270, 100:270] * .7 + 30 + 35 * grain / grain.std(), 0, 255)
+        wave = cv2.resize(rng.uniform(-35, 35, (4, 4)), (170, 170), interpolation=cv2.INTER_CUBIC)
+        places = [(x, y) for y in (100, 300, 500, 700) for x in (100, 300, 500, 700, 900)]
+        for x, y in places:
+            ground[y:y + 170, x:x + 170] = cv2.GaussianBlur(block, (0, 0), 6) + rng.normal(0, 1, block.shape)
+        ground[100:270, 100:270], ground[700:870, 900:1070] = block, block + wave
+        ground = np.clip(ground, 0, 255).astype(np.uint8)
+        matcher = Matcher(ground, FIXED)
+        crop = render(ground, FIXED, (185, 185, 0), Look(noise=1, icons=0, blur=.3))
+        self.assertEqual(matcher.locate(crop).reason, 'ambiguous')
+        with patch.object(locate, 'SCOUTED', 16):  # 说明这个例子确实有难度
+            self.assertTrue(matcher.locate(crop).ok)
+
+    def test_places_near_every_border_are_seen_by_the_first_pass(self):
+        # 小地图范围越大，初筛的格子越大。贴边的位置和地图中间的相似街区须同时被看到。
+        for scale, outer in ((4, 60), (2, 40)):
+            spec = MinimapSpec(scale, outer, 6, False)
+            radius = scale * outer
+            width, height = 6 * radius + 71, 5 * radius + 47
+            for side in range(4):
+                for inside in (4, 9):
+                    ground = synthetic_map(20 + side, width, height)
+                    r = radius + inside
+                    u, v = ((r, height // 2), (width - r, height // 2), (width // 2, r), (width // 2, height - r))[side]
+                    x, y = (width // 2, height // 2) if side < 2 else (width // 2 + 2 * r + 4, height // 2)
+                    ground[y - r:y + r, x - r:x + r] = ground[v - r:v + r, u - r:u + r]
+                    quick, full = Matcher(ground, spec), Matcher(ground, spec)
+                    self.assertGreater(quick.scout, quick.coarse)
+                    full.scout = full.coarse
+                    for place in ((u, v, 0), (x, y, 0)):
+                        crop = render(ground, spec, place, Look(icons=2), np.random.default_rng(side))
+                        with self.subTest(radius=radius, side=side, inside=inside, place=place):
+                            a = quick.locate(crop)
+                            self.assertFalse(a.ok)
+                            self.assertEqual(a.reason, full.locate(crop).reason)
+                            seen = [p[1] for p in quick._coarse(crop.astype(np.float32), None, None)]
+                            for at in ((u, v), (x, y)):
+                                self.assertLess(min(hypot(p[0] - at[0], p[1] - at[1]) for p in seen), 2 * quick.coarse)
+
+    def test_rival_whose_first_pass_peak_is_past_the_border(self):
+        # 玩家贴近边缘、圆形区域伸出地图几个像素，地图内另有八成相似的街区。初筛的最高点落在延长部分，
+        # 仍须细查到边缘那一处；漏掉它就会把另一处当成唯一位置。
+        for seed, outer, width, height, past, rival, u, v in (
+                (5001, 36, 239, 201, 4, (82, 122), 207, 100), (1291, 36, 228, 239, 5, (131, 43), 114, 208),
+                (4310, 45, 306, 285, 5, (76, 124), 40, 245), (4735, 36, 208, 215, 5, (75, 171), 177, 184)):
+            ground, r = synthetic_map(seed, width, height), outer + past + 2
+
+            def wide():
+                return cv2.copyMakeBorder(ground, r, r, r, r, cv2.BORDER_REFLECT)
+            x, y = rival
+            near = wide()[v:v + 2 * r, u:u + 2 * r].astype(np.float32)
+            ground[y - r:y + r, x - r:x + r] = near * .8 + ground[y - r:y + r, x - r:x + r] * .2
+            for turn in range(4):  # 旋转整张地图，四边四角都查到
+                spec = MinimapSpec(1, outer, 4, False)
+                crop = render(wide(), spec, (u + r, v + r, 0), Look(icons=0, noise=3), np.random.default_rng(seed))
+                quick = Matcher(np.rot90(ground, turn).copy(), spec)
+                with self.subTest(seed=seed, turn=turn):
+                    self.assertGreater(quick.scout, quick.coarse)
+                    self.assertIn(quick.locate(np.rot90(crop, turn).copy()).reason, ('ambiguous', 'edge'))
+
+    def test_first_pass_candidate_in_the_extension_is_moved_to_the_border(self):
+        # 初筛的格子落在延长部分最外一格时，离可用范围超过细查半径。四边都要移回来，否则这个候选会丢掉。
+        spec = MinimapSpec(1, 65, 6, False)  # 这个大小时，差距连取整都补不上
+        matcher = Matcher(self.ground, spec)
+        height, width = self.ground.shape
+        edge = matcher.masks[matcher.coarse].shape[0] / 2 * matcher.coarse
+        outmost = matcher.masks[matcher.scout].shape[0] / 2 * matcher.scout - matcher.margin
+        self.assertGreater(edge - outmost, matcher.scout + matcher.coarse)
+        real = matcher._peaks
+        for spot, border in (((outmost, 300), (edge, 300)), ((width - outmost, 300), (width - edge, 300)),
+                             ((500, outmost), (500, edge)), ((500, height - outmost), (500, height - edge)),
+                             ((outmost, outmost), (edge, edge))):
+            first = [[(.9, (spot[0] + matcher.margin, spot[1] + matcher.margin), 0.0)]]
+
+            def peaks(*args, **kw):
+                return first.pop() if first else real(*args, **kw)
+            crop = render(self.ground, spec, (*border, 0)).astype(np.float32)
+            with self.subTest(border=border), patch.object(matcher, '_peaks', peaks):
+                (_, found, _), = matcher._coarse(crop, None, None)
+                self.assertLess(hypot(found[0] - border[0], found[1] - border[1]), 3)
+
+    def test_low_contrast_place_is_not_dropped_by_the_first_pass(self):
+        # 真实位置在大地图上对比度很低，初筛里排名靠后；丢掉它就会把另一处当成唯一位置。
+        spec, r = MinimapSpec(1, 80, 6, False), 86
+        ground = synthetic_map(102, 640, 480).astype(np.float32)
+        block = ground[240 - r:240 + r, 160 - r:160 + r].copy()
+        ground[240 - r:240 + r, 160 - r:160 + r] = 125 + (block - 125) * .071
+        ground[240 - r:240 + r, 480 - r:480 + r] = block * .93 + ground[240 - r:240 + r, 480 - r:480 + r] * .07
+        ground = np.clip(ground, 0, 255).astype(np.uint8)
+        crop = render(ground, spec, (160.5, 240.5, 0), Look(gain=2, bias=-20, noise=2, icons=0),
+                      np.random.default_rng(102))
+        self.assertEqual(Matcher(ground, spec).locate(crop).reason, 'ambiguous')
+
+    def test_player_at_the_border_is_not_taken_for_a_similar_place(self):
+        # 圆形区域伸出地图，真实位置不能给出；地图内另有一处很像。原来会确认那一处。
+        def scene(spec, u, v, seed, outside):
+            ground, r = synthetic_map(seed, 620, 500), 78
+            ground[:, :170 if u > 310 else 0] = 90  # 部分边缘是水面，比较时会跳过
+            ground[:170 if v > 250 else 0] = 90
+            wide = cv2.copyMakeBorder(ground, 160, 160, 160, 160, outside, value=70)
+            here = wide[v + 160 - r:v + 160 + r, u + 160 - r:u + 160 + r].astype(np.float32)
+            x, y = (400, 340) if u < 310 and v < 250 or v == 0 else (190, 160)
+            ground[y - r:y + r, x - r:x + r] = here * .85 + ground[y - r:y + r, x - r:x + r] * .15
+            wide[160:660, 160:780] = ground
+            return ground, render(wide, spec, (u + 160, v + 160, 70.0 if spec.rotates else 0.0),
+                                  Look(icons=2, noise=4), np.random.default_rng(seed)), (x, y)
+        places = ((45, 230), (575, 260), (300, 40), (330, 465), (50, 50), (580, 455), (0, 240), (630, 270), (300, -14), (300, -28), (50, 300))
+        for spec in (FIXED, TURNING):
+            for i, (u, v) in enumerate(places):
+                ground, crop, rival = scene(spec, u, v, 30 + i, (cv2.BORDER_REFLECT, cv2.BORDER_CONSTANT)[i % 2 if i < 7 else 0])
+                matcher = Matcher(ground, spec)
+                with self.subTest(rotates=spec.rotates, place=(u, v)):
+                    with patch.object(matcher, '_border_rival', return_value=False):
+                        self.near(matcher.locate(crop), rival, 3)  # 没有这条规则时会误认
+                    match = matcher.locate(crop)
+                    self.assertEqual((match.reason, match.rotation is None), ('ambiguous', spec.rotates))
+                    if (u, v) == (50, 300):  # 已锁定在相似的那一处、只查附近时同样要发现
+                        with patch.object(matcher, '_border_rival', return_value=False):
+                            self.near(matcher.locate(crop, rival, 20), rival, 3)
+                        self.assertEqual(matcher.locate(crop, rival, 20).reason, 'ambiguous')
+
+    def test_border_rival_limits(self):
+        # 初筛、粗比、细比的分数与同一块画面在接受位置上的分数，决定是否算相似。
+        matcher, spot = Matcher(self.ground, FIXED), (30.0, 300.0)
+        for scout, coarse, fine, same, rival in ((.5, .5, .72, .7, True), (.5, .5, .66, .7, True), (.5, .5, .64, .7, False),
+                                                 (.36, .5, .7, .6, True), (.34, .5, .7, .6, False), (.5, .46, .7, .6, True),
+                                                 (.5, .44, .7, .6, False), (.9, .71, .9, .9, True), (.9, .69, .9, .9, False)):
+            with self.subTest(scout=scout, coarse=coarse, fine=fine, same=same), \
+                    patch.object(matcher, '_partial', side_effect=[[(v, spot, 0.0)] for v in (scout, coarse, fine)]), \
+                    patch.object(matcher, '_same_part', return_value=same):
+                self.assertIs(matcher._border_rival(None, (400, 300), 0.0, None, None), rival)
+
+    def test_ordinary_places_near_the_border_are_still_found(self):
+        rng = np.random.default_rng(12)
+        for spec in (FIXED, TURNING):
+            matcher = Matcher(self.ground, spec)
+            for place in ((82, 300), (940, 420), (500, 84), (610, 684), (84, 86), (512, 384)):
+                with self.subTest(rotates=spec.rotates, place=place):
+                    crop = render(self.ground, spec, (*place, 200.0 if spec.rotates else 0.0), rng=rng)
+                    self.near(matcher.locate(crop), place)
+
+    def test_border_comparison_uses_the_same_part_of_the_picture(self):
+        # 画面左半来自 (400, 300)，右半是别处。边缘位置只露出左半（或转过来后的左半）时，只拿左半比较。
+        crop = render(self.ground, TURNING, (400, 300, 0), Look(noise=0, icons=0)).astype(np.float32)
+        other = render(self.ground, TURNING, (700, 500, 0), Look(noise=0, icons=0)).astype(np.float32)
+        middle = crop.shape[1] // 2
+        crop[:, middle:] = other[:, middle:]
+        matcher = Matcher(self.ground, TURNING)
+        # 圆心在右边界、朝向 0：地图内是左半。朝向 90：画面左方对应地图上方，圆心在下边界时地图内是左半。
+        for spot, turn in (((1024.0, 300.0), 0.0), ((400.0, 768.0), 90.0), ((0.0, 300.0), 180.0), ((400.0, 0.0), 270.0)):
+            self.assertGreater(matcher._same_part(crop, (400, 300), 0.0, spot, turn), .95, (spot, turn))
+        for spot, turn in (((0.0, 300.0), 0.0), ((400.0, 0.0), 90.0)):
+            self.assertLess(matcher._same_part(crop, (400, 300), 0.0, spot, turn), .4, (spot, turn))
+
+    def test_minimap_covering_almost_the_whole_map(self):
+        for size, scale, outer in ((256, 1, 124), (300, 4, 36)):
+            ground, spec = synthetic_map(3, size, size), MinimapSpec(scale, outer, 5, False)
+            place = size / 2 + .3, size / 2 - .4
+            self.near(Matcher(ground, spec).locate(render(ground, spec, (*place, 0))), place, 2)
+
+    def test_extended_border_never_becomes_a_position(self):
+        # 初筛把地图四周延长了；即使画面正好像延长出来的部分，候选和结果也只能落在原地图的可用范围内。
+        ground = synthetic_map(2, 700, 600)
+        wide = cv2.copyMakeBorder(ground, 200, 200, 200, 200, cv2.BORDER_REPLICATE)
+        for spec in (MinimapSpec(2, 60, 6, False), MinimapSpec(2, 60, 6, True)):
+            matcher = Matcher(ground, spec)
+            limit = matcher.radius - 1
+            for u, v in ((60, 300), (110, 300), (650, 300), (592, 300), (350, 60), (350, 108), (350, 540), (590, 490)):
+                crop = render(wide, spec, (u + 200, v + 200, 0))
+                for _, (x, y), _ in matcher._coarse(crop.astype(np.float32), None, None):
+                    self.assertTrue(limit <= x <= 700 - limit and limit <= y <= 600 - limit, (u, v, x, y))
+                self.assertFalse(matcher.locate(crop).ok, (u, v))
+
+    def test_first_pass_keeps_one_candidate_per_place(self):
+        # 初筛的相邻候选细查后常落到同一处；只留一个，否则会挤掉相似街区的名额。
+        real, calls = self.fixed._peaks, []
+
+        def peaks(*args, **kw):
+            calls.append(args)
+            return [(.9, (404.0, 300.0), 0.0), (.8, (396.0, 300.0), 0.0)] if len(calls) == 1 else real(*args, **kw)
+        crop = render(self.ground, FIXED, (400, 300, 0)).astype(np.float32)
+        with patch.object(self.fixed, '_peaks', peaks):
+            found = self.fixed._coarse(crop, None, None)
+        self.assertEqual((len(calls), len(found)), (3, 1))
 
     def test_position_that_can_slide_along_a_road_is_ambiguous(self):
         ground = self.ground.copy()
@@ -532,6 +748,31 @@ class ReplayTest(unittest.TestCase):
                 self.assertEqual((result['relock_unmeasured'], result['relock_pending']), (unmeasured, pending))
                 self.assertEqual(result['wrong_fixes'], 0)
 
+    def test_recovery_time_includes_the_wrongly_confirmed_part(self):
+        # 位置 0 为正确，99 为错误，None 为未确认；参考点位置恒为 0。
+        def run(positions, unknown=()):
+            class Scripted:
+                def observe(self, crop, stamp, floor):
+                    u = positions[round(stamp * 10) - 1]
+                    return Fix(u is not None, 'ok' if u is not None else 'jump', stamp, 0, None if u is None else (u, 0.0))
+            return evaluate(Scripted(), [Sample((i + 1) / 10, None, 'x', None if i in unknown else (0, 0, None),
+                                                referenced=i not in unknown) for i in range(len(positions))])
+        # 0.4 秒传送，1.3 秒才发现，1.5 秒重新确认：1.1 秒，不是 0.2 秒。
+        teleport = [0, 0, 0] + [99] * 9 + [None, None, 0]
+        for name, positions, unknown, seconds, pending, unmeasured, wrong in (
+                ('传送后先误认', teleport, (), [0, 1.1], False, 0, 9),
+                ('到最后仍误认', [0, 0, 99, 99], (), [0], True, 0, 2),
+                ('误认后直接变正确', [0, 99, 99, 0], (), [0, .2], False, 0, 2),
+                ('首次就误认', [99, None, 0], (), [.2], False, 0, 1),
+                ('误认的起点没有参考', [0, 0, 99, 99, 0], (1, 2), [0], False, 1, 1),
+                ('失锁前一帧没有参考', [0, 0, None, 0], (1,), [0, .1], False, 0, 0)):
+            with self.subTest(name):
+                result = run(positions, unknown)
+                got = result['relock_seconds']
+                self.assertEqual((got['count'], got['max']), (len(seconds), max(seconds)))
+                self.assertEqual((result['relock_pending'], result['relock_unmeasured'], result['wrong_fixes']),
+                                 (pending, unmeasured, wrong))
+
 
 class ToolTest(unittest.TestCase):
     def setUp(self):
@@ -561,7 +802,7 @@ class ToolTest(unittest.TestCase):
             with patch.object(explore_replay.packs, 'load_pack', side_effect=error):
                 code, out, err = self.call('check', self.tmp)
             self.assertEqual((code, out), (2, ''))
-            self.assertIn('意外错误', err)
+            self.assertIn('可能过大或已损坏' if isinstance(error, cv2.error) else '意外错误', err)
             self.assertNotIn(self.tmp.name, err)
         with patch.object(explore_replay.packs.os, 'scandir', side_effect=PermissionError(13, 'x', str(self.tmp))):
             code, _, err = self.call('check', write_pack(self.tmp))

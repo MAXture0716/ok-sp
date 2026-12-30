@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from src.daily_flow.actions import ActionGateway, acquire_window_lease
 from src.daily_flow.contracts import ModuleStatus
+from src.daily_flow.failure import note_cause
 from src.daily_flow.journal import NoPendingJournal
 
 try:
@@ -79,6 +80,25 @@ class ReturnTests(TestCase):
         self.assertEqual(result.status, ModuleStatus.SKIPPED_NO_WORK)
         self.assertTrue(result.returned_home)
 
+    def test_list_menu_and_world_have_separate_confirmation_time(self):
+        now = 0.
+        def replay():
+            nonlocal now
+            for page in ['list'] * 3 + ['menu'] * 3 + ['world'] * 2:
+                now += 1.2
+                yield page, None
+        with patch.object(training_return, 'monotonic', lambda: now):
+            result = self.run_daily(replay(), False)
+        self.assertEqual(self.inputs, ['esc', 'esc'])
+        self.assertTrue(result.returned_home)
+        self.assertEqual(result.status, ModuleStatus.SKIPPED_NO_WORK)
+
+    def test_stuck_menu_reports_last_confirmed_page(self):
+        result = self.run_daily([('menu', None)] * 50, False)
+        self.assertEqual(self.inputs, ['esc'])
+        self.assertEqual(result.status, ModuleStatus.NOT_RETURNED)
+        self.assertIn('主菜单', note_cause(result.note).reason)
+
     def test_no_blind_escape_or_repeated_map_input(self):
         for states, expected in (([None]*48, []), ([('map', None)]*53, ['esc']),
                                  ([('map', None)]*2+[None], [])):
@@ -86,6 +106,8 @@ class ReturnTests(TestCase):
             result = self.run_daily(states)
             self.assertEqual(result.status, ModuleStatus.NOT_RETURNED)
             self.assertEqual(self.inputs, expected)
+            if len(states) == 3:
+                self.assertIn('最后确认：地图', note_cause(result.note).reason)
 
     def test_stop_on_stale_frame_focus_or_window_loss(self):
         for problem in ('stale', 'window', 'focus'):

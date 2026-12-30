@@ -242,7 +242,7 @@ def run(tr, traj):
         native = SimpleNamespace(click_client=world.click, activity_keys=world.keys, training_turn=world.turn)
         error = None
         with patch.object(tr, 'monotonic', side_effect=lambda: now[0]), \
-                patch.object(tr.combat, 'run_combat', side_effect=combat):
+                patch.object(tr.combat, 'run_combat', autospec=True, side_effect=combat):
             try:
                 tr.execute(task, native, Mock(), journal, world.sample, guard)
             except Handoff:

@@ -350,14 +350,121 @@ class CoverageCauseTests(unittest.TestCase):
 class DefaultOffTests(RoamListCase):
     enabled = False
 
-    def test_hidden_claimable_row_is_reported_as_unconfirmed_and_never_scrolled(self):
-        world = self.world([*todos(3), ready('下方可领')], total=40, done=(40, 20))
+    def test_unreadable_topup_list_still_runs_detective(self):
+        from unittest.mock import MagicMock
+        from src.daily_flow.modules.detective import DetectiveModule
+        from src.daily_flow.orchestrator import DailyOrchestrator
+        from src.daily_flow.roam_runner import Topup
+        from src.daily_flow.window_retry import INTERRUPTIONS
+        from tests.test_detective import Driver, Screens, HOME_VIEW, MENU_VIEW, TASKS_DONE, TRACK_DONE
+
+        config = {'自动执行授权': True, '城中漫游/足迹': True, '足迹自动补满': True, '侦探行令': True}
+        self.task.config, self.task.executor, self.task._started_extras = config, SimpleNamespace(), set()
+        world = self.world(todos(3), total=40, done=(40, 20))
+        world.driver, world.read_page = MagicMock(gateway=self.gateway), None
+        roam, detective = RoamModule(Profile(execution_scope=PC)), DetectiveModule(Profile(execution_scope=PC))
+        roam.run = lambda *args, **kw: roam.execute(*args, world, world, **kw)
+        screens = Screens(self.clock, ([HOME_VIEW], [MENU_VIEW], [TASKS_DONE], [TRACK_DONE], [HOME_VIEW]))
+        driver = Driver(screens, self.task)
+        detective.run = lambda *args, **kw: detective.execute(*args, driver, screens, **kw)
+        runner = Topup(self.task, config, self.gateway)
+        runner.attach([roam])
+        with patch('src.daily_flow.player_input.PlayerInput') as person, patch.object(runner, 'extra') as extra:
+            person.return_value.__enter__.return_value.any_input = False
+            report = DailyOrchestrator(self.task, [roam, detective], self.gateway,
+                                       lease_manager=WindowLeaseManager(), clock=self.clock).run()
+            runner.run(report)
+        self.assertEqual(world.sent, ['roam_entry', ESC])
+        self.assertEqual([m.status for m in report.modules], [ModuleStatus.PARTIAL, ModuleStatus.SKIPPED_NO_WORK])
+        self.assertIn('pass_entry', driver.sent)
+        self.assertFalse(INTERRUPTIONS.hard_stop or report.round_stopped)
+        extra.assert_not_called()
+        self.assertIn('任务列表没读清', report.notes[-1])
+
+    def test_one_click_takes_both_rows_above_five_checked_gifts(self):
+        # 12 月 27 日：第三行「前往」移到首行，左侧五档始终打勾。
+        rows = [ready('任务甲', 30), ready('任务乙', 40), todo('任务丙'), todo('任务丁')]
+        rows[-1].state = DONE
+        world = self.world(rows, total=250, done=TIER_Y, sweep=2)
+        result = self.play(world)
+        self.assertEqual(world.sent, ['roam_entry', 'roam_claim', ESC])
+        self.assertEqual((world.clicks, world.total, world.rows[0].name), (['任务甲'], 320, '任务丙'))
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 1))
+        self.assertIn('初始 250，足迹 320，已达 100 档，礼盒已领 5/5', result.note)
+        self.assertCoverage(result, paging.FINISHED)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_first_bonus_alone_cannot_confirm_two_missing_rows(self):
+        world = self.world([ready('任务甲', 30), ready('任务乙', 40), todo('任务丙')],
+                           total=250, done=TIER_Y, sweep=2)
+        def stuck(w):
+            if w.clicks:
+                w.total = 280
+        world.on_read = stuck
+        result = self.play(world)
+        self.assertEqual(world.sent, ['roam_entry', 'roam_claim'])
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.UNCERTAIN, 0))
+        self.assertIn('足迹差额 +30，消失 2 行合计 +70', result.note)
+        self.assertTrue(self.journal.has_pending())
+
+    def test_inspect_only_after_all_claims_and_before_leaving(self):
+        world = self.world([ready('登录游戏', 20), *todos(4)], total=40, done=(40, 20))
+        module = RoamModule(Profile(execution_scope=PC))
+        seen = []
+        module.inspect_list = lambda total, reader: seen.append((total, reader, tuple(world.sent)))
+        with WindowLeaseManager().acquire() as lease:
+            module.execute(self.task, lease, self.gateway, world, world)
+        self.assertEqual(seen, [(60, world, ('roam_entry', 'roam_claim', 'footprint_claim', CLOSE))])
+        self.assertEqual(world.sent[-1], ESC)
+
+    def test_no_claim_above_open_rows_needs_no_scroll(self):
+        world = self.world(todos(5), total=40, done=(40, 20))
         result = self.play(world)
         self.assertEqual(world.sent, ['roam_entry', ESC])
         self.assertEqual(result.status, ModuleStatus.PARTIAL)
-        self.assertCoverage(result, paging.UNCONFIRMED)
-        self.assertIn('还差 60 足迹，可见区域没有可领取的项目，未确认剩余列表', result.note)
+        self.assertCoverage(result, paging.ENDED)
+        self.assertIn('还差 60 足迹，可见区域没有可领取的项目，已查到末尾', result.note)
         self.assertNotIn('翻页', result.note)
+
+    def test_first_complete_row_or_checked_row_is_enough(self):
+        for unread, checked, expected in (
+                ({'任务01'}, False, paging.UNCONFIRMED),
+                ({'任务02'}, False, paging.ENDED),
+                ({'任务01'}, True, paging.ENDED),
+                ({'任务01', '任务02', '任务03'}, False, paging.UNCONFIRMED)):
+            with self.subTest(unread=unread, checked=checked):
+                world = self.world(todos(3), total=40, done=(40, 20))
+                world.unread = unread
+                if checked:
+                    world.rows[-1].state = DONE
+                self.assertCoverage(self.play(world), expected)
+                self.assertEqual(world.sent, ['roam_entry', ESC])
+
+    def test_half_rows_do_not_prove_the_end(self):
+        # 顶部半行缺名称或只剩进度。只看中间第一条完整行。
+        for offset in (40, 75):
+            for unread, expected in ((set(), paging.ENDED), ({'任务02'}, paging.UNCONFIRMED)):
+                with self.subTest(offset=offset, unread=unread):
+                    world = self.world(todos(4), offset=offset, total=40, done=(40, 20))
+                    world.unread = unread
+                    self.assertCoverage(self.play(world), expected)
+                    self.assertEqual(world.sent, ['roam_entry', ESC])
+
+    def test_missing_first_progress_does_not_promote_the_second_row(self):
+        world = self.world(todos(3), total=40, done=(40, 20))
+        words = list(world.words())
+        world.words = lambda: [w for w in words if w[2] != FIRST+42]
+        self.assertCoverage(self.play(world), paging.UNCONFIRMED)
+        self.assertEqual(world.sent, ['roam_entry', ESC])
+
+    def test_claim_below_open_row_invalidates_order_even_after_reordering(self):
+        for total, done, gifts in ((0, (), ['footprint_claim', CLOSE]), (250, TIER_Y, [])):
+            with self.subTest(total=total):
+                world = self.world([todo('任务甲'), ready('任务乙'), todo('任务丙')], total=total, done=done)
+                result = self.play(world)
+                self.assertEqual(world.sent, ['roam_entry', 'roam_claim', *gifts, ESC])
+                self.assertCoverage(result, paging.UNCONFIRMED)
+                self.assertFalse(self.journal.has_pending())
 
     def test_reader_delivers_no_rows_or_scroll_targets(self):
         world = self.world(todos(5), total=40, done=(40, 20), start='roam')
@@ -385,12 +492,12 @@ class DefaultOffTests(RoamListCase):
         self.assertIn('列表下方的任务也一起领了（足迹多 40）', result.note)
         self.assertFalse(self.journal.has_pending())
 
-    def test_claims_then_gap_is_unconfirmed(self):
+    def test_claims_then_open_row_confirms_the_end_with_a_gap(self):
         world = self.world([ready('可领', 20), *todos(3)], total=0)
         result = self.play(world)
         self.assertEqual(world.sent, ['roam_entry', 'roam_claim', 'footprint_claim', CLOSE, ESC])
         self.assertEqual((result.status, result.verified_actions), (ModuleStatus.PARTIAL, 2))
-        self.assertCoverage(result, paging.UNCONFIRMED)
+        self.assertCoverage(result, paging.ENDED)
 
     def headline(self, *results):
         report = DailyReport.create()
@@ -462,16 +569,31 @@ class DefaultOffTests(RoamListCase):
                  self.journal.has_pending(), world.reads, round(self.clock(), 2))
         return hashlib.sha256(repr(facts).encode()).hexdigest()[:12]
 
+    def test_hard_stop_does_not_read_again_or_press_escape(self):
+        world = self.world(todos(4), start='roam')
+
+        def stop(w):
+            if w.reads == 2:
+                raise hard_stop('已停止输入。')
+
+        world.on_read = stop
+        self.assertFalse(self.play(world).returned_home)
+        self.assertEqual((world.reads, world.sent), (2, []))
+
     def test_default_path_matches_the_recorded_baseline(self):
         # 基线由 #171 合入前的 main（b6270ac）生成；只比较输入和结果，不比较说明文字。
-        # 只有序号 24 后来更新过：可见的最后一行可领，点一次连同看不到的下一行一起领走，原来停下，现在确认到账。
+        # 序号 24：点最后一行时连同看不到的下一行一起领走，已确认到账。
+        # 序号 11、23、37、41、52、70：强制停手后不再读图尝试返回，41 和 70 也不再按 Esc。
         # 有意改变漫游默认行为时，核对差异后在旧、新源码上各跑一次 random_run 再更新。
         golden = json.loads(Path(__file__).with_name('roam_list_golden.json').read_text(encoding='utf8'))
         self.assertEqual(len(golden), 80)
         self.assertEqual([i for i, digest in enumerate(golden) if self.random_run(i) != digest], [])
 
     def test_daily_report_shows_coverage_in_every_view(self):
-        for world, expected in ((self.world(todos(4), total=0, start='roam'), paging.UNCONFIRMED),
+        unread = self.world(todos(4), total=0, start='roam')
+        unread.unread.add('任务01')
+        for world, expected in ((unread, paging.UNCONFIRMED),
+                                (self.world(todos(4), total=0, start='roam'), paging.ENDED),
                                 (self.world(todos(3), total=100, done=TIER_Y), paging.FINISHED)):
             with self.subTest(expected):
                 report = DailyReport.create()
@@ -485,6 +607,8 @@ class DefaultOffTests(RoamListCase):
                 if expected == paging.UNCONFIRMED:      # 首行说明缺口和下一步，不写成故障
                     self.assertEqual(view.headline, '一键日常 · 城中漫游/足迹｜部分完成：还差 100 足迹，可见区域没有可领取的项目，'
                                      '未确认剩余列表｜建议：在游戏内打开城中漫游，手动下翻查看是否还有可领任务')
+                elif expected == paging.ENDED:
+                    self.assertIn('已查到末尾｜建议：需要时手动完成任务补足足迹', view.headline)
                 else:
                     self.assertIn('已核验 0 项', view.headline)
 

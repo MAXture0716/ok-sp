@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from src import update_notice
+from src.daily_flow.actions import acquire_window_lease
 
 try:
     from PySide6.QtWidgets import QApplication, QWidget
@@ -190,18 +191,21 @@ class UpdateNoticeTests(unittest.TestCase):
         self.assertFalse(self.window.findChildren(Toast))
         self.api.update_to_version.assert_not_called()
 
-    def test_active_assist_waits_but_idle_update_uses_original_button(self):
+    def test_update_stops_a_watching_assist_but_waits_for_an_acting_one(self):
         self.check()
         toast, = self.window.findChildren(Toast)
         toast.close_button.click()
         self.window.switch_to.assert_not_called()
         assist = SimpleNamespace(enabled=True, live_assist=True)
         self.executor.trigger_tasks.append(assist)
-        self.card.update_button.click()
+        self.executor.pause = Mock()
+        with acquire_window_lease():  # 正在接手战斗或剧情
+            self.card.update_button.click()
         self.api.update_to_version.assert_not_called()
-        self.assertTrue(assist.enabled)
-        assist.enabled = False
+        self.executor.pause.assert_not_called()
         self.wait_for(self.card.update_button.click)
+        self.executor.pause.assert_called_once_with()
+        self.assertTrue(assist.enabled)
         self.api.update_to_version.assert_called_once_with('v0.0.10', exit_event=self.card.exit_event)
 
     def update_from(self, url, *, windows, bundled, proxy=None, timeout=5):
@@ -325,6 +329,37 @@ class UpdateNoticeTests(unittest.TestCase):
         self.api.update_to_version.assert_called_once()
         self.assertIn('HTTP Error 404', self.card.status_label.text())
         self.assertFalse(self.card.notes_edit.text())
+
+    def test_update_shows_activity_until_it_finishes(self):
+        self.check()
+        answer = threading.Event()
+        self.api.update_to_version.side_effect = lambda *args, **options: answer.wait(30)
+        self.card.update_button.click()
+        try:
+            self.assertFalse(self.card.check_progress.isHidden())
+        finally:
+            self.wait_for(answer.set)
+        self.assertTrue(self.card.check_progress.isHidden())
+        self.api.update_to_version.assert_called_once()
+
+    def test_interrupted_update_is_explained(self):
+        self.check()
+        for raw in ('IncompleteRead(73 bytes read, 74 more expected)',
+                    'No update package for v0.0.10 (github: Remote end closed connection without response)'):
+            with self.subTest(raw), self.assertLogs('ok', 'ERROR') as logged:
+                self.api.update_to_version.side_effect = RuntimeError(raw)
+                self.wait_for(self.card.update_button.click)
+                self.assert_explained('更新连接中断', raw, logged)
+
+    def test_full_package_check_failure_is_not_hidden_by_range_timeout(self):
+        self.check()
+        raw = 'Cannot download v0.0.10 (github ranged: timed out; github full: full.zip does not match its sha256)'
+        self.api.update_to_version.side_effect = package_update.PackageUpdateError(raw)
+        with self.assertLogs('ok', 'ERROR') as logged:
+            self.wait_for(self.card.update_button.click)
+        self.assert_explained('更新包校验失败', raw, logged)
+        self.assertTrue(self.card.check_progress.isHidden())
+        self.api.update_to_version.assert_called_once()
 
     def test_manual_check_is_tried_again_and_explained_too(self):
         self.api.get_version_list.side_effect = RuntimeError('[SSL: CERTIFICATE_VERIFY_FAILED]')

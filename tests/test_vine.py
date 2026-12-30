@@ -408,3 +408,111 @@ class VineTests(unittest.TestCase):
             with patch.object(vine, 'read_hand', side_effect=lambda _f, _m, n=8: (cards, (0, 1, 2, 3, 4)) if n == 8 else None):
                 self.assertEqual(player.step(frame, fake_task, make_hit('size', 'order', 'discard', 'd3', size_edge=True)),
                                  {'page': 'unknown', 'reason': '出牌按钮未确认'})
+
+    def test_stage_progress_ocr_fallback_and_dead_rules_branch_removed(self):
+        import numpy as np
+        frame = np.full((1080, 1920, 3), 220, np.uint8)
+        calls = []
+
+        def make_hit(marks):
+            def hit(name, *args, threshold=.90):
+                calls.append((name, threshold))
+                val = marks.get(name)
+                if val is None:
+                    return None
+                point, score = val if isinstance(val, tuple) and len(val) == 2 and isinstance(val[0], tuple) else (val, 1.0)
+                return point if score >= threshold else None
+            return hit
+
+        base_resume = {'vine_stage_title': (160, 69), 'vine_stage_rose': (585, 870),
+                       'vine_stage_rules': (1512, 194), 'vine_stage_finish': (1557, 988),
+                       'vine_stage_resume': (1777, 988)}
+        for text in ('当前进度', '当前进度3/8', '当前进度:12/14', '当前进度：12／14'):
+            with self.subTest(text=text), patch.object(vine, '_text', side_effect=lambda f, t, box, s=text: s if box == (1590, 897, 1746, 944) else ''):
+                state = vine.Player().step(frame, object(), make_hit(base_resume))
+                self.assertEqual(state, {'page': 'stage', 'click': (1777, 988), 'label': '继续游戏'})
+        # 右侧数字偏宽时允许在加宽进度框内核对
+        with patch.object(vine, '_text', side_effect=lambda f, t, box: '当前进度12/14' if box == (1570, 886, 1785, 949) else ''):
+            state = vine.Player().step(frame, object(), make_hit(base_resume))
+            self.assertEqual(state, {'page': 'stage', 'click': (1777, 988), 'label': '继续游戏'})
+        # 非法分数、空文本或乱码仍报续局进度未确认，绝不点击提前结算
+        for bad in ('', '当前进度15/8', '当前进度0/8', '当前进度未知', '等待结算'):
+            with self.subTest(bad=bad), patch.object(vine, '_text', side_effect=lambda f, t, box, s=bad: s if box in ((1590, 897, 1746, 944), (1570, 886, 1785, 949)) else ''):
+                state = vine.Player().step(frame, object(), make_hit(base_resume))
+                self.assertNotIn('click', state)
+                self.assertEqual(state.get('unconfirmed'), '按钮' if bad == '等待结算' else '进度')
+        # 矛盾帧：同时出现开始竞秘与「当前进度」时拒绝点击开始
+        begin_marks = {'vine_stage_title': (160, 69), 'vine_stage_rose': (585, 870),
+                       'vine_stage_rules': (1512, 194), 'vine_stage_begin': (1668, 988)}
+        with patch.object(vine, '_text', side_effect=lambda f, t, box: '当前进度3/8' if box == (1590, 897, 1746, 944) else ''):
+            self.assertNotIn('click', vine.Player().step(frame, object(), make_hit(begin_marks)))
+        # 已删除死分支：stage_rules 在 .82 未命中后不再重复查 .85
+        calls.clear()
+        begin_no_rules = {'vine_stage_title': (160, 69), 'vine_stage_rose': (585, 870),
+                          'vine_stage_rules': ((1512, 194), .80), 'vine_stage_begin': (1668, 988)}
+        with patch.object(vine, '_text', return_value=''):
+            state = vine.Player().step(frame, object(), make_hit(begin_no_rules))
+        self.assertNotIn('click', state)
+        self.assertEqual([(n, th) for n, th in calls if n == 'vine_stage_rules'], [('vine_stage_rules', .82)])
+
+    def test_text_nfkc_none_ocr_config_and_scores_defensive_guards(self):
+        from types import SimpleNamespace as NS
+        import numpy as np
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        # NFKC 规范化全角符号、数字与空白，容忍 None/非字符串项和 ocr 返回 None
+        task = NS(ocr=lambda **kw: [None, NS(name=None), NS(name=' 当前进度：３／８\n')])
+        self.assertEqual(vine._text(frame, task, (1590, 897, 1746, 944)), '当前进度:3/8')
+        self.assertEqual(vine._text(frame, NS(ocr=lambda **kw: None), (1590, 897, 1746, 944)), '')
+        # task.ocr = None、frame = None 或非 1080p 不崩溃
+        no_ocr = NS(ocr=None, config=None)
+        self.assertEqual(vine._text(frame, no_ocr, (1590, 897, 1746, 944)), '')
+        self.assertEqual(vine._text(None, task, (1590, 897, 1746, 944)), '')
+        self.assertEqual(vine._text(np.zeros((720, 1280, 3), np.uint8), task, (1590, 897, 1746, 944)), '')
+        gray2d = np.zeros((1080, 1920), np.uint8)
+        self.assertEqual(vine._text(gray2d, task, (1590, 897, 1746, 944)), '')
+        self.assertIsNone(vine._button_count(frame, no_ocr, (570, 653, 760, 725), '弃牌', range(5)))
+        self.assertIsNone(vine._button_count(gray2d, task, (570, 653, 760, 725), '弃牌', range(5)))
+        self.assertIsNone(vine._button_count(frame, NS(ocr=lambda **kw: None), (570, 653, 760, 725), '弃牌', range(5)))
+        for bad_box in ((-10, 0, 20, 20), (1900, 0, 2000, 20), (1920, 0, 1950, 20), (100, 100, 100, 120)):
+            self.assertIsNone(vine._button_count(frame, task, bad_box, '弃牌', range(5)))
+        self.assertEqual(vine.tutorial_title(frame, no_ocr), '')
+        self.assertEqual(vine.tutorial_title(np.zeros((720, 1280, 3), np.uint8), task), '')
+        self.assertEqual(vine.tutorial_title(gray2d, task), '')
+        # config=None 时辅助函数与 Player.step 不抛 AttributeError
+        self.assertFalse(vine.skip_to_next(no_ocr))
+        self.assertFalse(vine.continue_paid(no_ocr))
+        self.assertIn('未开启', vine._multi_reason(no_ocr))
+        # 轮播页 task.ocr=None 走红蔷薇无 OCR 兼容，不崩溃
+        lit = np.full((1080, 1920, 3), 210, np.uint8)
+        marks = {'vine_title': (158, 65), 'vine_rose': (375, 391), 'vine_challenge': (1681, 940)}
+        self.assertEqual(vine.Player().step(lit, no_ocr, lambda k, *a, **kw: marks.get(k))['page'], 'challenge')
+        # record 存在且 scores=None 时不抛 TypeError
+        class DummyRecord:
+            page = None
+            def hand(self, *a): raise AssertionError('scores 为 None 时不应写入 record.hand')
+            def receipt(self, *a): raise AssertionError('scores 为 None 时不应写入 record.receipt')
+            def save(self, *a): pass
+        player = vine.Player(record=DummyRecord())
+        cards = tuple('aB qR qB 8Y 8B 6Y 5Y 2Y'.split())
+        hand_marks = {'size', 'order', 'discard', 'play_off', 'p4', 'd3'}
+        with patch.object(vine, 'read_hand', return_value=(cards, ())):
+            state = player.step(frame, no_ocr, lambda k, *a, **kw: (1, 1) if k[5:] in hand_marks else None)
+        self.assertEqual(state['page'], 'hand')
+
+    def test_normal_defeat_multi_share_exposes_only_middle_free_retry_button(self):
+        frame = type('F', (), {'shape': (1080, 1920, 3)})()
+        marks = {'vine_items': (960, 408), 'vine_failed': (961, 201), 'vine_exit': (617, 986)}
+        texts = {(850, 960, 1090, 1017): '重新挑战', (1210, 957, 1402, 1020): '领取奖励'}
+        with patch.object(vine, '_text', side_effect=lambda f, t, box: texts.get(box, '')):
+            state = vine.Player().step(frame, None, lambda k, *a, **kw: marks.get(k))
+        self.assertEqual(state['page'], 'result')
+        self.assertFalse(state['won'])
+        self.assertEqual(state['again'], (974, 988))
+        self.assertEqual(vine.free_retry(state, 0, 1), ('重新挑战', (974, 988)))
+        self.assertNotIn('click', state)
+        # 胜利页绝不走败局三按钮中间重开补认
+        del marks['vine_failed']
+        texts[(880, 175, 1048, 225)] = '竞秘成功'
+        with patch.object(vine, '_text', side_effect=lambda f, t, box: texts.get(box, '')):
+            win_state = vine.Player().step(frame, None, lambda k, *a, **kw: marks.get(k))
+        self.assertIsNone(win_state['again'])

@@ -1,15 +1,15 @@
 """用稳定剂（体力药）补精力。只认整句「消耗1稳定剂补充60精力」，选中其他补充方式（如黄色货币）时一律不确认。"""
 from dataclasses import dataclass
 import re
-from time import monotonic
+from src.daily_flow.reconnect import monotonic, recoveries
 
 from src.daily_flow.contracts import ActionPlan
-from src.daily_flow.ocr import blank_hint, read_region_words
+from src.daily_flow.idle_balance import Balance, parse_balance
+from src.daily_flow.ocr import blank_hint, region_text as _text
 
 LIMIT = '体力药上限（每次运行，0不用）'
 LIMIT_MAX = 10
 GAIN = 60           # 一瓶稳定剂补充的精力
-FULL = 240          # 补后不超过自然上限
 TITLE = '精力补充'
 SENTENCE = '消耗1稳定剂补充60精力'
 
@@ -18,16 +18,7 @@ SENTENCE = '消耗1稳定剂补充60精力'
 class Refill:
     page: str = 'unknown'   # choose 选补充方式 / amount 选数量 / obtained 已获得
     owned: int | None = None
-    energy: int | None = None
-
-
-def _text(frame, task, box):
-    return ''.join(read_region_words(frame, task, *box))
-
-
-def _energy(text):
-    m = re.fullmatch(r'(\d{1,3})/240', text)
-    return int(m[1]) if m else None
+    energy: Balance | None = None
 
 
 def read(frame, task):
@@ -36,14 +27,14 @@ def read(frame, task):
         owned = _text(frame, task, (838, 506, 940, 536))
         if (_text(frame, task, (740, 568, 1180, 612)) == SENTENCE and owned.isdigit()
                 and _text(frame, task, (1060, 738, 1204, 790)) == '确认'):
-            return Refill('choose', int(owned), _energy(_text(frame, task, (1644, 36, 1738, 86))))
+            return Refill('choose', int(owned), parse_balance(_text(frame, task, (1644, 36, 1738, 86))))
         return Refill()
     if _text(frame, task, (565, 312, 732, 362)) == TITLE:
         ratio = re.fullmatch(r'1/(\d+)', _text(frame, task, (830, 486, 892, 518)))
         if (ratio and _text(frame, task, (790, 524, 890, 556)) == '稳定剂'
                 and re.fullmatch(r'兑换次数:?1', _text(frame, task, (870, 574, 1050, 612)))
                 and _text(frame, task, (1060, 694, 1204, 746)) == '确认'):
-            return Refill('amount', int(ratio[1]), _energy(_text(frame, task, (1788, 36, 1880, 86))))
+            return Refill('amount', int(ratio[1]), parse_balance(_text(frame, task, (1788, 36, 1880, 86))))
         return Refill()
     if (_text(frame, task, (890, 208, 1030, 262)) == '已获得'
             and blank_hint(_text(frame, task, (850, 970, 1070, 1012)), '点击空白区域关闭')):
@@ -60,15 +51,22 @@ PLUS = {'prep': (1682, 61), 'scroll': (1682, 61), 'list': (1682, 61), 'difficult
 
 
 def bottles(balance, cost, runs, reserve, limit):
-    """最少用几瓶能打到 runs 场；到不了就取能多打出场次的最少瓶数，多打不出一场就不用。"""
-    def fights(n):
-        return min(runs, max(0, balance+n*GAIN-reserve) // cost)
+    return bottles_for_costs(balance, (cost,) * runs, reserve, limit)
+
+
+def bottles_for_costs(reading, costs, reserve, limit):
+    """按顺序尽量多打，返回打完这些场次所需的最少瓶数。"""
+    balance, cap = reading
+    needed = reserve
     best = 0
-    for n in range(1, limit+1):
-        if balance+n*GAIN > FULL:
+    for cost in costs:
+        needed += cost
+        if needed <= balance:
+            continue
+        count = (needed - balance + GAIN - 1) // GAIN
+        if count > limit or balance + count * GAIN > cap:
             break
-        if fights(n) > fights(best):
-            best = n
+        best = count
     return best
 
 
@@ -90,24 +88,34 @@ def before_training(task, native, journal, sample, guard, policy, used=None, cos
         task.sleep(.1)
     else:
         return
+    if view.energy_cap is None:
+        return
+    reading = Balance(view.energy, view.energy_cap)
     if costs is None:
         runs = min(policy.runs, policy.budget // policy.cost)
-        count = bottles(view.energy, policy.cost, runs, policy.reserve, limit)
+        count = bottles(reading, policy.cost, runs, policy.reserve, limit)
         if count and shared_reserve > policy.reserve:
-            count = bottles(view.energy, policy.cost, runs, shared_reserve, count)
+            count = bottles(reading, policy.cost, runs, shared_reserve, count)
     else:
-        runs = len(costs)
-        count = bottles_for_costs(view.energy, costs, policy.reserve, limit)
+        budget = policy.budget
+        runs = 0
+        for cost in costs[:policy.runs]:
+            if cost > budget:
+                break
+            budget -= cost
+            runs += 1
+        costs = costs[:runs]
+        count = bottles_for_costs(reading, costs, policy.reserve, limit)
         if count and shared_reserve > policy.reserve:
-            count = bottles_for_costs(view.energy, costs, shared_reserve, count)
+            count = bottles_for_costs(reading, costs, shared_reserve, count)
     if not count:
         return
-    from src.daily_flow.frame_gate import FrameGate
+    from src.daily_flow.frame_gate import FrameGate, read_frame
     from src.resolution import supported_size
     gate = FrameGate()
 
     def frame():
-        value = gate.accept(task.next_frame(), task.executor, client_size=native.size)
+        value = read_frame(gate, task, native, guard)
         if (value.shape[:2] != (1080, 1920) or not supported_size(native.size)
                 or task.executor.method.hwnd_window is not native.hwnd_window
                 or native.hwnd_window.hwnd != native.target):
@@ -115,7 +123,7 @@ def before_training(task, native, journal, sample, guard, policy, used=None, cos
         return value
     plan_text = '按全部可支付精力' if all_energy else f'计划 {runs} 场'
     task.info_set('体力药', f'精力 {view.energy}，{plan_text}，准备用 {count} 瓶')
-    refill(task, native, journal, frame, guard, PLUS[view.page], view.energy, count, used)
+    refill(task, native, journal, frame, guard, PLUS[view.page], reading, count, used)
 
 
 def refill(task, native, journal, frame, guard, plus, balance, count, used=None):
@@ -127,9 +135,10 @@ def refill(task, native, journal, frame, guard, plus, balance, count, used=None)
         while monotonic() < until:
             guard()
             view = read(frame(), task)
-            if view.page in pages and view == last:
+            now = view, recoveries()     # 断线前后的画面不算连续两帧
+            if view.page in pages and now == last:
                 return view
-            last = view
+            last = now
             task.sleep(.1)
         raise RuntimeError('未确认体力药页面，停止补充')
 
@@ -138,15 +147,21 @@ def refill(task, native, journal, frame, guard, plus, balance, count, used=None)
         native.click_client(name, point, guard)
         task.sleep(.3)
 
+    def can_add(current, previous):
+        return (current and current.cap == previous.cap and 0 <= current.amount - previous.amount <= 1
+                and current.amount + GAIN <= current.cap)
+
     journal.assert_clear()
     click('energy_plus', plus)
     view = wait('choose')
     for index in range(count):
-        if view.energy is None or not 0 <= view.energy-balance <= 1 or not view.owned:
+        if not view.owned or not can_add(view.energy, balance):
             raise RuntimeError(f'体力药页精力或药数对不上（应为 {balance}，读到 {view.energy}），未使用')
         before = view
         click('energy_choose', (1131, 763))
         amount = wait('amount')
+        if not can_add(amount.energy, before.energy):
+            raise RuntimeError('体力药页精力变化，未使用')
         if amount.owned != before.owned:
             raise RuntimeError('体力药数量前后不一致，未使用')
         token = journal.begin(ActionPlan('training', 'energy_potion', 'amount', 'energy_confirm',
@@ -162,7 +177,10 @@ def refill(task, native, journal, frame, guard, plus, balance, count, used=None)
                 view = wait('choose', 'obtained', timeout=max(.1, until-monotonic()))
                 if view.page == 'obtained':
                     click('energy_obtained', (960, 900))
-                elif view.owned == before.owned-1 and view.energy is not None and 0 <= view.energy-before.energy-GAIN <= 1:
+                elif view.energy and view.energy.cap != balance.cap:
+                    raise RuntimeError('用药后精力上限变化，停止补充')
+                elif (view.owned == before.owned-1 and view.energy
+                      and 0 <= view.energy.amount - before.energy.amount - GAIN <= 1):
                     break
             journal.confirm(token, f'药数 {before.owned}→{view.owned}，精力 {before.energy}→{view.energy}')
         except Exception:
@@ -173,17 +191,20 @@ def refill(task, native, journal, frame, guard, plus, balance, count, used=None)
     click('energy_close', (1449, 294))
     # 「已获得」会在关掉补充页后才弹出。等到带「+」的页面重新露出且精力读数一致才算完。
     x = plus[0]-111
-    began, seen = monotonic(), 0
+    began, previous, online = monotonic(), None, recoveries()
     while monotonic()-began < 10:
         guard()
         now = frame()
+        if online != recoveries():      # 断线前后的读数不算连续
+            previous, online = None, recoveries()
         if read(now, task).page == 'obtained':
             click('energy_obtained', (960, 900))
-            seen = 0
+            previous = None
             continue
-        energy = _energy(_text(now, task, (x, 34, x+92, 83)))
-        seen = seen+1 if energy is not None and 0 <= energy-balance <= 1 else 0
-        if seen >= 2 and monotonic()-began > 1.5:
-            return energy
+        energy = parse_balance(_text(now, task, (x, 34, x+92, 83)))
+        if (energy and energy == previous and energy.cap == balance.cap
+                and 0 <= energy.amount - balance.amount <= 1 and monotonic()-began > 1.5):
+            return energy.amount
+        previous = energy
         task.sleep(.1)
     raise RuntimeError('用药后未确认回到原页面，停止')

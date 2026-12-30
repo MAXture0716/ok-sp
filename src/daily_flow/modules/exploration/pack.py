@@ -39,6 +39,7 @@ class Pack:
     version: str | None
     grid: MapGrid
     images: dict  # {(row, col): Path}
+    map_tables: tuple = ()  # 本机导入器仅复制实际使用的两张几何表
 
 
 @contextmanager
@@ -220,7 +221,8 @@ def load_pack(root, *, expected_version=SUPPORTED_VERSION):
         if _png_size(_bytes(root, path, stem, MAX_PNG_BYTES, head=24), stem) != size:
             raise PackError('version', f'{stem} 的尺寸与配置表不符，可能来自其他版本')
         paths[cell] = path
-    return Pack(root, version, grid, paths)
+    return Pack(root, version, grid, paths,
+                (_exported(tables, 'c_maptable', '.json'), _exported(tables, sheet, '.json')))
 
 
 def load_ground(pack):

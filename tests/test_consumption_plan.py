@@ -40,6 +40,20 @@ def new_task():
 
 
 class TrainingScheduleTests(unittest.TestCase):
+    def test_goal_previews_hide_the_backup_and_keep_the_spending_plan(self):
+        for config, energy, expected in ((train_count(((T0, 30), (T1, 30))), None, '共 2 场'),
+                                         (train_all(), 95, '2 场'), (train_all(()), None, '全部消耗'),
+                                         (old_daily(**{cp.TRAIN_MODE_KEY: cp.MODE_LEGACY}), None, '180 精力')):
+            config[cp.GOAL] = True
+            plan = cp.training_plan(config, energy)
+            self.assertTrue(plan.ok, plan.error)
+            self.assertIn('按培养目标', plan.title)
+            self.assertIn(expected, plan.text)
+            self.assertNotIn(T0, plan.text)
+            self.assertNotIn(T1, plan.text)
+        self.assertFalse(cp.training_plan({**train_all((T0, T0)), cp.GOAL: True}).ok)
+        self.assertFalse(cp.training_plan({**train_count(((T0, 30),), DOUBLE), cp.GOAL: True}).ok)
+
     def test_auto_charges_prefer_double_then_single(self):
         self.assertEqual(cp.training_auto_charges(102), (60, 30))
         self.assertEqual(cp.training_auto_charges(95), (60, 30))
@@ -197,7 +211,7 @@ class DefaultsAndComplianceTests(unittest.TestCase):
         self.assertEqual(task.config_type[cp.TRAIN_MODE_KEY]['options'], list(cp.MODES))
         # 官方「自动历练」子配置原样保留：旧目标、授权仍可见可配。
         self.assertEqual(task.config_type[training_options.AUTO]['sub_configs'],
-                         {True: [tr.TARGET, tr.ALLOW]})
+                         {True: [cp.GOAL, tr.TARGET, tr.ALLOW]})
         self.assertEqual(task.config_type[cp.TRAIN_MODE_KEY]['options'][0], cp.MODE_NONE)
         self.assertTrue(task.default_config[cp.TRAIN_PREVIEW_KEY])
 
@@ -223,6 +237,9 @@ class DefaultsAndComplianceTests(unittest.TestCase):
         config = dict(new_task().default_config)
         config[training_options.AUTO] = True
         task = SimpleNamespace(config=config)
+        self.assertTrue(cp.training_plan(config).ok)
+        self.assertFalse(tr.authorized(task))
+        config[cp.GOAL] = False
         self.assertFalse(tr.authorized(task))
         self.assertFalse(cp.training_plan(config).ok)
         config[cp.TRAIN_MODE_KEY] = cp.MODE_NONE

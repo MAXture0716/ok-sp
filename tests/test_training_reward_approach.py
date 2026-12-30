@@ -182,7 +182,8 @@ class RewardApproachTrajectoryTest(unittest.TestCase):
                 self.assertSafe(r)
                 self.assertTrue(r['arrived'])        # 到达提示出现过
                 self.assertEqual(r['f'], 0)          # 但没有发送 F
-                self.assertIn('未发送', r['error'])
+                self.assertEqual(r['inputs'].count('s'), 1)     # 只往回退一次
+                self.assertIn('没停在能领取的地方', r['error'])
 
     def test_f10_stops_without_further_input(self):
         for label, r in self.mirrored('F10 紧急停止'):
@@ -227,7 +228,7 @@ class RewardApproachTrajectoryTest(unittest.TestCase):
                 S = tr.Scene
                 walk = S('reward_walk', reward_marker=(x, 330), reward_distance=3)
                 hint = S(f'reward_{side}_small', reward_marker=(1250 if side == 'right' else 670, 330))
-                script = ([walk]*3 + [hint]*2 + [S('reward_world')] + [walk]*6 + [S('reward_prompt')]*4)
+                script = ([walk]*3 + [hint]*2 + [S('reward_world')] + [walk]*6 + [S('reward_prompt')]*8)
                 traj = sim.Trajectory(f'交回后单帧丢标（{side}）', (0., 7.), script=script)
                 r = sim.run(tr, traj)
                 self.assertSafe(r)

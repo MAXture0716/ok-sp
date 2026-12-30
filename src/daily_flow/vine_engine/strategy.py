@@ -1,4 +1,4 @@
-# silverpalace-auto/strategy.py @ cb9afc49b2a3a82a46810cbf821d21b014a68244
+# silverpalace-auto/strategy.py @ cb9afc49b2a3a82a46810cbf821d21b014a68244，低位 A 移植自 7cd3ef67f7c02a5281394c2884bd3b68eac5b937
 # Copyright (c) 2026 Gloaming02 · MIT · licenses/silverpalace-auto-MIT.txt
 """Route choice and draw evaluation. No GUI or persistent writes."""
 import random
@@ -14,10 +14,28 @@ def order(card):
     return -advise.RANKS.index(card[0]), 'MRSF'.index(card[1])
 
 def unseen(cards, st):
-    """估算用的剩余牌：标准 52 种牌面去掉已见的。重复牌的来源和张数未知，不推测多出的牌；结果不会为负。"""
+    """估算用的剩余牌：默认标准四花色 52 张；支持角色牌堆规则（no_face、suits、copies）。"""
+    suits = st.get('suits') or 'MRSF'
+    copies = st.get('copies', 1)
+    if copies > 1:
+        seen = Counter(cards) + Counter(st.get('seen', []))
+        out = []
+        for r in advise.RANKS:
+            if st.get('no_face') and r in 'JQK':
+                continue
+            for s in suits:
+                card = r + s
+                left = copies - seen[card]
+                if left > 0:
+                    out.extend([card] * left)
+        return out
     known = set(cards) | set(st.get('seen', []))
     return [r+s for r in advise.RANKS if not (st.get('no_face') and r in 'JQK')
-            for s in 'MRSF' if r+s not in known]
+            for s in suits if r+s not in known]
+
+def available(pool, st):
+    """中途接手时，没见过的牌面可能多于牌堆里的牌。"""
+    return min(len(pool), st.get('pile', len(pool)))
 
 def two_play_finish(choices, st, need, preferred):
     """Find a finish with cards already in hand. Ignore all future draws."""
@@ -48,6 +66,52 @@ def two_play_finish(choices, st, need, preferred):
             if positions.isdisjoint(first['位置']):
                 return first
     return None
+
+GROWS = '双射之冠','饱和集','孤行之冠','稳定结构'
+def growth(name, play):
+    """打出这一手以后，会成长的知情者加多少，和出牌后记账的规则相同。"""
+    unused = len(play['出牌'])-len(play['计分牌'])
+    return {'双射之冠': 8*(play['牌型'] in PAIR), '饱和集': 4*(len(play['计分牌'])==5),
+            '孤行之冠': 4*unused, '稳定结构': 10*(unused==2)}[name]
+
+def finish(choices, st, need, limit=300000):
+    """牌堆空了：只用手上的牌找一条打得赢的顺序，返回第一手，打不赢返回 None。
+
+    最多四手、八到十张牌，每种顺序都按实际规则算知情者成长和最后一战。试到 limit 种还没有结果就放弃。"""
+    boosters = [k for k in st['knowers'] if k['name'] in GROWS]
+    masks = [sum(1 << (i-1) for i in c['位置']) for c in choices]
+    gains = [tuple(growth(k['name'], c) for k in boosters) for c in choices]
+    tables, lost, tried = {}, {}, 0
+
+    def table(grown, last):
+        if (grown, last) not in tables:
+            more = dict(zip(map(id, boosters), grown))
+            state = dict(st, last_play=last, plays=1 if last else 2,
+                         knowers=[dict(k, red=k.get('red',0)+more[id(k)]) if id(k) in more else k for k in st['knowers']])
+            scores = [advise.evaluate(c['出牌'], state, discards=st['disc'])['分数'] for c in choices]
+            tables[grown, last] = scores, sorted(range(len(choices)), key=lambda i: -scores[i])
+        return tables[grown, last]
+
+    def first(used, left, grown, gap):
+        nonlocal tried
+        if lost.get((used, left, grown), need+1) <= gap:
+            return None
+        scores, order = table(grown, left == 1)
+        for i in order:
+            if masks[i] & used:
+                continue
+            tried += 1
+            if scores[i] >= gap:
+                return i
+            if left == 1 or tried > limit:
+                break
+            if first(used | masks[i], left-1, tuple(map(sum, zip(grown, gains[i]))), gap-scores[i]) is not None:
+                return i
+        lost[used, left, grown] = min(gap, lost.get((used, left, grown), gap))
+        return None
+
+    hit = first(0, st['plays'], (0,)*len(boosters), need)
+    return None if hit is None else choices[hit]
 
 def plan(cards,st,need,*,choices=None):
     disc=st['disc'];plays=st['plays'];owned=names(st)
@@ -91,7 +155,8 @@ def plan(cards,st,need,*,choices=None):
 
 def draw(cards,st,goal,score):
     remaining=unseen(cards,st)
-    if len(remaining)<5:return []
+    size=min(5,available(remaining,st))
+    if not size:return []
     owned=names(st);counts=Counter(c[0] for c in cards)
     candidates=set()
     def keep(yes):
@@ -101,8 +166,7 @@ def draw(cards,st,goal,score):
     keep(lambda i,c:False)
     for suit in (['MR','SF'] if '同盟' in owned else 'MRSF'):
         if sum(c[1] in suit for c in cards)>=3:keep(lambda i,c:c[1] in suit)
-    for r in range(9):
-        runs=advise.RANKS[r:r+5]
+    for runs in ('A2345', *(advise.RANKS[r:r+5] for r in range(9))):
         if len(set(c[0] for c in cards)&set(runs))>=4:
             keep(lambda i,c:c[0] in runs and c[0] not in [p[0] for p in cards[:i]])
     # Preserve a made scoring core while replacing only the kickers.
@@ -112,7 +176,7 @@ def draw(cards,st,goal,score):
             if count==3:
                 keep(lambda i,c:c[0]==rank)
     rng=random.Random(''.join(cards)+str(st['disc']))
-    samples=[rng.sample(remaining,5) for _ in range(16)]
+    samples=[rng.sample(remaining,size) for _ in range(16)]
     # Scope the cache to a decision: the score depends on the exact state
     # and left-to-right order. No approximation of the scores below the cap.
     @lru_cache(maxsize=32768)

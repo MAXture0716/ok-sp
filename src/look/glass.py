@@ -8,24 +8,24 @@ SETS = (('纯黑', PLAIN, True), ('纯白', PLAIN, False), ('夜色渐变', BLEN
 
 # 渐变从上到下的颜色，和四团柔光 (横, 竖, 宽, 高, 颜色, 强度)，按 1200×800 的窗口写
 SKY = {
-    True: ([(0, '#050916'), (.30, '#0a1731'), (.56, '#12294e'), (.80, '#22436b'), (1, '#3f668f')],
+    True: ([(0, '#050916'), (.30, '#0a1731'), (.56, '#12294e'), (.80, '#1f3e65'), (1, '#33577f')],
            [(960, 60, 450, 330, '#b9ccf4', .26), (70, 440, 400, 420, '#17809a', .24),
-            (1080, 860, 560, 240, '#f3d2ac', .24), (560, 640, 440, 270, '#3f5fb4', .20)]),
+            (1080, 860, 560, 240, '#f3d2ac', .15), (560, 640, 440, 270, '#3f5fb4', .20)]),
     False: ([(0, '#8db8ec'), (.30, '#b0cef3'), (.56, '#d3e2f6'), (.80, '#eef0f1'), (1, '#fbeedd')],
             [(960, 60, 470, 330, '#fffdf4', .90), (70, 440, 440, 430, '#7fb4ee', .45),
              (1000, 840, 620, 330, '#ffd3a0', .55), (520, 620, 430, 280, '#c3d4f8', .40)])}
 FLAT = {True: '#000000', False: '#ffffff'}
 
-# body 玻璃本身的颜色，tint 有多浓，lift 把背后提亮多少，lamp/lit 勾上时的亮光，
+# body 玻璃本身的颜色，tint 有多浓，lift 把背后提亮多少，lamp 顶上的微亮，glow/lit 勾上时的亮光，
 # rim 边光颜色，edge 左上、右下、顶上、一圈各有多亮，shade 影子的颜色
 LOOK = {
-    (PLAIN, True): dict(body=(.150, .160, .195), tint=2.2, lift=0, lamp=(1, .965, .91), lit=.17, rim=(1, .985, .955),
+    (PLAIN, True): dict(body=(.150, .160, .195), tint=2.2, lift=0, lamp=(1, .965, .91), glow=(.60, .70, 1), lit=.20, rim=(1, .985, .955),
                         edge=(.52, .30, .045, .085), shade=(0, 0, 0), dark=1, gold=(.93, .68, .34)),
-    (PLAIN, False): dict(body=(.905, .920, .955), tint=2.3, lift=0, lamp=(1, 1, 1), lit=.88, rim=(.74, .785, .885),
+    (PLAIN, False): dict(body=(.905, .920, .955), tint=2.3, lift=0, lamp=(1, 1, 1), glow=(1, 1, 1), lit=.88, rim=(.74, .785, .885),
                          edge=(.16, .62, .30, .40), shade=(.25, .30, .50), dark=.40, gold=(.36, .42, .86)),
-    (BLEND, True): dict(body=(.075, .095, .19), tint=1, lift=.055, lamp=(1, .965, .91), lit=.25, rim=(1, .985, .955),
+    (BLEND, True): dict(body=(.075, .095, .19), tint=1, lift=.055, lamp=(1, .965, .91), glow=(.56, .71, 1), lit=.20, rim=(1, .985, .955),
                         edge=(.80, .56, .105, .080), shade=(.004, .008, .03), dark=1, gold=(.93, .68, .34)),
-    (BLEND, False): dict(body=(.985, .99, 1), tint=.62, lift=0, lamp=(1, 1, 1), lit=.38, rim=(1, 1, 1),
+    (BLEND, False): dict(body=(.985, .99, 1), tint=.62, lift=0, lamp=(1, 1, 1), glow=(1, 1, 1), lit=.38, rim=(1, 1, 1),
                          edge=(1, .95, .26, .30), shade=(.26, .29, .56), dark=.50, gold=(.36, .42, .86))}
 # 圆角、边有多厚、多浓、影子多深
 KIND = dict(panel=(30, 22, .34, .46), tile=(24, 16, .26, .34), card=(26, 17, .28, .34), pill=(22, 12, .26, .26),
@@ -154,6 +154,7 @@ def _plate(w, h, r, kind, up, dpr, name, night):
         top[...] = np.asarray(alpha * 255 + n(.5), n).astype(np.uint8)
         for plane, c in zip(planes[2::-1], colors):
             np.add(speck, c * 255, out=some)
+            np.minimum(some, 255, out=some)     # 纯白加上最大的噪点会进到 256，取整绕回 0，白边上冒出黑点
             np.copyto(plane[at], some, casting='unsafe')
             np.minimum(plane[at], top, out=plane[at])
 
@@ -237,7 +238,7 @@ def _whole(w, h, r, kind, dpr, name, night, lit):
         if lit:
             p.setRenderHint(QPainter.Antialiasing)
             p.setPen(Qt.NoPen)
-            p.setBrush(color(this['lamp'], this['lit']))
+            p.setBrush(color(this['glow'], this['lit']))
             size = whole.deviceIndependentSize()
             p.drawPath(shape(QRectF(m, m, size.width() - 2 * m, size.height() - 2 * m), r))
         p.drawPixmap(QPointF(0, 0), rim)
@@ -284,8 +285,9 @@ def _nine(p, pixmap, rect, side, skip=0):
             if exact and i == j == 1 and a * b > 60000:
                 p.drawTiledPixmap(QRectF(tx[1], ty[1], a, b), _band(pixmap, side, b))
             elif a > .01 and b > .01:
-                fx = cx if i != 1 else sx[2] - sx[1]
-                fy = cy if j != 1 else sy[2] - sy[1]
+                # 两头半圆的胶囊中间没有可拉伸的一格。高是奇数个像素时借旁边一行，不然会空出一条细线
+                fx = cx if i != 1 else max(1 / d, sx[2] - sx[1])
+                fy = cy if j != 1 else max(1 / d, sy[2] - sy[1])
                 ox = sx[i] if i != 2 else w - fx
                 oy = sy[j] if j != 2 else h - fy
                 p.drawPixmap(QRectF(tx[i], ty[j], a, b), pixmap, QRectF(ox * d, oy * d, fx * d, fy * d))
@@ -344,12 +346,12 @@ def plate(p, rect, kind, dpr, *, lit=0., at=None, spread=1., up=0., go=None, nea
             reach = hypot(rect.width() / 2 + abs(cx), rect.height() / 2 + abs(cy)) + 2
             p.setPen(Qt.NoPen)
             if spread >= 1:
-                p.setBrush(color(this['lamp'], this['lit'] * lit))
+                p.setBrush(color(this['glow'], this['lit'] * lit))
             else:
                 edge = (reach + 54) * spread
                 glow = QRadialGradient(center, max(edge, .1))
-                glow.setColorAt(max(0., (edge - 54) / max(edge, .1)), color(this['lamp'], this['lit'] * lit))
-                glow.setColorAt(1, color(this['lamp'], 0))
+                glow.setColorAt(max(0., (edge - 54) / max(edge, .1)), color(this['glow'], this['lit'] * lit))
+                glow.setColorAt(1, color(this['glow'], 0))
                 p.setBrush(glow)
             p.drawPath(path)
         if go:

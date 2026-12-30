@@ -32,7 +32,9 @@ class Person:
 @lru_cache(maxsize=1)
 def _model():
     import openvino
-    net = openvino.Core().compile_model(str(MODEL), 'CPU', {'INFERENCE_NUM_THREADS': THREADS, 'PERFORMANCE_HINT': 'LATENCY'})
+    # 不指定精度时，支持 bf16 的处理器会改用 bf16。至强 8573C 上这条路会非法指令，整个程序退出。
+    net = openvino.Core().compile_model(str(MODEL), 'CPU', {
+        'INFERENCE_NUM_THREADS': THREADS, 'PERFORMANCE_HINT': 'LATENCY', 'INFERENCE_PRECISION_HINT': 'f32'})
     cells = []
     for stride in (8, 16, 32):
         count = SIDE//stride

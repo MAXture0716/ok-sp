@@ -12,11 +12,12 @@ from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import vine, vine_resume, vine_sale, vine_shop
 from src.daily_flow.modules.vine_plan import CLASSIC_POLICY
+from src.daily_flow.window_retry import WindowTemporarilyBlocked
 from tests import test_vine_shop_newgame as shops
 from tests.test_stop_outcome import RunCase
 from tests.test_vine_recog import _frame, _hit
 from tests.test_vine_redeal import Scene
-from tests.test_vine_receipt import H0, PLAY1, Table, select
+from tests.test_vine_receipt import DISCARD_KEY, H0, H1, PLAY1, Table, select
 
 
 class EntryTests(RunCase):
@@ -70,6 +71,44 @@ class PointerTests(unittest.TestCase):
         inputs, result = self.table(False)
         self.assertFalse(inputs)
         self.assertIn('第 4 张', result)
+
+    def after_discard(self, readable):
+        """弃牌后新手牌先认出两帧，随后鼠标下面的「弃牌」变亮、字看不清。readable(移开几次) 为真时恢复。"""
+        moves = []
+
+        def bright(t):
+            if t.discards == 3 and t.phase == 'hand' and t.hand_frame > 2 and not t.raised and not readable(len(moves)):
+                scene = t.hand_scene()
+                scene.marks = {k: v for k, v in scene.marks.items() if k not in ('discard', 'd3')}
+                return scene
+
+        def centre(units, guard):
+            guard()
+            moves.append((units, t.clock.now, list(t.inputs)))
+            if len(moves) == 1 and self.blocked:
+                raise WindowTemporarilyBlocked('点击位置被遮挡')
+
+        t = Table([H0, H1], {H0: ('discard', (0, 1, 2), '散证', 0), H1: PLAY1}, fault=bright, max_inputs=5)
+        t.native.center_cursor = centre
+        result = t.run()
+        return t, moves, result
+
+    blocked = False
+
+    def test_moves_off_the_button_once_after_a_discard(self):
+        for self.blocked in (False, True):
+            with self.subTest(blocked=self.blocked):
+                t, moves, _ = self.after_discard(lambda n: n)
+                sent = [select(0), select(1), select(2), DISCARD_KEY]
+                self.assertEqual(t.inputs, sent + [select(0)])
+                self.assertEqual([(m[0], m[2]) for m in moves], [(0, sent)])
+                self.assertLess(t.clock.now - moves[0][1], 2)
+
+    def test_button_still_unreadable_after_moving_waits_as_before(self):
+        t, moves, result = self.after_discard(lambda n: False)
+        self.assertEqual(t.inputs, [select(0), select(1), select(2), DISCARD_KEY])
+        self.assertEqual(len(moves), 1)
+        self.assertIn('当前选牌失败', result)
 
 
 CARDS = tuple('8B 8R 8Y 2G 2R 4B 5B 7R'.split())
@@ -148,6 +187,24 @@ class ResumeTests(unittest.TestCase):
         p.after_click(dict(page='round_win'))
         return p
 
+    def test_unscored_growth_across_three_plays_and_restart(self):
+        p = self.start()
+        s = p.strategy
+        s.knowers[:2] = [dict(id='named', name='孤行之冠', red=10), dict(id='named', name='稳定结构')]
+        hand = dict(cards=CARDS, choice=(0, 1, 3, 5), plays=4, discards=3, action='discard')
+        s.receipt(hand, LEVELS)
+        self.assertEqual([k.get('red', 0) for k in s.knowers[:2]], [10, 0])
+        # 三次都是一对 8，依次带两张、一张、两张不计分牌。孤行原有狡猾加成。
+        for plays, choice, expected in ((4, (0, 1, 3, 5), [18, 10]), (3, (0, 1, 5), [22, 10]),
+                                        (2, (0, 1, 5, 6), [30, 20])):
+            s.receipt(dict(hand, action='play', choice=choice, plays=plays), LEVELS)
+            self.assertEqual([k.get('red', 0) for k in s.knowers[:2]], expected)
+        self.plays, self.score = 1, 5500
+        p.record.receipt(s, self.plays, self.discards, self.score)
+        other = self.player()
+        self.hand(other, NEXT)
+        self.assertEqual(other.strategy.knowers, s.knowers)
+
     def test_verified_play_and_discard_resume_before_next_decision(self):
         for action in ('play', 'discard'):
             with self.subTest(action=action):
@@ -203,7 +260,7 @@ class ResumeTests(unittest.TestCase):
         self.shop(other)
         self.assertEqual(other.strategy.knowers, p.strategy.knowers)
 
-    def test_stop_after_purchase_before_leaving_shop(self):
+    def test_stop_after_purchase_with_no_banner_before_leaving_shop(self):
         self.money = '10'
         self.shop(self.won())
         game = shops.Game(ActionJournal(self.path.with_name('pending.json')), ['shop'], shops=['ok'])
@@ -214,8 +271,7 @@ class ResumeTests(unittest.TestCase):
                 raise shops.Interrupted
 
         game.task.info_set = stop
-        with patch.object(vine_shop, '_buy_one', new=lambda *a: (True, {'同族': (80, 12)})), \
-                self.assertRaises(shops.Interrupted):
+        with self.assertRaises(shops.Interrupted):
             game.run()
         self.money = '7'
         p = self.player()

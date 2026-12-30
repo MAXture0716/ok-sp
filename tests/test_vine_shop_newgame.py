@@ -20,7 +20,7 @@ from src.daily_flow.journal import ActionJournal, PendingOperationError
 from src.daily_flow.modules import vine, vine_progress, vine_reward, vine_roles, vine_shop, vine_skip
 from tests.test_vine_redeal import AFTER, H0, SCORE_BOX, Features, Scene
 
-ROLE_RULES, ROLE_STATUS, STAGE_RULES = (240, 427, 611, 514), (1500, 972, 1840, 1016), (455, 900, 817, 978)
+ROLE_RULES, ROLE_STATUS, STAGE_RULES = vine.CAROUSEL_RULE_BOX, (1500, 972, 1840, 1016), vine.STAGE_RULE_BOX
 STAGE_EFFECT, WIN_TITLE = (1464, 255, 1565, 285), (880, 175, 1048, 225)
 STAGE = {'stage_title': .9, 'stage_rose': .9, 'stage_rules': .9}
 SHOP = {'shop': .9, 'refresh': .9, 'next': .9, 'shop_ledger': .95}
@@ -258,6 +258,19 @@ class NewGameCase(unittest.TestCase):
 
 
 class EntryPathTests(NewGameCase):
+    def test_grey_refresh_still_buys_and_enters_the_next_round(self):
+        game = Game(self.journal, ['shop', 'round'], shops=['ok'])
+
+        def ocr(frame, **kwargs):
+            return [NS(name='12'), NS(name='更换')] if frame.shape[:2] == (92, 374) else []
+
+        game.task.ocr = ocr
+        with patch.dict(SHOP, refresh=.723):
+            self.assertIn('确认提示', game.run())
+        self.assertEqual(game.inputs, [('shop', 'vine_upgrade'), ('shop', 'activity_shop'),
+                                       ('round', 'activity_round')])
+        self.assertFalse(self.path.exists())
+
     def test_role_page_start_archives_then_shops(self):
         record = self.leave_record()
         self.assert_archived(self.play(['challenge', 'stage', *GAME], shops=['ok']), record)

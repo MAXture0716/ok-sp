@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QLineEdit, QSizePol
 import shiboken6
 
 from ok.ui.qt.kit import theme
+from ok.ui.qt.kit.labels import Label
 from src.look import glass
 from src.look.icons import icon
 from src.look.motion import LEAD, LIGHT, OUT, PAGE, POP, TRAIL, Spring, animations, clock, cut, mix
@@ -24,10 +25,14 @@ TIGHT, SWITCH, MENU, GONE = (.24, .9), (.32, .74), (.32, .78), (.18, 1.)
 
 # ---- 画的时候共用的几样 ----
 
+TEXT = ('Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC')
+TITLE = ('Noto Serif SC', 'Source Han Serif SC', 'Microsoft YaHei UI')
+
+
 @lru_cache(maxsize=64)
-def font(px, weight=400):
+def font(px, weight=400, title=False):
     made = QFont()
-    made.setFamilies(['Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC'])
+    made.setFamilies(TITLE if title else TEXT)
     screen = QGuiApplication.primaryScreen()
     made.setPointSizeF(px * 72 / (screen.logicalDotsPerInch() if screen else 96))
     made.setWeight(QFont.Weight(weight))
@@ -222,32 +227,48 @@ def squeeze(p, rect, held, amount=.03):
 class Roll:
     """换字：新的滑进来，旧的滑出去。"""
 
-    def __init__(self, host, text='', feel=PAGE):
-        self.text, self.old, self.way = text, '', 1
-        self.s = Spring(1, feel, heard=[host.update])
+    def __init__(self, host, text='', feel=PAGE, *, shift=12, eps=.001):
+        self.text, self.old, self.way, self.shift = text, '', 1, shift
+        self.s = Spring(1, feel, eps, heard=[host if callable(host) else host.update])
 
-    def put(self, text, way=1, animate=True):
+    @property
+    def now(self):
+        return self.text
+
+    @property
+    def move(self):
+        return self.s
+
+    def put(self, text, way=1, animate=True, *, start=0):
         if text == self.text:
             return False
-        self.old, self.text, self.way = self.text, text, way
-        self.s.jump(0 if animate else 1)
+        self.old, self.text, self.way = '' if not animate else self.text, text, way
+        self.s.jump(1 if not animate else start)
         if animate:
             self.s.aim(1)
         return True
 
-    def draw(self, p, rect, flags, color, far=12):
+    def draw(self, p, rect, flags, color, far=None, *, face=None, elide=False):
+        if face is not None:
+            p.setFont(face)
         p.setPen(color)
-        x = self.s.x
-        if x == 1 and not self.s.v:
-            p.drawText(rect, int(flags) | Qt.TextSingleLine, self.text)
+        flags = int(flags) | Qt.TextSingleLine
+        far = self.shift if far is None else far
+        show = (lambda t: QFontMetricsF(face if face is not None else p.font()).elidedText(t, Qt.ElideRight, rect.width() + 1)) if elide else (lambda t: t)
+        x = cut(self.s.x) if elide else self.s.x
+        if (x >= 1) if elide else (x == 1 and not self.s.v):
+            if self.text:
+                p.drawText(rect, flags, show(self.text))
             return
         fade = p.opacity()
         p.save()
-        p.setClipRect(rect.adjusted(-2, 0, 2, 0), Qt.IntersectClip)
-        for text, move, strength in ((self.old, -x * self.way * far, 1 - x * 2), (self.text, (1 - x) * self.way * far, x * 1.4 - .2)):
+        p.setClipRect(rect.adjusted(-2, -2 if elide else 0, 2, 2 if elide else 0), Qt.IntersectClip)
+        lead = .4 if elide else .2
+        for text, move, strength in ((self.old, -x * self.way * far, 1 - x * 2),
+                                     (self.text, (1 - x) * self.way * far, x * 1.4 - lead)):
             if text and strength > .003:
                 p.setOpacity(fade * cut(strength))
-                p.drawText(rect.translated(0, move), int(flags) | Qt.TextSingleLine, text)
+                p.drawText(rect.translated(0, move), flags, show(text))
         p.restore()
 
 
@@ -280,6 +301,14 @@ class Drawn:
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(tone('track_on'), 2))
             p.drawRoundedRect(QRectF(rect).adjusted(1, 1, -1, -1), r - 1, r - 1)
+
+
+def ramp(brush, start=Qt.transparent, end=Qt.black):
+    """淡出用的渐变：两头慢、中间快，看不出从哪开始、到哪结束。"""
+    first, last = QColor(start), QColor(end)
+    for at in (0, .15, .3, .45, .6, .75, .9, 1):
+        brush.setColorAt(at, blend(first, last, at * at * (3 - 2 * at)))
+    return brush
 
 
 class Cast(Drawn):
@@ -357,11 +386,11 @@ class Cast(Drawn):
 # ---- 按钮 ----
 
 class Pill(Cast, QAbstractButton):
-    """按钮。go 主按钮，stop 停止，round 圆玻璃，glass 玻璃胶囊，soft 小按钮。"""
+    """按钮。go 主按钮，stop 停止，round 圆玻璃，glass 玻璃胶囊，back 和主按钮一样大的玻璃返回键，soft 小按钮。"""
 
-    TALL = dict(go=44, stop=44, round=44, glass=36, soft=28)
-    ICON = dict(go=14, stop=14, round=20, glass=12, soft=12)
-    TEXT = dict(go=(14.5, 600), stop=(14.5, 600), round=(13, 400), glass=(13, 400), soft=(12.5, 400))
+    TALL = dict(go=44, stop=44, round=44, glass=36, back=44, soft=28)
+    ICON = dict(go=14, stop=14, round=20, glass=12, back=14, soft=12)
+    TEXT = dict(go=(14.5, 600), stop=(14.5, 600), round=(13, 400), glass=(13, 400), back=(14.5, 600), soft=(12.5, 400))
 
     def __init__(self, kind, text='', symbol=None, parent=None, least=96):
         """least 是主按钮最窄多宽：会换字的给足，换字时就不会忽宽忽窄。"""
@@ -404,11 +433,11 @@ class Pill(Cast, QAbstractButton):
             return size
         w = wide(text, *self.TEXT[self.kind]) if text else 0
         mark = self.ICON[self.kind] if self.symbol else 0
-        if self.kind in ('go', 'stop'):
+        if self.kind in ('go', 'stop', 'back'):
             return max(self.least, ceil(19 + mark + (9 if mark else 0) + w + 24))
         if self.kind == 'glass':
             return ceil((11 + mark + 5 if mark else 15) + w + 15)
-        return ceil(12 + (mark + 6 if mark else 0) + w + 12)
+        return ceil(12 + mark + (6 if mark and text else 0) + w + 12)
 
     def _fit(self):
         """大小跟着字走；放它的那一层另外给了大小时照给的来。"""
@@ -469,7 +498,7 @@ class Pill(Cast, QAbstractButton):
             if not self.isEnabled():
                 p.setOpacity(self.shade * .4)
             path = glass.shape(rect, r)
-            if kind in ('round', 'glass'):
+            if kind in ('round', 'glass', 'back'):
                 p.setClipPath(path)
             squeeze(p, rect, self.held)
             over = cut(self.over.x)
@@ -514,7 +543,8 @@ class Pill(Cast, QAbstractButton):
         if self.kind == 'round':
             x = rect.center().x()
         else:
-            mark = size + dict(go=9, stop=9, glass=5, soft=6)[self.kind] if self.symbol else 0
+            gap = dict(go=9, stop=9, glass=5, back=9, soft=6)[self.kind] if text else 0
+            mark = size + gap if self.symbol else 0
             left, tail = (rect.width() - w - mark) / 2, self.symbol == 'next'    # 「下一步」的箭头放在字后面
             x = rect.width() - left - size / 2 if tail else left + size / 2
             p.setFont(font(px, weight))
@@ -546,10 +576,11 @@ def draw_switch(p, x, y, k, held=0.):
 
 
 class Toggle(Drawn, QAbstractButton):
-    def __init__(self, on=False, parent=None):
+    def __init__(self, on=False, parent=None, size=1.):
         super().__init__(parent)
         self.setCheckable(True)
-        self.setFixedSize(42, 25)
+        self.size_ = size
+        self.setFixedSize(ceil(42 * size), ceil(25 * size))
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.TabFocus)
         self.k, self.held = Spring(on, SWITCH, heard=[self.update]), press(self)
@@ -583,7 +614,7 @@ class Toggle(Drawn, QAbstractButton):
     def mouseMoveEvent(self, event):
         if self.grip and (self.grip[2] or abs(event.position().x() - self.grip[0]) > 4):
             self.grip[2] = True
-            self.k.jump(cut(self.grip[1] + (event.position().x() - self.grip[0]) / 17))
+            self.k.jump(cut(self.grip[1] + (event.position().x() - self.grip[0]) / 17 / self.size_))
             return
         super().mouseMoveEvent(event)
 
@@ -602,8 +633,9 @@ class Toggle(Drawn, QAbstractButton):
 
     def paintEvent(self, event):
         with self.start() as p:
+            p.scale(self.size_, self.size_)
             draw_switch(p, 0, 0, cut(self.k.x, -.06, 1.06), cut(self.held.x))
-            self.ring(p, self.rect(), 12.5)
+            self.ring(p, QRectF(0, 0, 42, 25), 12.5)
 
 
 # ---- 分段 ----
@@ -616,7 +648,7 @@ class Segments(Cast, QWidget):
         super().__init__(parent)
         self.tab = height == 42
         self.high, self.fixed, self.current = height, width, current
-        self.px = 13.5 if self.tab else 12.5
+        self.px = 13.5 if self.tab else 14 if height == 40 else 12.5
         self.pad = 5 if self.tab else 3
         self.a, self.b = (Spring(0, TRAIL, .05, heard=[self.update]) for _ in 'ab')
         self.w = Spring(0, PAGE, .05, heard=[self._fit])
@@ -758,7 +790,7 @@ class Stepper(Drawn, QWidget):
         self.text = Roll(self, say(value))
         self.w = Spring(0, PAGE, .05, heard=[self._fit])
         self.dims = [Spring(1, LIGHT, heard=[self.update]) for _ in 'ab']
-        self.ink, self.over, self.held, self.turns, self.edit = ripple(self), 0, 0, 0, None
+        self.ink, self.over, self.held, self.turns, self.which, self.edit = ripple(self), 0, 0, 0, 0, None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.TabFocus)
         self.w.jump(self._need())
@@ -800,11 +832,12 @@ class Stepper(Drawn, QWidget):
     def _side(self, x):
         return -1 if x < self.knob[0] + 3 else 1 if x > self.width() - self.knob[0] - 3 else 0
 
-    def _keep(self, mark):
-        if self.held and self.turns == mark and self.isVisible():
+    def _keep(self, mark, which):
+        """一直按着就连着加。which 是第几次按下，上一次留下的不算到这一次头上。"""
+        if self.held and self.which == which and self.turns == mark and self.isVisible():
             self.turns += 1
             self.turn(self.held, 5 if self.turns > 14 else 1)
-            clock.after(.075, lambda: self._keep(mark + 1))
+            clock.after(.075, lambda: self._keep(mark + 1, which))
 
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
@@ -812,11 +845,12 @@ class Stepper(Drawn, QWidget):
         side = self._side(event.position().x())
         if not side:
             return self._type()
-        self.held, self.turns = side, 0
+        self.held, self.turns, self.which = side, 0, self.which + 1
+        which = self.which
         x = self.knob[0] / 2 + 3 if side < 0 else self.width() - self.knob[0] / 2 - 3
         self.ink.start(event.position(), QRectF(x - 16, 3, 32, self.high - 6))
         self.turn(side)
-        clock.after(.42, lambda: self._keep(0))
+        clock.after(.42, lambda: self._keep(0, which))
 
     mouseDoubleClickEvent = mousePressEvent
 
@@ -936,7 +970,7 @@ def behind(win, rect, cover=None):
 class Menu(QWidget):
     """从按钮旁边长出来的小菜单，画在主窗口里面。items 是文字，或 (文字, 画图标的函数)。picked 收到第几项。"""
 
-    PAD, ROW, ROUND, EDGE = 6, 38, 22, 56
+    PAD, ROW, ROUND, EDGE, WIDE = 6, 38, 22, 56, 150
 
     def __init__(self, anchor, items, current=-1, picked=None, side=False):
         super().__init__(anchor.window())
@@ -957,7 +991,7 @@ class Menu(QWidget):
         win = self.window() if self.parentWidget() is None else self.parentWidget()
         mark = 34 if any(draw for _, draw in self.items) else 0
         self.mark = mark
-        w = max(150, ceil(max(wide(text, 13.5) for text, _ in self.items)) + mark + 14 + 12 + 18 + 15 + 2 * self.PAD)
+        w = max(self.WIDE, ceil(max(wide(text, 13.5) for text, _ in self.items)) + mark + 14 + 12 + 18 + 15 + 2 * self.PAD)
         h = len(self.items) * self.ROW + 2 * self.PAD
         spot = QRect(self.anchor.mapTo(win, QPoint()), self.anchor.size())
         room = win.height() - 24
@@ -1238,9 +1272,11 @@ class Chips(Drawn, QWidget):
     """可以选几个的一排小块。放不下就换行。"""
     changed = Signal(object)
 
-    def __init__(self, options, chosen=(), parent=None, height=34):
+    def __init__(self, options, chosen=(), parent=None, height=34, mark=False):
+        """mark 是大一号的样子，前面带一个勾。"""
         super().__init__(parent)
-        self.options, self.high = [str(o) for o in options], height
+        self.options, self.high, self.mark = [str(o) for o in options], height, 24 if mark else 0
+        self.face = (14, 600) if mark else (13, 400)
         self.on = {o: Spring(o in (chosen or ()), POP, heard=[self.update]) for o in self.options}
         self.spots, self.over, self.down, self.ink = [], -1, -1, ripple(self)
         self.setMouseTracking(True)
@@ -1258,12 +1294,16 @@ class Chips(Drawn, QWidget):
     def _flow(self, width):
         spots, x, y = [], 0, 0
         for o in self.options:
-            w = min(width, ceil(wide(o, 13)) + 28)
+            w = min(width, ceil(wide(o, *self.face)) + 28 + self.mark)
             if x and x + w > width:
                 x, y = 0, y + self.high + 8
             spots.append(QRectF(x, y, w, self.high))
-            x += w + 8
+            x += w + (10 if self.mark else 8)
         return spots
+
+    def sizeHint(self):
+        spots = self._flow(9999)
+        return QSize(round(spots[-1].right()) if spots else 0, self.high)
 
     def heightForWidth(self, width):
         spots = self._flow(width)
@@ -1333,9 +1373,14 @@ class Chips(Drawn, QWidget):
                     p.setOpacity(fade)
                 if self.ink.drops and self.ink.drops[-1][4] == spot:
                     self.ink.draw(p, glass.shape(spot, r), tone('text'), .12)
-                p.setFont(font(13))
+                if self.mark:
+                    center = QPointF(spot.left() + 22, spot.center().y())
+                    solid(p, QRectF(center.x() - 9, center.y() - 9, 18, 18), 9, blend(tone('tile'), tone('track_on'), k))
+                    if k > .05:
+                        symbol(p, 'tick', tone('on_go'), 11, center.x(), center.y(), self.devicePixelRatioF(), scale=cut(k, 0, 1.2))
+                p.setFont(font(*self.face))
                 p.setPen(blend(tone('text_secondary'), tone('ink'), k))
-                p.drawText(spot, CENTER, short(option, 13, 400, spot.width() - 20))
+                p.drawText(spot.adjusted(self.mark * 1.1, 0, 0, 0), CENTER, short(option, *self.face, spot.width() - 20 - self.mark))
                 if self.hasFocus() and i == self.at:
                     self.ring(p, spot, r)
 
@@ -1392,6 +1437,27 @@ def number(key, value, spec, default):
         return text + unit
 
     return low, high, step, say
+
+
+class ListSummary(Label):
+    """保留完整名单，窗口变宽或重新选人时从原文计算省略位置。"""
+
+    def __init__(self, text):
+        super().__init__(text, 'secondary')
+        self.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def setText(self, text):
+        self.full = text
+        self.setToolTip(text)
+        self._fit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self):
+        super().setText(self.fontMetrics().elidedText(self.full, Qt.ElideRight, self.contentsRect().width()))
 
 
 class Field(QWidget):
@@ -1458,13 +1524,20 @@ class Field(QWidget):
             control = Stepper(value if isinstance(value, (int, float)) else default, low, top, step, say, height=high)
             control.changed.connect(self._write)
             return control
-        from ok.ui.qt.tasks.config_editors import config_editor
+        from ok.ui.qt.tasks.config_editors import ListEditor, config_editor
         self.editor = editor = config_editor(task.config_type, task.config_description, config, key, value, task)
         editor.setParent(self)
         editor.hide()
         editor.value_changed.connect(lambda _: self.changed.emit(self.key))
         control = editor.control
         editor._control_box.removeWidget(control)
+        if isinstance(editor, ListEditor):
+            old = editor.list_label
+            editor.list_label = ListSummary(old.text())
+            control.layout().replaceWidget(old, editor.list_label)
+            old.hide()
+            old.deleteLater()
+            editor.modify_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         return control
 
     def _write(self, value):
@@ -1531,6 +1604,9 @@ class Field(QWidget):
     def _editor_width(self, width):
         """框架自带的那几种：输入框给够宽，其余按内容，别把左边的字挤没了。"""
         most = min(360, width * .52) if self.kind == 'card' else min(180, width * .60)
+        if isinstance(getattr(self.editor, 'list_label', None), ListSummary):
+            self.control.setFixedWidth(round(most))
+            return
         typed = isinstance(self.control, QLineEdit) or self.control.findChild(QLineEdit) is not None
         self.control.setFixedWidth(round(min(most, 260 if typed else max(90, self.control.sizeHint().width()))))
 

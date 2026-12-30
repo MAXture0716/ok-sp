@@ -154,7 +154,7 @@ class InlineTrainingPlanEditorTests(_TaskCase):
         form.config_widget_by_key[AUTO].switch_button.setChecked(True)
         self.app.processEvents()
         self.assertEqual(_shown(form),
-                         [AUTO, '历练目标', '日常筹备', ALLOW, '高级设置'])
+                         [AUTO, cp.GOAL, cp.ONLY, '历练目标', '日常筹备', ALLOW, '高级设置'])
         form.config_widget_by_key['高级设置'].switch_button.setChecked(True)
         self.app.processEvents()
         shown = _shown(form)
@@ -166,6 +166,30 @@ class InlineTrainingPlanEditorTests(_TaskCase):
         self.assertEqual(editor.mode, cp.MODE_ALL)
         self.assertEqual(editor.rows, [])
         self.assertEqual(task.config[cp.TRAIN_MODE_KEY], cp.MODE_ALL)
+
+    def test_goal_updates_inline_preview_without_erasing_manual_selection(self):
+        task, form, editor = self.editor(mode=cp.MODE_ALL)
+        editor.add_row()
+        original = task.config[cp.TRAIN_ALL_PLAN_KEY]
+        switch = form.config_widget_by_key[cp.GOAL].switch_button
+        for on in (False, True):
+            switch.setChecked(on)
+            self.app.processEvents()
+            self.assertEqual('按培养目标' in editor.summary.text(), on)
+            self.assertEqual(task.config[cp.TRAIN_ALL_PLAN_KEY], original)
+            self.assertIs(task.config[ALLOW], False)
+
+    def test_old_settings_keep_their_dungeon_until_goal_is_enabled(self):
+        task, form = self.make_form(_old_saved())
+        self.assertIs(task.config[cp.GOAL], False)
+        self.assertNotIn(cp.ONLY, _shown(form))
+        self.assertNotIn('按培养目标', tr.estimate(task.config, daily=True).text())
+        form.config_widget_by_key[cp.GOAL].switch_button.setChecked(True)
+        self.app.processEvents()
+        self.assertIn(cp.ONLY, _shown(form))
+        self.assertIs(task.config[cp.ONLY], True)
+        self.assertEqual(task.config['日常筹备'], '实战锻炼')
+        self.assertIn('按培养目标', tr.estimate(task.config, daily=True).text())
 
     def test_editor_values_persist_in_hidden_plan_keys(self):
         task, form, editor = self.editor(mode=cp.MODE_COUNT)
@@ -211,7 +235,7 @@ class InlineTrainingPlanEditorTests(_TaskCase):
         self.assertEqual([item['target'] for item in saved], [TARGET1])
 
     def test_all_mode_rows_have_no_energy_and_cover_every_target(self):
-        task, form, editor = self.editor(mode=cp.MODE_ALL)
+        task, form, editor = self.editor({cp.GOAL: False}, mode=cp.MODE_ALL)
         self.assertTrue(editor.add_button.isVisible())
         self.assertTrue(editor.add_button.isEnabled())
         total = len(cp.TRAIN_TARGETS)
@@ -273,7 +297,7 @@ class InlineTrainingPlanEditorTests(_TaskCase):
         self.assertEqual(task.config[cp.TRAIN_ALL_PLAN_KEY], '[{"target":"%s"}]' % TARGET0)
 
     def test_saved_count_plan_round_trips_into_editor(self):
-        saved = _old_saved()
+        saved = _old_saved(**{cp.GOAL: False})
         saved.pop(TARGET)
         saved.pop('日常筹备')
         saved[RATE] = cp.RATE_AUTO
@@ -306,7 +330,7 @@ class InlineTrainingPlanEditorTests(_TaskCase):
         self.assertEqual((estimate.max_runs, estimate.max_energy), (3, 90))
 
     def test_size_hints_and_responsive_row(self):
-        task, form, editor = self.editor(mode=cp.MODE_COUNT)
+        task, form, editor = self.editor({cp.GOAL: False}, mode=cp.MODE_COUNT)
         editor.resize(430, 1)
         self.app.processEvents()
         empty_height = editor.fit_height(430)
@@ -353,7 +377,7 @@ class InlineTrainingPlanEditorTests(_TaskCase):
         self.assertGreaterEqual(editor.fit_height(300), 44)
 
     def test_preview_button_reports_plan_or_problem(self):
-        task, form = self.make_form()
+        task, form = self.make_form({cp.GOAL: False})
         form.config_widget_by_key[AUTO].switch_button.setChecked(True)
         form.config_widget_by_key['高级设置'].switch_button.setChecked(True)
         self.app.processEvents()
@@ -513,10 +537,12 @@ class SavedTrainingConfigMigrationTests(_TaskCase):
         self.assertEqual(config[cp.TRAIN_ALL_PLAN_KEY], '[]')
         self.assertFalse(tr.authorized(task))
         self.assertIn('未启用', tr.estimate(config, daily=True).reason)
-        # 只开「自动历练」不授权：仍不能消耗精力；清单为空也不执行。
+        # 按培养目标能生成计划，但仍需单独授权。
         config[AUTO] = True
         self.assertTrue(tr.new_plan_active(config))
         self.assertFalse(tr.authorized(task))
+        self.assertIn('按培养目标', cp.training_plan(config).title)
+        config[cp.GOAL] = False
         self.assertFalse(cp.training_plan(config).ok)
         self.assertTrue(tr.estimate(config, daily=True).reason)
         # 全部消耗：选副本 + 授权后才按新计划执行，默认全部消耗。

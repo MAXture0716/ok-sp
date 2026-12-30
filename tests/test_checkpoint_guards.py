@@ -102,6 +102,66 @@ class CheckpointGuardTests(unittest.TestCase):
         self.assertIn('mail', plan.blocked_pending_modules)
         self.assertNotIn('mail', plan.runnable_module_ids)
 
+    def interrupt_round(self, before_stop):
+        from src.daily_flow.actions import ActionGateway
+        from src.daily_flow.daily_checkpoint_runtime import RuntimeCheckpointRecorder
+        from src.daily_flow.orchestrator import DailyOrchestrator
+        from src.daily_flow.window_retry import INTERRUPTIONS, hard_stop
+        from tests.test_daily_flow import FakeModule
+
+        self.addCleanup(INTERRUPTIONS.clear)
+        task = SimpleNamespace()
+        step = FakeModule('mail', '邮件')
+
+        def interrupt(*args, **kwargs):
+            before_stop()
+            raise hard_stop('按下 F10，停止本次前台操作')
+
+        step.run = interrupt
+        report = DailyOrchestrator(task, [step], ActionGateway(task, self.journal),
+                                   config={'自动执行授权': True}).run()
+        recorder = RuntimeCheckpointRecorder(self.store, self.order, **self.keys)
+        self.assertTrue(recorder.try_begin())
+        try:
+            self.assertTrue(recorder.on_progress(report, activated=True))
+        finally:
+            recorder.close()
+        self.cp = self.store.load()
+        self.assertEqual(self.cp.stop_reason, 'f10')
+
+    def test_f10_resume_only_accepts_the_exact_record_from_before_the_round(self):
+        estate = self.journal.for_module('estate')
+        token = estate.begin_estate('当前可领取')
+        self.interrupt_round(lambda: None)
+        self.assertIn('extra_hotel', self.plan('resume', journal=self.journal).runnable_module_ids)
+        estate.mark_uncertain(token, '同名记录有变化')
+        self.assertFalse(self.plan('resume', journal=self.journal).allowed)
+        self.assertIn('extra_hotel', self.plan('new_round', journal=self.journal).runnable_module_ids)
+        self.assertTrue(estate.has_pending())
+
+    def test_f10_after_writing_a_record_cannot_resume_unrelated_extras(self):
+        from tests.test_daily_scopes import MAIL
+        mail = self.journal.for_module('mail')
+        self.journal.for_module('estate').begin_estate('当前可领取')
+        self.interrupt_round(lambda: mail.begin(MAIL))
+        self.assertFalse(resume.preview_resume(self.cp, journal=self.journal, **self.args).can_resume)
+        self.assertFalse(self.plan('resume', journal=self.journal).runnable_module_ids)
+        self.assertTrue(mail.has_pending())
+
+    def test_f10_old_checkpoint_without_snapshot_does_not_assume_old_record(self):
+        old = self.cp.to_dict()
+        old.pop('initial_digests', None)
+        old['stop_reason'] = 'manual_f10'
+        self.cp = resume.DailyCheckpoint.from_dict(old)
+        self.journal.for_module('estate').begin_estate('当前可领取')
+        self.assertFalse(self.plan('resume', journal=self.journal).allowed)
+        self.assertTrue(self.plan('new_round', journal=self.journal).allowed)
+
+    def test_snapshot_accepts_only_record_digests(self):
+        for value in ('x', [None], ['私' * 64]):
+            with self.subTest(value=value), self.assertRaises(resume.CheckpointError):
+                resume.DailyCheckpoint.from_dict(dict(self.cp.to_dict(), initial_digests=value))
+
     def test_ordinary_status_and_stop_code_still_round_trip(self):
         self.report.modules.append(ModuleResult('mail', ModuleStatus.FAILED, '邮件'))
         self.cp = resume.from_daily_report(self.report, self.order, **self.keys, stop_reason='manual_f10')

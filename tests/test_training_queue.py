@@ -161,7 +161,7 @@ class FakeGame:
                 raise RuntimeError('游戏窗口失去前台')
             settings()
 
-        def sample(reward=False, *, leaving=False):
+        def sample(reward=False, *, leaving=False, landing=False):
             guard()
             page = self.state.page
             if page == 'indirect':
@@ -209,9 +209,14 @@ class FakeGame:
         if self.hook:
             self.hook(self, name)
 
-    def keys(self, keys, seconds, guard):
+    def keys(self, keys, seconds, guard, release_when=None):
         guard()
-        self.case.assertEqual(seconds, .06 if keys == ('f',) else .12)
+        if self.state.page == 'gate_walk':
+            self.case.assertTrue(callable(release_when))
+            self.case.assertEqual(keys, ('w',))
+            self.case.assertLessEqual(seconds, 18*.12)
+        else:
+            self.case.assertEqual(seconds, .06 if keys == ('f',) else .12)
         self.moves.append((self.target, keys[0]))
         self.state = {'gate_walk': Scene('open_prompt'),
                       'open_prompt': Scene('enter', (1675, 987), self.energy, 4),
@@ -220,6 +225,8 @@ class FakeGame:
                       }[self.state.page]
         if self.hook:
             self.hook(self, keys[0])
+        if release_when:
+            self.case.assertTrue(release_when())
 
     def esc(self, guard):
         guard()
@@ -283,7 +290,7 @@ class QueueRunTests(unittest.TestCase):
             before_run(self.task)  # 展示计划之后、执行之前改设置
         with patch.object(tq.training_run, 'open_session', game.open_session), \
                 patch.object(tq.training_return, 'back', game.back), \
-                patch.object(tr.combat, 'run_combat', game.combat), \
+                patch.object(tr.combat, 'run_combat', autospec=True, side_effect=game.combat), \
                 patch.object(tr, 'monotonic', game.clock), patch.object(training_nav, 'monotonic', game.clock), \
                 patch('src.daily_flow.battle_mode.available', return_value=False), \
                 acquire_window_lease() as lease:
@@ -311,6 +318,59 @@ class QueueRunTests(unittest.TestCase):
         self.assertEqual(self.count('esc'), 2)  # 每项从大世界开主菜单一次
         self.assertFalse(self.journal.has_pending())
         self.assertEqual(self.game.energy, 240-120)
+
+    def second_settlement(self, *, got=True):
+        """第二项带入余额。结算页只命中背景 HUD，标题、获得和退出均需读字。"""
+        import numpy as np
+        from src import resolution
+        from src.daily import Word
+
+        game = FakeGame(self)
+        original = game.open_session
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        marks = {'hud_h': (335, 54), 'hud_alt': (1838, 104)}
+        text = [('历练成功', 960, 242), ('退出历练', 706, 988)]
+        if got:
+            text.append(('获得', 959, 285))
+
+        def words(task, image, box):
+            x, y, r, b = box
+            return [Word(t, u/1920, v/1080) for t, u, v in text if x <= u < r and y <= v < b]
+
+        def session(*args, **kwargs):
+            active = original(*args, **kwargs)
+            if game.target == B:
+                read = active.sample
+
+                def sample(reward=False, *, prefer_result=False, **options):
+                    view = read(reward, **options)
+                    if view.page != 'result':
+                        self.assertFalse(prefer_result)
+                        return view
+                    return tr.recognize(frame, self.task, lambda name, *a: marks.get(name),
+                                        in_run=reward, target=B, prefer_result=prefer_result)
+                active.sample = sample
+            return active
+
+        game.open_session = session
+        with patch.object(resolution, '_LAST_SOURCE', [(3840, 2160)]), patch.object(tr, '_read', words):
+            self.run_queue([item(A, 1), item(B, 1)], game=game, budget=60,
+                           before_run=lambda task: setattr(task, 'ocr', lambda **kw: []))
+
+    def test_second_item_settlement_ocr_precedes_translucent_hud(self):
+        self.second_settlement()
+        self.assertEqual(self.game.claims, {A: 1, B: 1})
+        self.assertEqual(self.report.verified, 2)
+        self.assertEqual(self.count('training_result', B), 1)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_second_item_missing_got_keeps_pending_and_does_not_repeat(self):
+        with self.assertRaisesRegex(RuntimeError, '未确认历练下一步'):
+            self.second_settlement(got=False)
+        self.assertEqual(self.game.claims, {A: 1, B: 1})
+        self.assertEqual(self.report.verified, 1)
+        self.assertEqual(self.count('training_result', B), 0)
+        self.assertTrue(self.journal.has_pending())
 
     def test_skipped_first_item_passes_its_budget_to_the_next(self):
         # PR #77 对照：总预算 30 只够一场，计划给后项 0 场；首项不可直达并安全返回后，预算递补到后项。
@@ -402,6 +462,29 @@ class QueueRunTests(unittest.TestCase):
             self.run_queue([item(A, 1), item(B, 1)], game=game, budget=30)
         self.assertEqual(game.claims, {A: 1})
 
+    def test_changed_cap_stops_both_reentry_and_travel(self):
+        for target in (A, B):
+            with self.subTest(target):
+                game = FakeGame(self)
+                original = game.open_session
+
+                def session(*args, **kwargs):
+                    current = original(*args, **kwargs)
+                    sample = current.sample
+
+                    def read(*args, **kwargs):
+                        view = sample(*args, **kwargs)
+                        if view.energy is not None:
+                            return tr.replace(view, energy_cap=350 if game.claims else 240)
+                        return view
+                    current.sample = read
+                    return current
+
+                game.open_session = session
+                self.run_queue([item(A, 1), item(target, 1)], game=game)
+                self.assertEqual(game.claims, {A: 1})
+                self.assertIn('精力上限前后不一致', self.report.stop)
+
     def test_carried_balance_conflict_is_caught_despite_button_jitter(self):
         # PR #77 维护者复现：列表按钮坐标轻微抖动、余额 180 与推算的 210 不符：在列表点击前停止。
         def drain(game):
@@ -462,10 +545,10 @@ class QueueRunTests(unittest.TestCase):
             if game.target == A and action == 'training_result':
                 game.energy -= 10  # 期间另有花费：预计值够、列表实际读数不够预留
         cases = (
-            ('入场前未确认精力与授权', dict(hook=at(B, 'enter', lambda g: Scene('enter', (1675, 987), g.energy-7, 4)))),
-            ('切换难度前精力或授权不足', dict(hook=at(B, 'enter', lambda g: Scene('difficulty', (300, 500), g.energy-7, 5)))),
+            ('未进入', dict(hook=at(B, 'enter', lambda g: Scene('enter', (1675, 987), g.energy-7, 4)))),
+            ('未切换难度', dict(hook=at(B, 'enter', lambda g: Scene('difficulty', (300, 500), g.energy-7, 5)))),
             ('选中难度与最高已解锁档不符', dict(hook=at(B, 'enter', lambda g: Scene('difficulty', (300, 500), g.energy, 5)))),
-            ('未确认历练下一步', dict(hook=at(B, 'gate_walk', lambda g: Scene('unknown')))),
+            ('传送后未找到「资金筹集」的入口或开启提示', dict(hook=at(B, 'gate_walk', lambda g: Scene('unknown')))),
             ('本地历练或战斗模板不完整', dict(missing_templates={B})),
             # 上一项核验后另有花费：换副本时列表实读与推算余额不符，先于预留检查停止（PR #77）。
             ('与上次核验后推算的 90 不符', dict(energy=120, reserve=60, budget=240, hook=drain, queue=(A, B, C))),
@@ -484,6 +567,96 @@ class QueueRunTests(unittest.TestCase):
                 self.assertEqual(self.report.items[-2].status, 'stopped')
                 self.assertTrue(result.endswith('潜质探索·燃烧实验：未开始'))
                 self.assertFalse(self.journal.has_pending())
+
+    def test_retry_only_the_unchanged_start_prompt_after_travel(self):
+        presses = []
+
+        def miss_first(game, action):
+            if action == 'f' and game.state.page == 'enter':
+                presses.append(game.clock())
+                if len(presses) == 1:
+                    game.state = Scene('open_prompt')
+
+        self.run_queue([item('凶手的执意', 1)], hook=miss_first)
+        self.assertEqual(len(presses), 2)
+        self.assertGreaterEqual(presses[1]-presses[0], 5)
+        for action in ('training_travel', 'training_enter', 'combat', 'training_confirm'):
+            self.assertEqual(self.count(action), 1)
+        self.assertEqual(self.report.verified, 1)
+
+    def test_start_prompt_retry_is_bounded_and_needs_continuous_evidence(self):
+        for interruption in ('无', '漏认一张', '丢失提示', '重连'):
+            with self.subTest(interruption=interruption):
+                presses, blinks = [], []
+
+                def missed(game, action):
+                    if action == 'f':
+                        presses.append(game.clock())
+                        game.state = Scene('unknown' if interruption == '丢失提示' else 'open_prompt')
+
+                game = FakeGame(self, hook=missed)
+
+                def sleep(seconds):
+                    game.now[0] += seconds
+                    if game.state.page in ('unknown', 'gate_walk') and presses and game.clock()-presses[0] >= 1:
+                        game.state = Scene('open_prompt')
+                    elif interruption == '漏认一张' and len(presses) == 1 and not blinks and game.clock()-presses[0] >= 2:
+                        blinks.append(1)      # 入口的字还在，只是这一张没认出 F 提示
+                        game.state = Scene('gate_walk')
+
+                def recoveries():
+                    return int(interruption == '重连' and bool(presses) and game.clock()-presses[0] >= 1)
+
+                game.sleep = sleep
+                with patch.object(tr, 'recoveries', recoveries):
+                    self.run_queue([item('凶手的执意', 1)], game=game)
+                self.assertEqual(self.count('f'), 2 if interruption in ('无', '漏认一张') else 1)
+                self.assertIn('未确认最高已解锁难度或标价', self.report.stop)
+                self.assertEqual(self.count('training_enter'), 0)
+                self.assertFalse(self.journal.has_pending())
+
+    def test_reconnect_during_last_frame_before_retry_cancels_f(self):
+        game = FakeGame(self)
+        original = game.open_session
+        outages = []
+
+        def missed(game, action):
+            if action == 'f':
+                game.state = Scene('open_prompt')
+                game.retry_at = game.clock()+5+.06
+
+        def session(*args, **kwargs):
+            current = original(*args, **kwargs)
+            read = current.sample
+
+            def sample(*args, **kwargs):
+                if self.count('f') and game.clock() >= game.retry_at:
+                    outages.append(game.clock())
+                return read(*args, **kwargs)
+
+            current.sample = sample
+            return current
+
+        game.hook, game.open_session = missed, session
+        with patch.object(tr, 'recoveries', lambda: len(outages)), self.assertRaisesRegex(RuntimeError, '历练目标已变化'):
+            self.run_queue([item('凶手的执意', 1)], game=game)
+        self.assertEqual(self.count('f'), 1)
+
+    def test_unexpected_battle_or_missing_battle_never_repeats_entry(self):
+        for step, page, reason in (('training_travel', 'battle', '传送后已在战斗中，未确认副本，未接管'),
+                                   ('training_enter', 'enter', '点击「进入历练」后未确认限时战斗，未重复点击')):
+            with self.subTest(step=step):
+                def change(game, action):
+                    if action == step:
+                        game.state = Scene(page)
+
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    self.run_queue([item('凶手的执意', 1), item(A, 1)], hook=change)
+                self.assertEqual(self.count('training_travel'), 1)
+                self.assertEqual(self.count('training_enter'), int(step == 'training_enter'))
+                self.assertEqual(self.count('combat'), 0)
+                self.assertEqual(self.game.claims, {})
+                self.assertEqual(self.game.sessions, ['凶手的执意'])
 
     def test_switching_target_checks_carried_balance_against_actual_reading(self):
         # PR #77 维护者复现：换副本时用上次核验推算的余额对照新列表的实际读数；不符或读不到时停止整个队列。
@@ -740,6 +913,7 @@ class DailyWordingTests(unittest.TestCase):
                     self.assertRaises(kind) as caught:
                 tr.execute(task, native, Mock(), journal, sample, lambda: None, direct_only=True)
             self.assertEqual(type(caught.exception), kind)
+            self.assertEqual(caught.exception.page_timeout, isinstance(after_click, Scene))
 
 
 @unittest.skipIf(tr is None, '需要 NumPy')
@@ -757,7 +931,7 @@ class QueueSessionTests(unittest.TestCase):
         settings = Mock()
         with patch.object(tr.FrameGate, 'accept', lambda self, f, *a, **k: f), \
                 patch.object(tr, 'check_key_runtime'), \
-                patch.object(tr, 'recognize', return_value=Scene('open_prompt')), \
+                patch.object(tr, 'recognize', return_value=Scene('open_prompt')) as recognize, \
                 patch.object(training_nav, 'navigation_scene', return_value=Scene('world')), \
                 acquire_window_lease() as lease:
             session = tr.open_session(task, native, lease, target=B, settings=settings, navigable=True)
@@ -765,6 +939,11 @@ class QueueSessionTests(unittest.TestCase):
             self.assertEqual(session.sample(leaving=True).page, 'world')
             plain = tr.open_session(task, native, lease, target=B, settings=settings)
             self.assertEqual(plain.sample(leaving=True).page, 'open_prompt')
+            self.assertFalse(recognize.call_args.kwargs['landing'])
+            session.sample(landing=True)
+            self.assertTrue(recognize.call_args.kwargs['landing'])
+            session.sample(leaving=True)
+            self.assertFalse(recognize.call_args.kwargs['landing'])
         self.assertTrue(settings.call_count >= 6)  # 每次取帧前后都核对设置
 
 

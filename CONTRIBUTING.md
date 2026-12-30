@@ -58,6 +58,9 @@
 
 ## 提交 PR
 
+- 首次运行涉及测试图片的回归前，在仓库根目录执行 `python -I tools/test_images.py restore`，从本地 Git 历史还原。浅克隆缺少对象时可加 `--fetch`，仅按清单中固定的提交取回并核对 SHA-256。详见[测试图片与发布隔离](docs/release-check.md#测试图片与发布隔离)。
+
+- 遵守[代码编写规范](docs/coding-standards.md)。开发环境按需安装 `python -m pip install --only-binary=:all: --require-hashes -r tools/requirements-ruff.txt`，暂存后运行 `python -I tools/ruff_changed.py --staged`。CI 只检查本次新增或修改的 Python 行，不必重排旧文件。
 - 从最新 `main` 建分支，一个 PR 只做一件事，遵守任务卡的文件边界。各玩法任务默认包含本页「游戏识别模板」所列的必要模板、清单和校验更新，无需为这些配套文件另开卡。
 - 按 [PR 模板](.github/pull_request_template.md) 写清关联卡号（`Closes #N`，部分完成写 `Part of #N`）、改动、实际验证、证据等级和未测范围。
 - 运行 `py -3.12 -m unittest discover -s tests -v`，在 PR 里写结果；跑不了的写明原因。

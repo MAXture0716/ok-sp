@@ -302,7 +302,7 @@ class LiveSizeTest(StartHarness):
     def look(self, seconds):
         until = self.desktop.now + seconds
         while self.desktop.now < until:
-            self.windows.fix_live_size()
+            self.windows.fix_live_size(self.desktop.preview(), None)
             self.desktop.now += .3
 
     def test_wrong_size_is_corrected_once_it_is_stable(self):
@@ -313,6 +313,61 @@ class LiveSizeTest(StartHarness):
         self.look(3)
         self.assertEqual(desktop.resizes, [(HWND, FULL_HD)])
         self.assertEqual(self.told()[1:], [(WRONG, '正在帮你改成 1920×1080…'), ('已改成 1920×1080，继续',)])
+
+    def test_loading_blocks_live_correction_too(self):
+        desktop = self.ready()
+        desktop.size = WUXGA
+        with patch('src.startup_resize.resize_page', new=lambda *_: 'loading'):
+            self.look(10)
+        self.assertEqual(desktop.resizes, [])
+        with patch('src.startup_resize.resize_page', new=lambda *_: 'game'):
+            self.look(2)
+            self.assertEqual(desktop.resizes, [])
+            self.look(3)
+        self.assertEqual(desktop.resizes, [(HWND, FULL_HD)])
+
+    def test_a_gap_starts_the_three_seconds_again(self):
+        """看了两秒就断开（没取到画面、尺寸又合适了、窗口认不出来），接回来要重新看满三秒。改过的次数不清零。"""
+        def failed():
+            with patch.object(self.windows, '_identify', side_effect=OSError):
+                self.look(1.2)      # 等着的时候一秒才看一次
+        for gap in (lambda: self.windows.live_size_fine(), failed):
+            desktop = self.ready()
+            desktop.size = WUXGA
+            with patch('src.startup_resize.resize_page', new=lambda *_: 'loading'):
+                self.look(8)
+            with patch('src.startup_resize.resize_page', new=lambda *_: 'game'):
+                self.look(2)
+                gap()
+                self.windows._live.settle = 0.      # 只看页面那三秒
+                self.look(2)
+                self.assertEqual(desktop.resizes, [])
+                self.look(3)
+                self.assertEqual(desktop.resizes, [(HWND, FULL_HD)])
+                gap()
+                self.assertEqual(self.windows._live.sizing.resizes, 1)
+
+    def test_works_without_pressing_start(self):
+        """滑开开关，或重开助手后自己接上：没有走过点「开始」的流程，尺寸不对照样提醒、改好，次数限制也一样。"""
+        for size in (FULL_HD, WUXGA):  # 看着的时候才改，或一开始就不对
+            with self.subTest(size=size):
+                desktop = self.build(size, screen=WUXGA, titled=False)
+                with patch.object(self.windows, '_visible_game', return_value=None):
+                    self.look(1)  # 游戏刚好不在，下次再看
+                desktop.size = WUXGA
+                self.look(8)
+                self.assertEqual((desktop.resizes, self.told()[-1]), ([(HWND, FULL_HD)], ('已改成 1920×1080，继续',)))
+                for _ in range(3):
+                    desktop.size = WUXGA
+                    self.look(8)
+                self.assertEqual((desktop.resizes, self.told()[-1]), ([(HWND, FULL_HD)]*2, STEPS))
+        desktop = self.build(WUXGA, screen=WUXGA, titled=False)
+        self.advanced[SWITCH] = False
+        self.look(10)
+        self.assertEqual((desktop.resizes, self.told()[-1]), ([], (*STEPS, OFFER)))
+        desktop = self.build(WUXGA, resize=FULL_HD, screen=WUXGA, titled=False)
+        self.look(10)
+        self.assertEqual((desktop.resizes, self.alerts), ([], []), '--resize 由 OK 保持尺寸')
 
     def test_skips_while_somebody_operates_the_game(self):
         """别的任务或这个辅助自己正在操作：不动窗口、不报错、不算一次，让开后马上改。"""
@@ -415,11 +470,6 @@ class LiveSizeTest(StartHarness):
         desktop.size = WUXGA
         self.look(10)
         self.assertEqual((desktop.placed, self.alerts), ([], []))
-
-    def test_nothing_happens_before_the_first_start(self):
-        desktop = self.build(WUXGA, screen=WUXGA)
-        self.look(10)
-        self.assertEqual((desktop.resizes, self.alerts), ([], []))
 
 
 if __name__ == '__main__':

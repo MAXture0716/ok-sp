@@ -1,19 +1,19 @@
 """最后一轮退房后，按大厅红点领取两项免费奖励。"""
 import re
-from time import monotonic
 
 import cv2
 import numpy as np
 
+from src.daily_flow.reconnect import monotonic, recoveries
 from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.journal_parse import HOTEL_FREE
 from src.daily_flow.modules import gift_ui, hotel_entry
-from src.daily_flow.modules.hotel_entry import _text
-from src.daily_flow.ocr import blank_hint
+from src.daily_flow.ocr import blank_hint, region_text as _text
 
 CFG_FREE = '领取旅馆免费奖励'
 WEEKLY, POINTS = 'hotel_weekly', 'hotel_points'
 CORNER = (1845, 61)
+CLOSE_WEEKLY = '关闭每周报酬', CORNER  # 每周第一次进大厅会自己弹出来
 ENTRIES = {WEEKLY: (130, 315), POINTS: (110, 420)}
 HEADER = (100, 29, 297, 98)
 
@@ -62,9 +62,21 @@ def lobby(frame, task):
 
 
 def can_close(frame, task, kind):
+    if getattr(frame, 'shape', ())[:2] != (1080, 1920):
+        return False
     if kind == WEEKLY:
         return _button(frame) == 'close' and _text(frame, task, (568, 311, 793, 377)) == '每周报酬'
     return _button(frame) == 'back' and _text(frame, task, HEADER) == '积分兑换'
+
+
+def back_page(frame, task):
+    """能从右上角退回的旅馆页面。登记和续订都只认返回箭头，保留原来的进度。"""
+    if _button(frame) == 'back':
+        return hotel_entry.page_level(frame, task)
+    if can_close(frame, task, WEEKLY):  # 弹窗后面也能读到大厅的字
+        return '每周报酬'
+    if is_lobby(frame, task):
+        return hotel_entry.HOTEL
 
 
 def page(frame, task, kind):
@@ -157,9 +169,9 @@ def collect(task, native, journal, read, guard):
             dots = lobby(frame, task)
             if dots is not None:
                 seen = True
-                if dots == previous:
+                if (dots, recoveries()) == previous:
                     return True
-            previous = dots
+            previous = dots, recoveries()
             return False
 
         frame = wait(stable)
@@ -192,8 +204,8 @@ def collect(task, native, journal, read, guard):
 
         def settled(frame):
             nonlocal last
-            before, last = last, target(frame)
-            return last is not None and last == before
+            before, last = last, (target(frame), recoveries())
+            return last[0] is not None and last == before
 
         # 金框一闪一闪，灭的时候有两秒多认不出来。
         frame = wait(settled, 6)

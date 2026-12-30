@@ -11,6 +11,7 @@
 - `src/title_readonly.py` 提供标题与任务起始页的只读判断。本机由 `src/launcher.py` 处理登录，子会话由 `_wrap_prepare_task_for_run` 调用 `src/child_title.py`。两端各自控制输入，调整识别时一起复核。
 - `src/windows.py`：自动绑定游戏窗口；只在自动任务运行时创建带窗口校验的键鼠实例。升级 ok-script 时复核其中替换的窗口元数据查询。
 - `src/tasks/` 中的任务由 OK 注册。同一文件可以有多个入口，例如 `ActivityTask.py` 中的咖啡工坊、速清空闲行程和红藤秘弈。骑术已移除，旧计划仍会被拒绝，旧待核记录仍可核对和归档。
+- `src/phone/`：「手机远程」的接口，只看不操作。`service.py` 是总开关，`server.py` 只管网络和配对，`state.py` 和 `runs.py` 整理要显示的内容，`picture.py` 取画面，`web/` 是网页。`src/phone_page.py` 是电脑上的开关页。默认关闭，关着时不开线程和端口。
 
 ## 启动入口的协作边界
 

@@ -496,7 +496,7 @@ class ProgressTests(StateCase):
 
     def test_only_a_verified_purchase_counts(self):
         def trade(verified):
-            def handle(task, native, lease, journal, read, guard, *, strategy=None, on_verified=lambda: None):
+            def handle(task, native, lease, journal, read, guard, *, strategy=None, levels=None, on_verified=lambda: None):
                 if verified:
                     on_verified()
                 return {}
@@ -550,8 +550,11 @@ class RealShopTests(shops.NewGameCase):
                 def handle(*args, on_verified, **kwargs):
                     return real(*args, on_verified=lambda: (calls.append(1), on_verified()), **kwargs)
                 with patch.object(vine_shop, 'handle_shop', handle):
-                    self.game(['round', 'hand', 'round_win', 'shop'], shops=[outcome]).run()
+                    game = self.game(['round', 'hand', 'round_win', 'shop'], shops=[outcome])
+                    game.run()
                 self.assertEqual(len(calls), expected)
+                upgrades = [value for key, value in game.infos if key == '本局升级']
+                self.assertEqual(upgrades, [str({'同族': (65, 9)})] if expected else [])
                 self.path.unlink(missing_ok=True)
 
     def test_refused_purchase_is_not_verified_and_a_sale_with_its_replacement_is(self):
@@ -566,6 +569,7 @@ class RealShopTests(shops.NewGameCase):
             with patch.object(vine_shop, '_offer', lambda *a: pending[0] if pending and not a[3] else None), \
                     patch.object(vine_shop, '_refusal_texts', lambda *a: set()), \
                     patch.object(vine_shop, '_full_notice', lambda *a: False), \
+                    patch.object(vine_shop, '_lit', lambda *a: True), \
                     patch.object(vine_shop, '_all_offers', lambda *a, **k: [replace(offer, clues=11, owned=1)]), \
                     patch.object(vine_sale, 'execute_sale', lambda *a, **k: 11), \
                     patch.object(vine_shop, '_buy_one', lambda *a, **k: (bought, {})):
@@ -601,7 +605,7 @@ class RealShopTests(shops.NewGameCase):
         probe.run()
         self.path.unlink()
 
-        limit = int(sent[0]) + 1                    # 点击之后、等待回执（约 3.6 秒）期间到时
+        limit = int(sent[0]) + 1                    # 点击之后、等待回执期间到时
         game = self.game(['round', 'hand', 'round_win', 'shop'], shops=['unknown'], **{TIMEOUT: limit})
         result = game.run()
         self.assertIn('本次任务总时限已到', result)
@@ -615,7 +619,7 @@ class RealShopTests(shops.NewGameCase):
 class LimitReportTests(StateCase):
     def test_limit_during_a_sale_is_raised_with_its_record(self):
         # 出售不包装异常：到时后须原样抛出，才能按「局内商店结果不明」说明。
-        def sell(task, native, lease, journal, read, guard, *, strategy=None, on_verified=None):
+        def sell(task, native, lease, journal, read, guard, *, strategy=None, levels=None, on_verified=None):
             offer = NS(capacity=2, clues=9, matches=lambda other: True)
             task.ocr = lambda **k: [NS(name='知情者', center=lambda: (300, 230))]
             with patch.object(vine_sale, 'stock', lambda *a: (2, 2)), \
@@ -668,7 +672,7 @@ class LimitReportTests(StateCase):
         self.assertEqual(self.shown[-1].record, 'daily-pending-vine-shop.json')
 
     def test_limit_after_a_claim_click_stays_uncertain(self):
-        before = vine_reward.Reward('ready', '竞秘失败', 50, (1306, 989))
+        before = vine_reward.Reward('ready', '竞秘失败', 50, 300, (1306, 989))
         game = Script([(ROUND, 0.), (LOST, 1.)])
         real = game.native.click_client
 

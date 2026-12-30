@@ -13,6 +13,9 @@ def full(team, opening=()):
 
 
 class AdviceTests(unittest.TestCase):
+    def test_huginn_uses_the_same_skills(self):
+        self.assertEqual(full(('海基',)).loop, full(('侦探',)).loop)
+
     def test_every_character_gets_a_usable_axis(self):
         self.assertEqual(set(axis_advice.USES), set(NAMES))
         teams = [(name,) for name in NAMES] + [tuple(NAMES[i-j] for j in range(4)) for i in range(len(NAMES))]
@@ -38,9 +41,13 @@ class AdviceTests(unittest.TestCase):
         found = axis.parse(axis_advice.SAMPLE)
         self.assertEqual((axis.check(found), axis_advice.tips(found)), ([], []))
 
+    def test_ambush_starts_the_next_characters_turn(self):
+        found = axis.parse('队伍: 灰姑娘, 蓝舌\n1 普攻 1秒\n2 奇袭, 技能')
+        self.assertIn('蓝舌', axis_advice.tips(found)[0])
+
     def test_mistakes_are_named(self):
         team = '队伍: 灰姑娘, 汀思黎, 库拉蒂, 蓝舌\n'
-        for line, word in (('库拉蒂 技能, 绝技?', '先绝技后技能'), ('蓝舌 技能', '长按技能'),
+        for line, word in (('库拉蒂 技能, 绝技?', '先绝技后技能'), ('蓝舌 技能', '技能长按'),
                            ('灰姑娘 绝技, 普攻 6秒, 绝技, 普攻 12秒', '只放一个绝技'),
                            ('灰姑娘 绝技, 普攻 3秒', '只留了 3 秒'), ('汀思黎 技能, 普攻 1.5秒', '只留了 1.5 秒')):
             with self.subTest(line):
@@ -61,7 +68,7 @@ class PressOnceTests(unittest.TestCase):
     def test_lit_icon_is_not_pressed_again(self):
         for name, line, key, times in (('考狄莱', '技能', 'e', 1), ('库拉蒂', '技能', 'e', 2),
                                        ('灰姑娘', '绝技', 'q', 1), ('摩戈', '绝技?', 'q', 1), ('库拉蒂', '绝技', 'q', 2),
-                                       ('新来的人', '技能', 'e', 2)):
+                                       ('海基', '技能', 'e', 1), ('新来的人', '技能', 'e', 2)):
             with self.subTest(name=name, line=line):
                 found = self.presses(name, line, key)
                 self.assertEqual(len(found), times)

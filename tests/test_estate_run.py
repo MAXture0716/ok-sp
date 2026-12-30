@@ -56,8 +56,8 @@ class EstateRunTests(unittest.TestCase):
         self.back()
         self.assertEqual(self.keys[3:-3], [INCOME])
 
-    def test_missing_stage_is_reread_before_giving_up(self):
-        blind = replace(self.mid, stage=None)
+    def test_missing_baseline_is_reread_before_giving_up(self):
+        blind = replace(self.mid, balance=EMPTY)
         self.show(blind, self.mid, self.paid)
         self.back()
         self.assertEqual(self.keys[3:-3], [INCOME])
@@ -65,7 +65,58 @@ class EstateRunTests(unittest.TestCase):
         self.show(blind, blind, blind, blind)
         self.back()
         self.assertEqual(self.keys[3:-3], [])
-        self.assertIn('未读到阶段', self.runflow.report())
+        self.assertIn('未读到余额', self.runflow.report())
+
+    def test_optional_stage_allows_normal_income_in_all_modes_while_rejecting_stage_conflict(self):
+        # 1) 精确核账模式：stage=None 正常领取并核验（冷却同样支持 hh:mm:ss）
+        no_stage = replace(self.mid, stage=None)
+        paid_no_stage = replace(self.paid, stage=None, cooldown=3899)
+        self.show(no_stage, paid_no_stage)
+        self.back()
+        self.assertEqual(self.keys[3:-3], [INCOME])
+        self.assertIn('01:04:59', self.runflow.report())
+
+        # 2) cooldown_only 生产模式：stage=None 正常领取并确认冷却，不锁 UNCERTAIN
+        self.setUp()
+        self.runflow.income_status_only = self.runflow.cooldown_only = True
+        self.show(no_stage)
+        self.assertEqual(self.runflow.pending, INCOME)
+        self.assertIsNone(self.runflow.tick(paid_no_stage, self.time + .4))
+        self.assertEqual(self.runflow.tick(replace(paid_no_stage, cooldown=3898), self.time + .8), ESC)
+        self.keys.append(ESC)
+        self.back()
+        self.assertIsNone(self.runflow.pending)
+        self.assertEqual(self.keys.count(INCOME), 1)
+
+        # 3) income_status_only（非 cooldown_only）模式：stage=None 也能记录清零时间并确认复核增长
+        self.setUp()
+        self.runflow.income_status_only = True
+        before = View(ESTATE, (192558, 8462), (144, 24), (720, 399950), True, None, EMPTY, None, False, False)
+        zero = replace(before, amount=(0, 0), available=False, cooldown=299)
+        grow = replace(zero, amount=(2, 0), cooldown=298)
+        self.show(before)
+        self.assertEqual(self.runflow.pending, INCOME)
+        self.time += 1.0
+        self.assertIsNone(self.runflow.tick(zero, self.time))
+        self.time += 0.8
+        self.assertEqual(self.runflow.tick(grow, self.time), ESC)
+        self.keys.append(ESC)
+        self.back()
+        self.assertIsNone(self.runflow.pending)
+
+        # 4) 安全红线：stage 冲突（1 -> 2）或两帧复核间 stage 冲突（1 -> 2）仍必须拒绝
+        for start_v, post1, post2 in (
+            (self.mid, replace(self.paid, stage=2, cooldown=299), replace(self.paid, stage=2, cooldown=298)),
+            (no_stage, replace(self.paid, stage=1, cooldown=299), replace(self.paid, stage=2, cooldown=298)),
+        ):
+            with self.subTest(start=start_v.stage, p1=post1.stage, p2=post2.stage):
+                self.setUp()
+                self.runflow.income_status_only = self.runflow.cooldown_only = True
+                self.show(start_v)
+                self.assertEqual(self.runflow.pending, INCOME)
+                self.assertIsNone(self.runflow.tick(post1, self.time + .4))
+                self.assertIsNone(self.runflow.tick(post2, self.time + .8))
+                self.assertEqual(self.runflow.pending, INCOME)
 
     def test_uncertain_never_retries(self):
         for first, wrong, key in [(self.start, replace(self.mid, balance=(100, 40)), BONUS),
@@ -258,9 +309,10 @@ class EstateRunTests(unittest.TestCase):
 
     def test_status_only_income_accepts_real_nine_difference_and_balance_ocr_drop(self):
         self.runflow.income_status_only = True
+        self.runflow.cooldown_only = True
         before = replace(self.mid, amount=(6293,548), balance=(90850,112146), rate=(540,10))
         after = replace(before, amount=(0,0), available=False, balance=(97152,112694), cooldown=297)
-        self.show(before, replace(after, amount=(0,None)))
+        self.show(before, View())
         self.assertEqual(self.runflow.pending,INCOME)
         self.assertIsNone(self.runflow.tick(after,self.time+.2))
         self.assertEqual(self.runflow.pending,INCOME)
@@ -268,10 +320,23 @@ class EstateRunTests(unittest.TestCase):
         self.keys.append(ESC)
         self.back()
         self.assertEqual(self.keys.count(INCOME),1)
-        self.assertIn('未逐笔核对金额',self.runflow.report())
+        self.assertIn('已进入冷却',self.runflow.report())
+        self.assertIn('未核对实际到账金额', self.runflow.report())
 
-    def test_status_only_still_needs_clear_in_same_estate_and_new_cooldown(self):
-        for wrong in (replace(self.paid, cooldown=None), replace(self.paid, amount=(0,None)),
+    def test_income_cooldown_ignores_growing_or_missing_amount(self):
+        for first, second in [((0, 0), (2, 0)), ((2, 0), (7, 0)), (EMPTY, (None, 5))]:
+            self.setUp()
+            self.runflow.income_status_only = True
+            self.runflow.cooldown_only = True
+            self.show(replace(self.mid, amount=(416284, 3054)))
+            self.assertIsNone(self.runflow.tick(replace(self.paid, amount=first, cooldown=299), self.time+.8))
+            self.assertEqual(self.runflow.pending, INCOME)
+            self.assertEqual(self.runflow.tick(replace(self.paid, amount=second, cooldown=298), self.time+1.6), ESC)
+            self.assertIsNone(self.runflow.pending)
+            self.assertEqual(self.keys.count(INCOME), 1)
+
+    def test_status_only_still_needs_same_estate_and_new_cooldown(self):
+        for wrong in (replace(self.paid, cooldown=None), replace(self.paid, cooldown=0),
                       replace(self.paid, stage=2), replace(self.paid, available=True)):
             self.setUp()
             self.runflow.income_status_only = True
@@ -321,6 +386,29 @@ class EstateRunTests(unittest.TestCase):
         self.assertIsNone(self.runflow.pending)
         self.back()
         self.assertEqual(self.keys.count(INCOME), 1)
+
+    def test_status_only_regrowth_at_356_and_12_per_minute(self):
+        from src.estate_run import _post_clear_regrowth_ok
+        before = replace(self.mid, amount=(12000, 400), rate=(356, 12))
+        zero = replace(before, amount=(0, 0), available=False, cooldown=299)
+        later = replace(zero, amount=(222, 6), cooldown=259)
+        # 04:19 是清零后约 40 秒的读数。核验期内先看到清零和第一笔增长就已确认。
+        self.assertTrue(_post_clear_regrowth_ok(before, zero, later, (1, 1), 1, 41))
+        self.runflow.income_status_only = True
+        self.show(before)
+        self.assertIsNone(self.runflow.tick(zero, self.time + 1))
+        self.assertEqual(self.runflow.tick(replace(zero, amount=(6, 0), cooldown=298), self.time + 2), ESC)
+        self.assertIsNone(self.runflow.pending)
+
+    def test_late_counter_does_not_replace_the_claim_check(self):
+        self.runflow.income_status_only = self.runflow.stop_uncertain = True
+        before = replace(self.mid, amount=(12000, 400), rate=(356, 12))
+        self.show(before)
+        zero = replace(before, amount=(0, 0), available=False, cooldown=299)
+        self.runflow.tick(zero, self.time + 1)
+        self.runflow.tick(replace(zero, amount=(222, 6), cooldown=259), self.time + 41)
+        self.assertTrue(self.runflow.finished)
+        self.assertEqual(self.runflow.pending, INCOME)
 
     def test_status_only_rejects_cooldown_only_single_zero_and_abnormal_regrowth(self):
         """#400 反例：不能只凭冷却、不能只凭单帧清零、不能接受超速率跳涨或未清零回弹，且绝不重试领取。"""
@@ -394,3 +482,93 @@ class EstateRunTests(unittest.TestCase):
         self.assertIsNone(button(BONUS, [box, box]))
         box.center = lambda: (130, 109)
         self.assertIsNone(button(BONUS, [box]))
+
+    def test_high_rate_real_20261228_log_claims_and_confirms_with_slow_ocr(self):
+        """2026-12-28 实机日志复现：9 帧加载后 ~2s/帧递增地产收益应立即领取并用慢 OCR 复核成功。"""
+        from src.estate_run import _post_clear_regrowth_ok
+        self.runflow.income_status_only = self.runflow.stop_uncertain = True
+        base = View(ESTATE, (10339, 394), (211, 8), (44160, 801894), True, None, (50000, 30000), 6, False, False)
+        for dt in (0.49, 0.45, 1.23, 1.11, 1.29, 1.22, 0.91, 0.71, 0.98):
+            self.time += dt
+            self.assertIsNone(self.runflow.tick(View(), self.time))
+        self.time += 2.16
+        self.assertIsNone(self.runflow.tick(base, self.time))
+        self.time += 2.13
+        f2 = replace(base, amount=(10344, 394))
+        self.assertEqual(self.runflow.tick(f2, self.time), INCOME)
+        self.runflow.dispatched(INCOME, self.time)
+        self.keys.append(INCOME)
+        # 冷却降 1 秒且 1.38s 慢 OCR 涨到 7/0，或降 2 秒涨到 8/0，均应确认；清零时刻非零仍拒绝
+        zero = replace(base, amount=(0, 0), balance=(54504, 802288), available=False, cooldown=299)
+        self.assertTrue(_post_clear_regrowth_ok(f2, zero, replace(zero, amount=(7, 0), cooldown=298),
+                                                (5.0, 5.0), 5.0, 6.38))
+        self.assertFalse(_post_clear_regrowth_ok(f2, replace(zero, amount=(1, 0)),
+                                                 replace(zero, amount=(2, 0), cooldown=298),
+                                                 (5.0, 5.0), 5.0, 6.38))
+        self.time += 1.9
+        self.assertIsNone(self.runflow.tick(zero, self.time))
+        self.time += 1.38
+        self.assertEqual(self.runflow.tick(replace(zero, amount=(8, 0), cooldown=297), self.time), ESC)
+        self.keys.append(ESC)
+        self.assertIsNone(self.runflow.pending)
+        self.back()
+        self.assertTrue(self.runflow.home)
+        self.assertEqual(self.keys.count(INCOME), 1)
+
+    def test_growth_entry_then_cooldown_only_uses_real_time_and_frozen_baseline(self):
+        self.runflow.income_status_only = self.runflow.cooldown_only = True
+        baseline = View(ESTATE, (10339, 394), (211, 8), (44160, 801894),
+                        True, None, (50000, 30000), 6, False, False)
+        self.time += 2
+        self.assertIsNone(self.runflow.tick(baseline, self.time, real_now=100))
+        self.time += 2
+        ready = replace(baseline, amount=(10345, 394))
+        self.assertEqual(self.runflow.tick(ready, self.time, real_now=102), INCOME)
+        self.runflow.dispatched(INCOME, self.time, real_now=102)
+        self.keys.append(INCOME)
+        cooling = replace(ready, amount=EMPTY, balance=EMPTY, available=False, cooldown=299)
+        self.time += .5
+        self.assertIsNone(self.runflow.tick(cooling, self.time, real_now=105))
+        self.time += .3
+        self.assertEqual(self.runflow.tick(replace(cooling, cooldown=297), self.time, real_now=107), ESC)
+        self.assertEqual(self.runflow.session.before, ready)
+        self.assertIsNone(self.runflow.pending)
+        self.assertEqual(self.keys.count(INCOME), 1)
+        self.assertIn('未核对实际到账金额', self.runflow.report())
+
+    def test_high_rate_cooldown_milestone_and_frozen_pending_baseline(self):
+        # 1) 冷却中收益递增：跳过冷却并返回
+        self.runflow.income_status_only = True
+        cd1 = View(ESTATE, (214, 12), (211, 8), (44160, 801894), False, 240, (50000, 30000), 6, False, False)
+        self.time += 2.0
+        self.assertIsNone(self.runflow.tick(cd1, self.time))
+        self.time += 2.0
+        self.assertEqual(self.runflow.tick(replace(cd1, amount=(221, 12), cooldown=238), self.time), ESC)
+        self.keys.append(ESC)
+        self.assertTrue(self.runflow.skipped_cooldown)
+        self.back()
+        self.assertTrue(self.runflow.home)
+
+        # 2) 里程碑可领且每帧收益增长：领完里程碑后收益继续涨，核验通过并接着领普通收益；待核期间冻结 session.before
+        self.setUp()
+        self.runflow.stop_uncertain = True
+        m1 = View(ESTATE, (10339, 394), (211, 8), (44160, 801894), True, None, (20000, 10000), 6, False, True)
+        m2 = replace(m1, amount=(10344, 394))
+        self.time += 2.0
+        self.assertIsNone(self.runflow.tick(m1, self.time))
+        self.time += 2.0
+        self.assertEqual(self.runflow.tick(m2, self.time), BONUS)
+        self.runflow.dispatched(BONUS, self.time)
+        a1 = replace(m2, amount=(10351, 394), balance=(64160, 811894), milestone=(50000, 30000), milestone_ready=False)
+        a2 = replace(a1, amount=(10358, 394))
+        self.time += 2.0
+        self.assertIsNone(self.runflow.tick(a1, self.time))
+        self.time += 2.0
+        self.assertEqual(self.runflow.tick(a2, self.time), INCOME)
+        self.runflow.dispatched(INCOME, self.time)
+        # 发出 INCOME 后若仍见涨字帧，不得覆盖 session.before
+        self.time += 2.0
+        self.assertIsNone(self.runflow.tick(replace(a2, amount=(10365, 394)), self.time))
+        self.time += 2.0
+        self.assertIsNone(self.runflow.tick(replace(a2, amount=(10372, 394)), self.time))
+        self.assertEqual(self.runflow.session.before, a2)

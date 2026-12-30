@@ -12,7 +12,128 @@ except ModuleNotFoundError:
 from src.daily_flow.modules import activity_nav as nav
 
 
+def _observations(events, flags=None):
+    values = iter(events)
+    def observe(mode, frame, task, hit, *, local_only):
+        if flags is not None:
+            flags.append(local_only)
+        return next(values)
+    return observe
+
+
 class NavigationTests(unittest.TestCase):
+    def test_counter_timeout_records_frame_without_interaction(self):
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        native = Mock(is_background=True, window_pos=True)
+        task = Mock()
+        screenshots = []
+        task.screenshot = lambda **kwargs: screenshots.append(kwargs['frame'] is frame)
+        with patch.object(nav, 'observe', _observations([('approach', 'w'), None])), \
+                patch.object(nav, 'monotonic', side_effect=lambda: 15 if task.sleep.call_count > 1 else 0):
+            nav.navigate('coffee', ('approach', 'w'), task, native, Mock(assert_clear=Mock()), Mock(), lambda: frame, lambda _: None)
+        self.assertEqual(screenshots, [True])
+        native.activity_keys.assert_called_once()
+        native.click_client.assert_not_called()
+
+    def test_coffee_card_settles_before_retry_and_remains_visible_for_diagnostics(self):
+        card = ('coffee', (203, 544))
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        for gap, count in [(card, 2), (None, 1), (('coffee', (208, 544)), 1)]:
+            native = Mock(is_background=True, sync_cursor=True)
+            task = Mock()
+            times = [0, 0, .7, 1, 1.5, 2.2, 3, 15]
+            flags = []
+            with self.subTest(gap=gap), patch.object(nav, 'observe', _observations([card, gap]+[card]*5, flags)), \
+                    patch.object(nav, 'monotonic', side_effect=lambda: times[task.sleep.call_count]):
+                nav.navigate('coffee', card, task, native, Mock(assert_clear=Mock()), Mock(), lambda: frame, lambda _: None)
+                self.assertEqual(task.sleep.call_args_list[1].args, (.70,))
+                self.assertEqual(native.click_client.call_count, count)
+                self.assertFalse(flags[-1])
+                self.assertIn('最后识别：咖啡工坊', task.info_set.call_args.args[1])
+                if count == 2:
+                    self.assertEqual(native.click_client.call_args.args[:2], ('activity_coffee', card[1]))
+                else:
+                    self.assertIn('后台导航取消补点', [c.args[0] for c in task.info_set.call_args_list])
+
+    def test_free_entry_retry_requires_continuous_same_target(self):
+        city = ('city', (450, 600))
+        for gap, count in [(city, 2), (None, 1), (('city', (451, 600)), 2), (('city', (456, 600)), 1)]:
+            native = Mock(is_background=True, sync_cursor=True)
+            task = Mock()
+            frame = np.zeros((1080, 1920, 3), np.uint8)
+            observations = [city, city, gap] + [city] * 10
+            with self.subTest(gap=gap), patch.object(nav, 'observe', _observations(observations)), \
+                    patch.object(nav, 'monotonic', side_effect=[0, 0, 0, 1, 1, 1.5, 1.5, 2.2, 2.2, 3, 17]):
+                status = nav.navigate('coffee', city, task, native, Mock(assert_clear=Mock()), Mock(), lambda: frame, lambda _: None)
+            self.assertIn('未确认下一步', status)
+            self.assertEqual(native.click_client.call_count, count)
+            self.assertEqual(native.click_client.call_args_list[0].args[1], (393, 574))
+            if count == 2:
+                self.assertEqual(native.click_client.call_args.args[1], (393, 574))
+
+    def test_recovery_after_first_click_cancels_retry_even_on_same_screen(self):
+        city = ('city', (450, 600))
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        for window_pos in (False, True):
+            native = Mock(is_background=True, sync_cursor=not window_pos, window_pos=window_pos)
+            task = Mock()
+            reads = 0
+
+            def read():
+                nonlocal reads
+                reads += 1
+                return frame.copy()
+
+            with self.subTest(window_pos=window_pos), patch.object(nav, 'observe', return_value=city), \
+                    patch.object(nav, 'monotonic', side_effect=lambda: reads if reads < 7 else 20), \
+                    patch.object(nav, 'recoveries', side_effect=lambda: int(reads >= 2)):
+                status = nav.navigate('coffee', city, task, native, Mock(assert_clear=Mock()), Mock(), read, lambda _: None)
+            self.assertIn('未确认下一步', status)
+            native.click_client.assert_called_once()
+
+    def test_free_entry_retry_cancelled_when_final_hover_frame_crosses_recovery(self):
+        city = ('city', (450, 600))
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        for window_pos in (False, True):
+            native = Mock(is_background=True, sync_cursor=not window_pos, window_pos=window_pos)
+            task, sent, generation = Mock(), [], 0
+
+            def read():
+                nonlocal generation
+                if sent and native.point is not None:
+                    generation += 1
+                return frame
+
+            def click(action, point, verify):
+                native.point = None
+                verify()
+                native.point = point
+                try:
+                    verify()
+                    sent.append(action)
+                finally:
+                    native.point = None
+
+            native.click_client.side_effect = click
+            with (self.subTest(window_pos=window_pos), patch.object(nav, 'observe', return_value=city),
+                  patch.object(nav, 'monotonic', side_effect=lambda: task.sleep.call_count),
+                  patch.object(nav, 'recoveries', side_effect=lambda: generation)):
+                with self.assertRaisesRegex(RuntimeError, '取消补点'):
+                    nav.navigate('coffee', city, task, native, Mock(assert_clear=Mock()), Mock(), read, lambda _: None)
+                self.assertEqual(generation, 1)
+                self.assertEqual(sent, ['activity_city'])
+
+    def test_background_timeout_reports_unchanged_menu_without_retry(self):
+        native, task = Mock(is_background=True), Mock()
+        city = ('city', (450, 600))
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        with patch.object(nav, 'observe', lambda *a, **kw: city), \
+                patch.object(nav, 'monotonic', side_effect=lambda: 17 if task.sleep.call_count > 1 else 0):
+            status = nav.navigate('coffee', city, task, native, Mock(assert_clear=Mock()), Mock(), lambda: frame, lambda _: None)
+        self.assertIn('未确认下一步', status)
+        native.click_client.assert_called_once()
+        task.info_set.assert_called_with('后台导航复核', '城中动向后读取 1 帧，采样像素无变化，最后识别：城中动向')
+
     def run_steps(self, mode, events):
         native, task = Mock(), Mock()
         with patch.object(nav, 'observe', side_effect=events[1:]):
@@ -122,6 +243,9 @@ class BrightSkyTests(unittest.TestCase):
         with patch('src.daily_flow.modules.pc_ui.unique_hit', match):
             for mode in ('coffee', 'vine'):
                 self.assertEqual(nav.observe(mode, frame, task, hit), ('menu', 'esc'))
+            frame[980:1012] = frame[1022:1054]
+            frame[1022:1054] = 0
+            self.assertEqual(nav.observe('coffee', frame, task, hit), ('menu', 'esc'))
         for mode, markers, action in (
                 ('coffee', dict(coffee_nav_cup=(839, 375), coffee_nav_counter=(837, 433)), ('approach', 'w')),
                 ('vine', dict(vine_nav_cards=(944, 266), vine_nav_title=(946, 312)), ('approach', 'w')),

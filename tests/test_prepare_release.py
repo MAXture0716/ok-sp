@@ -60,6 +60,12 @@ class PrepareTests(unittest.TestCase):
         self.assertIn('自动战斗：格挡（#7）；战斗（#9）', text)
         self.assertNotIn('临时提交', text)
 
+    def test_blank_version_advances_the_patch_even_after_nine(self):
+        self.assertEqual(release.next_patch(self.root), NEW)
+        (self.root / release.STABLE_TAGS).write_text('# 正式版\nv1.2.3-beta.1\n', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            release.next_patch(self.root)
+
     def test_existing_lower_and_beta_do_not_write(self):
         before = self.snapshot()
         for target in (OLD, 'v0.0.7', 'v0.0.10-beta.1', 'v0.0.010', 'v0.0.10\n'):
@@ -141,13 +147,15 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(UnicodeDecodeError):
                 self.run_channel_step(OLD, folder)
 
-    def test_only_create_can_write_and_dispatch(self):
+    def test_manual_run_can_only_prepare_or_preview(self):
         workflow = (ROOT / '.github/workflows/prepare-release.yml').read_text(encoding='utf-8')
-        preview, create = workflow.split('\n  create:\n')
+        manual, approved = workflow.split('\n  confirm:\n')
+        preview, create = manual.split('\n  create:\n')
         self.assertIn('contents: read', preview)
         self.assertNotIn(': write', preview)
         self.assertNotIn('--write', preview)
         for job in (preview, create):
+            self.assertIn("github.event_name == 'workflow_dispatch'", job)
             self.assertIn("github.ref == 'refs/heads/main'", job)
             self.assertIn("github.repository == 'Xicheng-Z/ok-sp'", job)
             self.assertIn('ref: refs/heads/main', job)
@@ -161,10 +169,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn(f'git add {release.CONFIG} {release.STABLE_TAGS} README.md CHANGELOG.md', create)
         self.assertNotIn('.github/workflows/release.yml', create)
         self.assertNotIn('--force', create)
+        self.assertIn('pull_request_review:\n    types: [submitted]', workflow)
+        self.assertIn("github.event.review.state == 'approved'", approved)
+        self.assertIn("github.actor == github.repository_owner", approved)
+        self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', approved)
+        self.assertIn('ref: ${{ github.event.pull_request.base.sha }}', approved)
+        self.assertIn('run: python3 -m tools.confirm_release', approved)
+        self.assertIn('needs: confirm', approved)
+        self.assertIn('uses: ./.github/workflows/release.yml', approved)
+        self.assertNotIn('secrets: inherit', approved)
 
     def test_dispatch_checks_the_merge_and_reports_each_duration(self):
         text = (ROOT / '.github/workflows/pr-tests.yml').read_text(encoding='utf-8')
         for part in ('workflow_dispatch:', 'github.event.pull_request.number || inputs.pr',
+                     'Release PR {0} @ {1}', '$VERSION_BRANCH == true',
                      'refs/pull/{0}/merge', '$p1 != "$PR_BASE"', '$p2 != "$PR_HEAD"',
                      'HEAD^{tree}', '准备 $PREPARED', 'CHECK_START - QUEUED', '$(date +%s) - CHECK_START'):
             self.assertIn(part, text)

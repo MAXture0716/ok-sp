@@ -23,6 +23,7 @@ from src.daily_flow.modules import vine, vine_plan, vine_recog as recog, vine_ru
 from src.daily_flow.modules.vine_plan import CLASSIC_POLICY, ES_POLICY, LOCAL_POLICY, POLICIES, Strategy, convert
 from src.daily_flow.modules.vine_rules import MASKED, RANKS, thrown_gone
 from src.daily_flow.vine_engine import advise, es_play, planner, rollout, strategy
+from tests import test_vine_redeal as redeal
 from tests.test_vine_discard import FEATURES, PixelTable, hit_on, scene, step, table
 from tests.test_vine_receipt import DISCARD_KEY, PLAY_KEY, select
 from tests.test_vine_recog import _corner, _state
@@ -245,7 +246,7 @@ def reference(cards):
     n = sorted((order[c[0].upper()] for c in cards), reverse=True)
     same = sorted((n.count(v) for v in set(n)), reverse=True)
     suited = len(cards) == 5 and all(c[1] == cards[0][1] for c in cards)
-    run = len(cards) == 5 and n == list(range(n[0], n[0]-5, -1))
+    run = n == [14, 5, 4, 3, 2] or n == list(range(n[0], n[0]-5, -1))
     points = lambda values: sum(11 if v == 14 else 10 if v > 10 else v for v in values)
     many = [v for v in n if n.count(v) > 1]
     for name, fits, used in (
@@ -487,6 +488,33 @@ def discard(*slots):
 
 
 class LoopTests(unittest.TestCase):
+    def test_twins_after_play_and_discard(self):
+        old = tuple('aY kG jG 9Y 9G 5Y 5Y 3G'.split())
+        original = redeal.text_of
+
+        def labels(scene_of):
+            text = original(scene_of)
+
+            def read_text(frame, task, box):
+                if box == vine.PILE_BOX:
+                    return f'{39-len(chosen)}/52' if game.deals else '39/52'
+                return text(frame, task, box)
+            return read_text
+
+        for chosen, new in (
+                ((0, 1, 2), tuple('jG tG 9Y 9G 6Y 5Y 5Y 3G'.split())),
+                ((0, 1, 2), tuple('kG jG 9Y 9G 6Y 5Y 5Y 3G'.split())),
+                ((0, 1, 2, 3, 4), old)):
+            for make, key in ((play, PLAY_KEY), (discard, DISCARD_KEY)):
+                with self.subTest(new=new, key=key), patch.object(redeal, 'text_of', new=labels):
+                    game = DuplicateTable([old, new], {old: make(*chosen), new: make(*chosen)},
+                                          max_inputs=len(chosen)+2)
+                    self.assertIn('确认提示', game.run())
+                    self.assertEqual(game.inputs, [*map(select, chosen), key, select(0)])
+                    self.assertEqual(game.player.receipts, 1)
+                    self.assertEqual(game.player.strategy.seen, [convert(old[i]) for i in chosen])
+                    self.assertEqual(game.player.strategy.pile, 39-len(chosen))
+
     def test_each_selection_and_submit_happens_once(self):
         for cards, pair in ((KG, (0, 1)), (APART, (0, 3))):
             for make, key in ((play, PLAY_KEY), (discard, DISCARD_KEY)):
@@ -568,8 +596,8 @@ class LoopTests(unittest.TestCase):
                     self.assertIn('确认提示', t.run())
                     self.assertEqual((t.inputs, t.receipts), ([select(0), select(1), DISCARD_KEY, select(4)], 1))
 
-    def test_identical_face_drawn_back_stops_like_before(self):
-        # 真的补来同牌面的牌，与换牌途中的旧牌无法区分：到期停止，不确认、不重发。
+    def test_identical_face_without_pile_stops_like_before(self):
+        # 没读到牌堆，无法区分补回同牌和旧牌尚未离手。到期停止，不确认、不重发。
         t, result = self.run_after((0, 1), NEXT)
         self.assertEqual((t.submits(), t.receipts), ([DISCARD_KEY], 0))
         self.assertIn('画面未恢复', result)
@@ -592,7 +620,7 @@ class LoopTests(unittest.TestCase):
                 self.assertEqual((len(t.submits()), t.receipts), (1, 1))
 
     def test_undecidable_identical_hand_stops_within_the_existing_limit(self):
-        # 打出两张绿 K 又补来两张绿 K：画面与「还没换牌」完全一样，次数和分数变化也不能区分，沿用原来的停止。
+        # 没读到牌堆时，整手一样，单凭次数和分数变化不能确认。
         t, result = self.run_after((0, 1), KG, make=play)
         self.assertEqual((t.submits(), t.receipts), ([PLAY_KEY], 0))
         self.assertIn('画面未恢复', result)

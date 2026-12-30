@@ -5,11 +5,10 @@
 from dataclasses import dataclass
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
 
+from src.atomic_io import atomic_write_json
 from src.daily_flow.modules.training_vision import _read
 
 GROUP = '重案回顾'
@@ -135,14 +134,7 @@ class WeeklyLedger:
             'recorded_at': stamp.isoformat(timespec='seconds'),
         }
         data['exhausted'] = exhausted
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
-        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=self.path.parent, delete=False) as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-            temp = Path(handle.name)
-        temp.replace(self.path)
+        atomic_write_json(self.path, data, ensure_ascii=False, indent=2, trailing_newline=True, fsync=True)
 
     def describe(self, *, now=None):
         """给设置页的账本按钮显示当前 ISO 周的耗尽记录。"""
@@ -174,12 +166,5 @@ class WeeklyLedger:
         if removed == 0:
             return 0
         data['exhausted'] = kept
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
-        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=self.path.parent, delete=False) as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-            temp = Path(handle.name)
-        temp.replace(self.path)
+        atomic_write_json(self.path, data, ensure_ascii=False, indent=2, trailing_newline=True, fsync=True)
         return removed

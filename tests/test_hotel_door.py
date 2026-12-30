@@ -34,6 +34,52 @@ class HotelDoorTest(unittest.TestCase):
             with patch.dict(self.words,{box:words}):
                 self.assertIsNone(hotel_door.read_progress(self.frame,self.task))
 
+    def test_slash_read_as_one_is_checked_with_a_second_reading(self):
+        """12-27 实机：打完停住的画面里「3/8」一直读成「3」「18」，28 秒没认出一次。换 1.5 倍单独读是对的。"""
+        wide, small, again = (30,108,395,281), (40,110,162,217), []
+        self.enterContext(patch.object(hotel_door, '_read_scaled', side_effect=lambda f,t,area,scale: again.append((area, scale)) or near))
+        self.words[wide] = ('进度','3','18','1058','辉煌岁月层级难度1','钩')
+        self.words[small] = ('进度','3','18')
+        near = [('进度',(0,0)), ('3/8',(0,0))]
+        self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((3,8),None))
+        self.assertEqual(hotel_door.counter(self.frame,self.task), (3,8))
+        self.assertEqual(set(again), {(small, 1.5)})
+        for near in ([('进度',(0,0)), (text,(0,0))] for text in ('3/18', '5/8', '3/6', '318', '8/3', '')):
+            with self.subTest(near[1][0]):  # 两遍差的不只是斜杠，或者还是没读到斜杠
+                self.assertIsNone(hotel_door.read_progress(self.frame,self.task))
+                self.assertIsNone(hotel_door.counter(self.frame,self.task))
+        again.clear()
+        self.words[small] = ('进度','4/8')
+        self.assertEqual(hotel_door.counter(self.frame,self.task), (4,8))
+        self.assertEqual(again, [])  # 读得出来就不多读
+
+    def test_words_floating_over_the_corner_do_not_hide_the_number(self):
+        """12-27 实机：商人头上的「补给商店」叠在层级名上；墙上的花纹读成一串字，隔在「进度」和房号中间。"""
+        wide, small = (30,108,395,281), (40,110,162,217)
+        for words in (('进度','4/8','1058','神辉煌罗角层级难度'), ('进度','米米米米','4/8','1058','辉煌岁月层级难度')):
+            with self.subTest(words):
+                self.words.update({wide: words, small: ('进度','4/8')})
+                self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((4,8),None))
+                for alone in (('进度','5/8'), ('进度',), ('4/8',), ()):  # 和整块里的数不一样，或者没读全
+                    self.words[small] = alone
+                    self.assertIsNone(hotel_door.read_progress(self.frame,self.task))
+        self.words.update({wide: ('追踪进度','4/8','悬赏奖励'), small: ('进度','4/8')})  # 不是旅馆的那块字
+        self.assertEqual(hotel_door.room_evidence(self.frame,self.task), (None,None))
+
+    def test_number_written_in_pieces_outvotes_the_small_reading(self):
+        """整块里的房号拆成两截、又隔着背景字时配不上「进度」。写明的分子或分母和单独读的不一样，就不采信单独读的。"""
+        wide, small, both = (30,108,395,281), (40,110,162,217), ('5/12','6/8')
+        for words, wrong in ((('进度','米米','6','/12'), both), (('进度','米米','6/','/12'), both), (('进度','米米','·6','/12'), both),
+                             (('进度','6','米米','/12'), both), (('进度6','米米','/12'), both),
+                             (('进度','米米','6/'), ('5/12',)), (('进度','6','米米'), ('5/12',)), (('进度','米米','/12'), ('6/8',)),
+                             (('进度',), ('12/6',))):  # 整块里没写明，单独读的分子也不能比分母大
+            for level in ('辉煌岁月层级难度', '神辉煌罗角层级难度'):  # 层级名读得出、被挡住，两条路都要拦
+                self.words[wide] = (*words, '1058', level)
+                for alone, room in (('6/12', (6,12)), *((text, None) for text in wrong)):
+                    with self.subTest((words, level, alone)):
+                        self.words[small] = ('进度', alone)
+                        self.assertEqual(hotel_door.read_progress(self.frame,self.task), room)
+
     def test_number_read_in_two_pieces_is_put_together(self):
         """4K 里「6/12」常被拆成「6」和「/12」。五张是同一间房里站着不动时三处各读出来的字，以前都不知道在哪间房。"""
         end, cut = ('515','摩登时代层级难度'), ('进度','6','/12')
@@ -216,6 +262,20 @@ class HotelDoorTest(unittest.TestCase):
                         self.frame[249+i,left:left+width] = gold
                 self.assertFalse(hotel_door.single_tier_bar(self.frame))
 
+    def test_tier_bars_follow_the_brightness_of_their_line(self):
+        """HDR 或滤镜把画面压暗、偏暖时，照前面那行字换算。几条竖线的不能因此算成一条。"""
+        gold = np.array((159, 218, 230))
+        for columns, single, double in (((245,), True, False), ((242, 249), False, True), ((238, 245, 252), False, False)):
+            for tint in (1, .9, .8, .7, (.85, 1, 1.05)):
+                with self.subTest(columns=columns, tint=tint):
+                    self.frame[235:280, 20:300] = 30
+                    self.frame[248:266, 60:225:6] = gold          # 「辉煌岁月层级 难度」
+                    for x in columns:
+                        self.frame[249:264, x:x+2] = gold
+                    seen = (self.frame*np.array(tint)).clip(0, 255).astype(np.uint8)
+                    self.assertEqual(hotel_door.single_tier_bar(seen), single)
+                    self.assertEqual(hotel_door.double_tier_bar(seen), double)
+
     def test_every_level_writes_the_same_line(self):
         """「窃语与秘辛」比另外两个多一个字，难度往右挪一个字。"""
         for name, dx in (('辉煌岁月', 0), ('窃语与秘辛', 22), ('摩登时代', 0)):
@@ -286,3 +346,154 @@ class HotelDoorTest(unittest.TestCase):
         self.assertTrue(hotel_door.room_prompt(self.frame, self.task, allow_reward_line=True))
         # 末房 12/12 不作为选门提示
         self.assertFalse(hotel_door.room_prompt(self.frame, self.task, progress=(12, 12), allow_reward_line=True))
+
+    def test_counter_strips_specks_accepts_both_orders_and_rejects_invalid_values(self):
+        for words, expected in (
+                (('6/8', '进度'), (6, 8)),
+                (('6/12进度',), (6, 12)),
+                (('·进度', '·6/8'), (6, 8)),
+                (('·6/8·', '·进度·'), (6, 8)),
+                (('6', '/12', '进度'), (6, 12)),
+                (('6/', '/12', '进度'), (6, 12)),
+                (('·6', '·', '/12', '进度'), (6, 12)),
+                (('进度', '8/', '/12'), (8, 12)),
+                (('进度', '11', '/12'), (11, 12)),
+                (('进度6//12',), (6, 12)),
+                (('６／８', '进度'), (6, 8)),
+                (('进度', '12/6'), None),
+                (('9/8', '进度'), None),
+                (('进度', '0/12'), None),
+                (('0/12', '进度'), None),
+                (('进度', '1/0'), None),
+                (('进度', '100/120'), None),
+                (('4/8',), None),
+                (('本周进度', '2/6'), None),
+                (('追踪进度', '4/8'), None),
+                (('进度', '击败所有敌人', '2/6'), None),
+                (('进度', '4/8', '其他'), None),
+                (('4/8', '其他', '进度'), None),
+                (('进度', '4/8', '5/8'), None),
+                (('4/8', '进度', '5/8'), None),
+                (('进度', '4/8/12'), None),
+                (('6进度/12',), None),
+                (('进度', '/12'), None),
+                (('进度', '6/'), None),
+                (('·',), None),
+        ):
+            with self.subTest(words=words), patch.object(hotel_door, '_read', return_value=words):
+                self.assertEqual(hotel_door.counter(None, None), expected)
+
+    def test_counter_slash_as_one_supports_reversed_order_and_specks(self):
+        small = (40, 110, 162, 217)
+        for raw_words, scaled_words, expected in (
+                (('·3', '18', '·进度'), [('3/8', (0, 0)), ('进度', (0, 0))], (3, 8)),
+                (('3', '18', '进度'), [('·进度', (0, 0)), ('３／８', (0, 0))], (3, 8)),
+                (('·进度', '3', '18'), [('3/8', (0, 0)), ('·进度', (0, 0))], (3, 8)),
+                (('3', '18', '进度'), [('3/18', (0, 0)), ('进度', (0, 0))], None),
+                (('3', '18', '进度'), [('8/3', (0, 0)), ('进度', (0, 0))], None),
+        ):
+            with self.subTest(raw=raw_words, scaled=scaled_words):
+                self.words[small] = raw_words
+                with patch.object(hotel_door, '_read_scaled', return_value=scaled_words):
+                    self.assertEqual(hotel_door.counter(self.frame, self.task), expected)
+
+    def test_missing_numerator_reversed_or_denoised_small_crop_preserves_detail_tier_and_requires_detail(self):
+        """宽裁区缺分子且小裁区依赖逆序或去噪才成立时，沿用三裁区核验：保留细裁区高难度证据，细裁区为空或冲突时拒收。"""
+        wide, detail, small, line = (30, 108, 395, 281), (38, 108, 329, 278), (40, 110, 162, 217), (28, 235, 410, 280)
+        self.words[wide] = ('进度', '/8', '980', '辉煌岁月层级难度I')
+        self.words[line] = ('辉煌岁月层级难度I',)
+        small_variants = (
+            ('6/8', '进度'),
+            ('·6/8', '·进度'),
+            ('6/8进度',),
+            ('·进度', '6/8'),
+            ('·进度 6/8',),
+            ('进度', '·6/8'),
+            ('进度', '·', '6/8'),
+            ('·进度', '·6/8'),
+        )
+        for small_words in small_variants:
+            self.words[small] = small_words
+            # 细裁区含明确高难度 III：必须优先返回 III，不可降成 I
+            self.words[detail] = ('6/8', '进度', '980', '辉煌岁月层级难度III')
+            with self.subTest(case='hard_tier_iii', small=small_words):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((6, 8), 'III'))
+            # 细裁区为空：必须拒收，不可仅凭小裁区提前放行
+            self.words[detail] = ()
+            with self.subTest(case='empty_detail', small=small_words):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), (None, None))
+            # 细裁区房号冲突：必须拒收
+            self.words[detail] = ('7/8', '进度', '980', '辉煌岁月层级难度I')
+            with self.subTest(case='detail_mismatch', small=small_words):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), (None, None))
+            # 三裁区房号一致且均为难度 I：正常放行
+            self.words[detail] = ('6/8', '进度', '980', '辉煌岁月层级难度I')
+            with self.subTest(case='consistent_i', small=small_words):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((6, 8), 'I'))
+        # 宽裁区完全缺房号（仅有进度）且小裁区逆序或带点去噪时，同样沿用三裁区核验
+        self.words[wide] = ('进度', '980', '辉煌岁月层级难度I')
+        for small_words in (('6/8', '进度'), ('·进度', '6/8'), ('进度', '·6/8')):
+            self.words[small] = small_words
+            self.words[detail] = ('6/8', '进度', '980', '辉煌岁月层级难度III')
+            with self.subTest(case='no_counter_iii', small=small_words):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((6, 8), 'III'))
+            self.words[detail] = ()
+            with self.subTest(case='no_counter_empty', small=small_words):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), (None, None))
+        # 宽裁区已有完整 4/8（仅被漂浮字或残缺层级名打断）时，逆序与带点小裁区仍可直接复核
+        self.words[wide] = ('进度', '米米米米', '4/8', '1058', '辉煌岁月层级难度')
+        self.words[detail] = ()
+        for small_words in (('4/8', '进度'), ('·进度', '4/8'), ('进度', '·4/8')):
+            self.words[small] = small_words
+            with self.subTest(case='complete_wide', small=small_words):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((4, 8), None))
+
+    def test_missing_numerator_denoised_forward_via_real_read_region_words(self):
+        """经真实 ocr.read_region_words() 验证正向带点小裁区：'·进度 6/8' 与 '进度 ·6/8' 绝不可跳过细裁区高难度 III。"""
+        from src.daily_flow import ocr
+        by_shape = {
+            (2 * (281 - 108), 2 * (395 - 30)): ('进度', '/8', '980', '辉煌岁月层级难度I'),
+            (2 * (280 - 235), 2 * (410 - 28)): ('辉煌岁月层级难度I',),
+        }
+        detail_shape = (2 * (278 - 108), 2 * (329 - 38))
+        small_shape = (2 * (217 - 110), 2 * (162 - 40))
+
+        def fake_ocr(*, frame, **_kw):
+            return [SimpleNamespace(name=w) for w in by_shape.get(frame.shape[:2], ())]
+
+        task = SimpleNamespace(ocr=fake_ocr)
+        with patch.object(hotel_door, '_read', ocr.read_region_words):
+            for small_tokens in (('·进度', '6/8'), ('·进度 6/8',), ('进度', '·6/8')):
+                by_shape[small_shape] = small_tokens
+                by_shape[detail_shape] = ('6/8', '进度', '980', '辉煌岁月层级难度III')
+                with self.subTest(case='real_ocr_iii', small=small_tokens):
+                    self.assertEqual(hotel_door.room_evidence(self.frame, task), ((6, 8), 'III'))
+                by_shape[detail_shape] = ()
+                with self.subTest(case='real_ocr_empty', small=small_tokens):
+                    self.assertEqual(hotel_door.room_evidence(self.frame, task), (None, None))
+                by_shape[detail_shape] = ('6/8', '进度', '980', '辉煌岁月层级难度I')
+                with self.subTest(case='real_ocr_i', small=small_tokens):
+                    self.assertEqual(hotel_door.room_evidence(self.frame, task), ((6, 8), 'I'))
+
+    def test_missing_numerator_scaled_double_slash_preserves_detail_tier_and_requires_detail(self):
+        """1.5x 缩放复读出现双斜杠（如 '进度 3/ /8'）时：counter() 仍容错，但 room_evidence() 必须走三裁区保留高难度并拦截空/冲突细裁区。"""
+        wide, detail, small, line = (30, 108, 395, 281), (38, 108, 329, 278), (40, 110, 162, 217), (28, 235, 410, 280)
+        self.words[wide] = ('进度', '/8', '980', '辉煌岁月层级难度I')
+        self.words[line] = ('辉煌岁月层级难度I',)
+        self.words[small] = ('进度', '3', '18')
+        scaled = [('进度', (0, 0)), ('3/', (0, 0)), ('/8', (0, 0))]
+        with patch.object(hotel_door, '_read_scaled', return_value=scaled):
+            self.assertEqual(hotel_door.counter(self.frame, self.task), (3, 8))
+            for tier in ('II', 'III', 'IV', 'V'):
+                self.words[detail] = ('3/8', '进度', '980', f'辉煌岁月层级难度{tier}')
+                with self.subTest(case='hard_tier', tier=tier):
+                    self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((3, 8), tier))
+            self.words[detail] = ()
+            with self.subTest(case='empty_detail'):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), (None, None))
+            self.words[detail] = ('7/8', '进度', '980', '辉煌岁月层级难度I')
+            with self.subTest(case='detail_mismatch'):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), (None, None))
+            self.words[detail] = ('3/8', '进度', '980', '辉煌岁月层级难度I')
+            with self.subTest(case='consistent_i'):
+                self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((3, 8), 'I'))

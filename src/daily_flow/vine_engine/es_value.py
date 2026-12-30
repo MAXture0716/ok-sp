@@ -1,4 +1,5 @@
 # silverpalace-auto/es_value.py @ 4adeadae3c4447825361ec185c0d352c5e1f01ca
+# b796ac5d 的知情者由本项目补充估值。
 # Copyright (c) 2026 Gloaming02 · MIT · licenses/silverpalace-auto-MIT.txt
 """Production E_s shop valuation, frozen six-round horizon."""
 from functools import lru_cache
@@ -11,9 +12,12 @@ TARGETS = (150,225,300,1500,2250,3000,4000,6000,8000,10000,15000,20000,25000,375
 CORE = {'双射之冠', '饱和集'}
 MODELED = set('储君之冠 偶合之冠 首秀 上流阶层 加冕 金月之冠 霜雪之冠 血蔷之冠 长风之冠 奇数至上 偶数至上 安可 穷途之冠 '
               '节俭 同谋 双子之冠 双射之冠 孪生之冠 默契之冠 二进之冠 同乐之冠 镜中之冠 血亲之冠 亲与爱 顺与从 流淌之冠 '
+              '公信之冠 孤行之冠 稳定结构 群像 奇巧之冠 众者之冠 '
               '承继之冠 最后一战 饱和集 弃子之冠 互斥集 辐射 同盟 跳跃 苦修 特权 白银生长'.split())
 IDS = {'穷途之冠': 'qiongtu', '同盟': 'alliance', '辐射': 'radiate', '苦修': 'kuxiu'}
-GROWTH = {'双射之冠': ('red', 8 * 1.5), '饱和集': ('red', 4 * 1.0), '苦修': ('mult', .3 * .5)}
+# 红蔷薇和劳伦各取 16 回合，每回合 4 手。单带孤行有 156 张未计分，单带稳定有 10 手恰好两张未计分。
+GROWTH = {'双射之冠': ('red', 8 * 1.5), '饱和集': ('red', 4 * 1.0), '苦修': ('mult', .3 * .5),
+          '孤行之冠': ('red', 4 * 156 / 32), '稳定结构': ('red', 10 * 10 / 32)}
 
 
 @lru_cache(maxsize=32)
@@ -106,16 +110,18 @@ class ValueShop:
             if n in market.LAGER:
                 h, b, r = market.LAGER[n]; a, c = st['levels'].get(h, advise.BASE[h])
                 yield ('buy', slot, None, dict(st, levels=dict(st['levels'], **{h: [a + b, c + r]})), item['price'], 0)
-            elif n in MODELED and n not in held:
+            elif n in MODELED and n not in held and market.matches_effect(n, item.get('desc', '')):
                 if st.get('no_face') and n in ('加冕', '上流阶层', '首秀', '安可'):
                     continue
                 rec = self.rec_for(item)
                 if free > 0:
+                    if not market.compatible(n, held):
+                        continue
                     yield ('buy', slot, None, dict(st, knowers=st['knowers'] + [rec]), item['price'], 1)
                 else:
                     for i, k in enumerate(st['knowers']):
                         credit = self.refund(k)
-                        if credit is None:
+                        if credit is None or not market.compatible(n, held - {k['name']}):
                             continue
                         after = [x for j, x in enumerate(st['knowers']) if j != i] + [rec]
                         yield ('swap', slot, i, dict(st, knowers=after), item['price'] - credit, 0)

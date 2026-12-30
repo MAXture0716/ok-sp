@@ -48,12 +48,22 @@ class StarSessionSamplingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "后台输入模式不支持自动历练，未发送输入"):
             self.make_session(auto_rate=True)
 
+    def test_walking_probe_keeps_fast_recognition_without_star_scan(self):
+        from src.daily_flow.modules import training_reward_star
+
+        with (patch.object(tr, "recognize", return_value=tr.Scene("reward_world")) as recognize,
+              patch.object(training_reward_star, "daily_star_point") as detect):
+            view = self.make_session(auto_rate=True).sample(reward=True, walking=True)
+        self.assertTrue(recognize.call_args.kwargs["walking"])
+        self.assertFalse(view.reward_star_checked)
+        detect.assert_not_called()
+
     def test_star_is_sampled_only_for_auto_rate_reward_frames(self):
         from src.daily_flow.modules import training_reward_star
 
         cases = (
             ("reward_world", True, True, True),
-            ("reward_prompt", True, True, True),
+            ("reward_prompt", True, True, False),
             ("reward_walk", True, True, True),
             ("reward_world", False, True, False),
             ("reward_world", True, False, False),
@@ -84,6 +94,15 @@ class StarSessionSamplingTests(unittest.TestCase):
         detect.assert_called_once_with(self.frame)
         self.assertIs(view.reward_star_checked, True)
         self.assertIsNone(view.reward_star)
+
+    def test_daily_walk_probe_checks_only_panel_template(self):
+        session = tr.open_session(self.task, self.native, self.lease, target=tr.EXERCISE,
+                                  settings=lambda: None, navigable=True, auto_rate=True)
+        with patch.object(tr, 'recognize', side_effect=AssertionError('unexpected full recognition')), \
+                patch.object(tr, 'unique_hit', side_effect=[None, (500, 300)]) as hit:
+            self.assertEqual(session.walk_probe(), (None, None))
+            self.assertEqual(session.walk_probe(), ('reward_panel', None))
+        self.assertEqual([c.args[2].name for c in hit.call_args_list], ['sp_auto_training_payout']*2)
 
     def test_walk_probe_uses_lightweight_frame_check_without_full_recognition(self):
         from src.daily_flow.modules import training_reward_star
@@ -131,6 +150,16 @@ class StarRewardFlowTests(unittest.TestCase):
         self.assertFalse(self.journal.has_pending())
 
     def test_auto_rate_star_aims_then_uses_one_hold_with_taps_before_existing_reward(self):
+        self.run_star_approach(delay=False)
+
+    def test_delayed_star_appears_during_stationary_wait_before_return(self):
+        self.run_star_approach(delay=True)
+
+    def test_sweep_discovers_star_before_return(self):
+        self.run_star_approach(True, search=True)
+
+    def run_star_approach(self, delay, search=False):
+        searched = []
         state = [self.first]
         clicks, sweeps, walks, taps = [], [], [], []
 
@@ -178,6 +207,9 @@ class StarRewardFlowTests(unittest.TestCase):
 
         def sweep(direction, guard, observe, *, max_seconds=10.0, speed=None):
             guard()
+            if search and not searched:
+                searched.append(direction)
+                return observe()
             current = state[0]
             self.assertEqual((current.page, current.reward_star), ("reward_world", (1000, 400)))
             self.assertTrue(current.reward_star_checked)
@@ -196,10 +228,18 @@ class StarRewardFlowTests(unittest.TestCase):
             state[0] = tr.Scene("reward_world", reward_star=(1000, 400), reward_star_checked=True)
             return "模拟战斗结束"
 
-        with patch.object(tr.combat, "run_combat", side_effect=combat):
-            message = tr.execute(self.task, native, Mock(), self.journal, lambda _reward: state[0],
-                                 lambda: None, auto_rate=True)
+        def sample(reward):
+            if delay and reward and state[0].page == 'reward_world' and ((search and not searched) or not any(
+                    c.args == (.35,) for c in pause.call_args_list)):
+                return tr.replace(state[0], reward_star=None)
+            return state[0]
 
+        with patch.object(tr.combat, "run_combat", side_effect=combat), patch.object(self.task, 'sleep', wraps=self.task.sleep) as pause:
+            message = tr.execute(self.task, native, Mock(), self.journal, sample,
+                                 lambda: None, auto_rate=True, prepare=Mock(side_effect=AssertionError("星芒路线不能回传")))
+
+        self.assertEqual(sum(c.args == (.35,) for c in pause.call_args_list), int(delay))
+        self.assertEqual(len(searched), int(search))
         self.assertIn("已显示双倍奖励", message)
         self.assertEqual(sweeps, [("right", tr.AIM_FINE_SECONDS, tr.AIM_FINE_SPEED)])
         self.assertEqual([(b, s) for b, s, _ in walks], [(("w", "shift"), 6.0)])
@@ -210,6 +250,21 @@ class StarRewardFlowTests(unittest.TestCase):
                             for call in self.task.info_set.call_args_list))
 
     def test_walk_probe_stops_on_reward_panel_without_extra_f_and_keeps_reward(self):
+        # 首拍前、第一拍刚结束、两拍之间、第二拍刚结束分别出现面板。
+        for at, taps in ((1, 0), (2, 1), (3, 1), (4, 2)):
+            with self.subTest(panel_at=at):
+                self._panel_during_walk(at, taps)
+
+    def test_drift_then_delayed_panel_does_not_restart_or_repeat_f(self):
+        self._panel_during_walk(2, 1, drift=(1021, 1021), delay=3)
+
+    def test_one_frame_of_drift_is_rechecked_before_any_new_tap(self):
+        self._panel_during_walk(2, 1, drift=(1021, 975))
+
+    def _panel_during_walk(self, panel_at, expected_taps, drift=(), delay=0):
+        offsets = iter(drift)
+        delayed = iter(['reward_walk'] * delay)
+
         def single():
             return tr.Scene("single", (1132, 762), 240, alternate=(1314, 611))
 
@@ -241,7 +296,7 @@ class StarRewardFlowTests(unittest.TestCase):
             self.assertEqual(seconds, 6.0)
             self.assertTrue(callable(release_when))
             walks.append((buttons, seconds))
-            # 模拟长按期间每个 F 节拍后的新帧观察；命中面板后必须立刻返回 True 松手。
+            # 发现面板后必须立即结束本次长按。
             for _ in range(10):
                 if release_when():
                     return
@@ -254,9 +309,14 @@ class StarRewardFlowTests(unittest.TestCase):
 
         def probe():
             probes.append(1)
-            if len(probes) == 1:
-                return None, (966, 400)  # 第一拍后星芒仍居中，可继续。
-            state[0] = single()  # 第二拍后轻量新帧先看到面板，完整 sample 才会判单/双倍。
+            if len(probes) < panel_at:
+                return None, (966, 400)
+            offset = next(offsets, None)
+            if offset is not None:
+                if delay:
+                    state[0] = single()
+                return None, (offset, 400)
+            state[0] = single()
             return "reward_panel", None
 
         native = SimpleNamespace(click_client=click, activity_keys=keys,
@@ -268,25 +328,44 @@ class StarRewardFlowTests(unittest.TestCase):
                                 reward_star_checked=True, energy=240)
             return "模拟战斗结束"
 
+        def sample(_reward):
+            if state[0].page == 'single':
+                page = next(delayed, None)
+                if page:
+                    return tr.Scene(page)
+            return state[0]
+
         ticks = iter(range(1, 10000))
         with patch.object(time, "monotonic", side_effect=lambda: next(ticks)):
             with patch.object(tr.combat, "run_combat", side_effect=combat):
                 message = tr.execute(self.task, native, Mock(), self.journal,
-                                     lambda _reward: state[0], lambda: None, auto_rate=True,
+                                     sample, lambda: None, auto_rate=True,
                                      walk_probe=probe)
 
         self.assertIn("已显示双倍奖励", message)
         self.assertEqual(walks, [(("w", "shift"), 6.0)])
-        self.assertEqual(taps, ["f", "f"])
-        self.assertEqual(len(probes), 2)
+        self.assertEqual(taps, ["f"] * expected_taps)
+        self.assertEqual(len(probes), panel_at + len(drift) - int(bool(delay)))
         self.assertEqual(clicks, ["training_enter", "training_single",
                                   "training_confirm", "training_result"])
         self.assertFalse(self.journal.has_pending())
         logs = " ".join(str(call.args) for call in self.task.info_set.call_args_list)
-        self.assertIn("提前松开：新帧确认单倍/双倍面板已出现", logs)
-        self.assertIn("连点 F 2 次", logs)
+        if delay:
+            self.assertIn("松键后第 4 帧 single", logs)
+            self.assertIn("星芒已偏离中线", logs)
+        else:
+            self.assertIn("提前松开：新帧确认单倍/双倍面板已出现", logs)
+        self.assertIn(f"连点 F {expected_taps} 次", logs)
 
     def test_walk_probe_lost_star_releases_hold_and_does_not_tap_again(self):
+        self._unconfirmed_walk(None)
+
+    def test_persistent_drift_and_walk_page_stop_the_whole_round(self):
+        self._unconfirmed_walk((1021, 400))
+
+    def _unconfirmed_walk(self, point):
+        from src.daily_flow.window_retry import INTERRUPTIONS
+        self.addCleanup(INTERRUPTIONS.clear)
         state = [self.first]
         clicks, walks, taps, probes = [], [], [], []
 
@@ -312,7 +391,9 @@ class StarRewardFlowTests(unittest.TestCase):
 
         def probe():
             probes.append(1)
-            return None, None
+            if point:
+                state[0] = tr.Scene('reward_walk')
+            return None, point
 
         native = SimpleNamespace(click_client=click, activity_keys=keys,
                                  activity_tap_during_hold=tap, walk_probe=probe)
@@ -329,9 +410,10 @@ class StarRewardFlowTests(unittest.TestCase):
                     tr.execute(self.task, native, Mock(), self.journal,
                                lambda _reward: state[0], lambda: None, auto_rate=True,
                                walk_probe=probe)
-        self.assertIn("提前松手原因：新帧未见领奖星芒", str(caught.exception))
-        self.assertEqual(taps, ["f"])
-        self.assertEqual(probes, [1])
+        self.assertIn("仍在战后移动页" if point else "提前松手原因：新帧未见领奖星芒", str(caught.exception))
+        self.assertEqual(INTERRUPTIONS.hard_stop, str(caught.exception))
+        self.assertEqual(taps, [])
+        self.assertEqual(probes, [1, 1] if point else [1])
         self.assertEqual(clicks, ["training_enter"])
         self.assertEqual(walks, [(("w", "shift"), 6.0)])
         self.assertFalse(self.journal.has_pending())
@@ -379,9 +461,8 @@ class StarRewardFlowTests(unittest.TestCase):
                     tr.execute(self.task, native, Mock(), self.journal,
                                lambda _reward: state[0], lambda: None, auto_rate=True,
                                walk_probe=probe)
-        self.assertIn("提前松手原因：观察异常（RuntimeError: 窗口或前台校验失败）",
-                      str(caught.exception))
-        self.assertEqual(taps, ["f"])
+        self.assertIn("窗口或前台校验失败", str(caught.exception))
+        self.assertEqual(taps, [])
         self.assertEqual(probes, [1])
         self.assertEqual(clicks, ["training_enter"])
         self.assertEqual(walks, [(("w", "shift"), 6.0)])
@@ -405,7 +486,7 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
                         reward_star_checked=True, energy=240)
 
     def _flow(self, *, reward_world, sweep=None, turn=None, available=None,
-              state=None, sweeps=None, record=None):
+              state=None, sweeps=None, record=None, walk_probe=None, watch=None):
         state = state if state is not None else {"current": None, "settle": []}
         if state["current"] is None:
             state["current"] = self.first
@@ -444,12 +525,19 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
 
         def keys(buttons, seconds, guard, release_when=None):
             guard()
-            if buttons == ("w", "shift"):
+            if buttons == ("a",):
+                self.assertEqual(seconds, .12)
+                record.setdefault("sidesteps", []).append(buttons)
+                state["current"] = state["after_left"]
+            elif buttons == ("w", "shift"):
                 self.assertEqual(seconds, 6.0)
                 self.assertTrue(callable(release_when))
                 walks.append((buttons, seconds, release_when))
-                self.assertIs(release_when(), False)
-                state["current"] = tr.Scene("reward_prompt", energy=240)
+                try:
+                    self.assertIs(release_when(), False)
+                    state["current"] = tr.Scene("reward_prompt", energy=240)
+                finally:
+                    record["released"] = True
             elif buttons == ("f",):
                 self.assertEqual(seconds, .06)
                 state["current"] = single()
@@ -463,6 +551,8 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
 
         native = SimpleNamespace(click_client=click, activity_keys=keys,
                                  activity_tap_during_hold=tap)
+        if watch is not None:
+            native.watch_player = watch
         if sweep is not None:
             native.training_aim_sweep = sweep
         if turn is not None:
@@ -474,14 +564,123 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
             self.assertIs(wait_reason, tr.wait_for_clock)
             self.assertEqual(resume_wait, 12)
             state["current"] = reward_world
+            state["settle"].extend(state.get("after_combat", []))
             return "模拟战斗结束"
 
         with patch.object(tr.combat, "run_combat", side_effect=combat):
             message = tr.execute(self.task, native, Mock(), self.journal, sample,
-                                 lambda: None, auto_rate=True)
+                                 lambda: None, auto_rate=True, walk_probe=walk_probe)
         self.assertFalse(self.journal.has_pending())
         return SimpleNamespace(message=message, clicks=clicks, walks=walks,
                                taps=taps, sweeps=sweeps)
+
+    def _crossings(self, after_left, record, *, before_left=None, watch=None):
+        from src.daily_flow.window_retry import INTERRUPTIONS
+        self.addCleanup(INTERRUPTIONS.clear)
+        state = {"current": None, "settle": [], "after_left": after_left}
+        # 停稳读数来自实机，纵坐标为模拟值。两次越线后原地复读。
+        trajectory = iter(((845, 829), (1031, 1046), (857, 850), (978, 948)))
+
+        def sweep(direction, guard, observe, **kw):
+            guard()
+            x, steady = next(trajectory)
+            state["current"] = self._star(x)
+            observed = observe()
+            self.assertIsNotNone(observed)
+            state["settle"].append(self._star(steady))
+            if steady == 1046 and before_left is not None:
+                state["settle"].append(before_left)
+            return observed
+
+        return self._flow(reward_world=self._star(1120), state=state, sweep=sweep,
+                          record=record, watch=watch)
+
+    def test_repeated_crossings_shift_once_and_aim_again_before_sprint(self):
+        record = {}
+        result = self._crossings(self._star(1074), record)
+        self.assertEqual(record['sidesteps'], [('a',)])
+        self.assertEqual(len(result.walks), 1)
+        self.assertEqual(result.clicks.count("training_confirm"), 1)
+
+    def test_prompt_before_or_after_sidestep_avoids_sprint(self):
+        for before in (True, False):
+            prompt = tr.Scene("reward_prompt", energy=240)
+            record = {}
+            result = self._crossings(prompt, record, before_left=prompt if before else None)
+            self.assertEqual(len(record.get('sidesteps', [])), int(not before))
+            self.assertFalse(result.walks)
+            self.assertEqual(result.clicks.count("training_confirm"), 1)
+
+    def test_unknown_or_moving_target_stops_without_blind_step(self):
+        for before in (tr.Scene("unknown"), self._star(908), self._star(1046, 470)):
+            record = {}
+            with self.assertRaisesRegex(RuntimeError, "位置不稳定"):
+                self._crossings(self._star(960), record, before_left=before)
+            self.assertNotIn("sidesteps", record)
+            self.assertEqual(record["clicks"], ["training_enter"])
+            self.assertFalse(record["walks"] or record["taps"])
+
+    def test_no_blind_walk_if_target_is_lost_after_sidestep(self):
+        record = {}
+        with self.assertRaisesRegex(RuntimeError, "位置不稳定"):
+            self._crossings(tr.Scene("reward_world", reward_star_checked=True), record)
+        self.assertEqual(record['sidesteps'], [('a',)])
+        self.assertFalse(record['walks'] or record['taps'])
+        self.assertFalse(self.journal.has_pending())
+
+    def test_short_physical_movement_is_retained_but_synthetic_input_is_ignored(self):
+        from contextlib import nullcontext
+        from src.daily_flow.player_input import PlayerInput
+        player = PlayerInput()
+        item = SimpleNamespace(header=SimpleNamespace(device=0, type=1),
+                               data=SimpleNamespace(keyboard=SimpleNamespace(key=65, flags=0)))
+        player.feed(item, 1.)
+        self.assertFalse(player.movement_pressed)
+        item.header.device = 1
+        player.feed(item, 2.)
+        item.data.keyboard.flags = 1
+        player.feed(item, 2.08)
+        self.assertFalse(player.acting(2.10))
+        record = {}
+        with self.assertRaisesRegex(RuntimeError, "手动方向键"):
+            self._crossings(self._star(960), record, watch=lambda: nullcontext(player))
+        self.assertFalse(record['walks'] or record['taps'] or record.get('sidesteps'))
+        self.assertEqual(record['clicks'], ['training_enter'])
+
+    def test_centered_glare_disappears_or_jumps_before_sprint(self):
+        for repeats, second in ((2, None), (2, (836, 400)), (3, (960, 520)), (4, (836, 400))):
+            with self.subTest(repeats=repeats, second=second):
+                record = {}
+                initial = self._star(939)
+                state = {"current": None, "settle": [],
+                         "after_combat": [initial] * repeats + [tr.replace(initial, reward_star=second)]}
+                with self.assertRaisesRegex(RuntimeError, '位置不稳定'):
+                    self._flow(reward_world=initial, state=state, record=record)
+                self.assertEqual((record["walks"], record["taps"]), ([], []))
+
+    def test_reconnect_after_f_releases_before_wait_and_never_retries_or_submits(self):
+        from src.daily_flow import reconnect
+        state = {"current": None, "settle": []}
+        record = {}
+        self.addCleanup(reconnect._spent.reset, reconnect._spent.set(0.))
+        self.addCleanup(reconnect._recoveries.reset, reconnect._recoveries.set(0))
+
+        def resume():
+            self.assertTrue(record.get("released"))
+            state["current"] = tr.Scene("single", energy=240)
+            return state["current"]
+
+        def probe():
+            if record["taps"]:
+                reconnect.wait(self.task, resume, lambda: None)
+            return None, (960, 400)
+
+        with self.assertRaisesRegex(RuntimeError, "重连.*single.*未补按"):
+            self._flow(reward_world=self._star(960), state=state, record=record, walk_probe=probe)
+        self.assertEqual(record["taps"], ["f"])
+        self.assertEqual(len(record["walks"]), 1)
+        self.assertEqual(record["clicks"], ["training_enter"])
+        self.assertFalse(self.journal.has_pending())
 
     def test_guide_then_coarse_mid_fine_and_settle_recheck_before_reward(self):
         state = {"current": None, "settle": []}
@@ -614,7 +813,9 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
         self.assertIn("已对中：领奖点 x=952", logs)
 
     def test_capability_query_controls_sweep_even_if_method_exists(self):
-        sweep = lambda: None
+        def sweep():
+            return None
+
         self.assertTrue(tr._can_aim_sweep(SimpleNamespace(training_aim_sweep=sweep)))
         self.assertFalse(tr._can_aim_sweep(SimpleNamespace(
             training_aim_sweep=sweep, training_aim_sweep_available=lambda: False)))

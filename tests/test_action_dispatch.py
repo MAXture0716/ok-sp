@@ -1,17 +1,24 @@
-"""ActionGateway.dispatch 在驱动之前失败时的待核记录处理（#27）。
+"""ActionGateway.dispatch 在驱动之前失败（#27）、驱动在按下前拒绝（#143）时的待核记录处理。
 
 只用临时目录、模拟时钟和记录调用次数的驱动，不碰真实待核文件。
 """
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src.daily_flow.actions import ActionGateway, WindowLeaseManager
 from src.daily_flow.contracts import ActionPlan
+from src.daily_flow import extras
+from src.daily_flow.contracts import ModuleStatus
 from src.daily_flow.journal import ActionJournal, PendingOperationError
+from src.daily_flow.modules.reward_types import ESC, Target
+from src.daily_flow.modules.reward_ui import NativeRewardDriver
+from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT, WindowTemporarilyBlocked, blocked, hard_stop
+from tests import test_menu_pending as menu, test_roam_pending as roam
 
 
 class Cancelled(Exception):
@@ -346,6 +353,347 @@ class WithdrawWarningTests(DispatchCase):
         with self.assertNoLogs('src.daily_flow.actions', 'WARNING'), self.assertRaises(RuntimeError):
             self.dispatch()
         self.assertFalse(self.journal.has_pending())
+
+
+class Native:
+    """和 LiveInput 同名的点击。steps 依次执行，抛错就停在那一步。"""
+    pending = None
+
+    def __init__(self, *steps, after=lambda: None):
+        self.steps, self.after, self.sends = steps, after, 0
+
+    def press(self):
+        self.pressed = True
+
+    def click_client(self):
+        for step in self.steps:
+            step()
+
+    def send(self, action, boxes):
+        self.sends += 1
+        self.click_client()
+        self.after()
+
+
+def raises(error):
+    def step():
+        raise error
+    return step
+
+
+class RefusedBeforePressTests(DispatchCase):
+    """驱动按下前拒绝：撤回这一笔。只要可能按过，就和以前一样留着。"""
+
+    def setUp(self):
+        super().setUp()
+        INTERRUPTIONS.clear()
+        self.addCleanup(INTERRUPTIONS.clear)
+        self.mail, self.legacy = self.dir / 'daily-pending-mail.json', self.journal.legacy_path
+
+    def refuse(self, driver, kind=WindowTemporarilyBlocked, **kwargs):
+        self.driver = driver
+        with self.assertRaises(kind) as caught:
+            self.dispatch(**kwargs)
+        self.assertEqual(driver.sends, 1)
+        return caught.exception
+
+    def test_refused_press_withdraws_only_its_own_record(self):
+        def others():
+            self.mail.write_bytes(b'{"token": "mail:mail-1:1"}\r\n')
+            self.legacy.write_bytes(b'old')
+        error = blocked('所选窗口不在前台，已停止输入。')
+        with self.assertNoLogs('src.daily_flow.actions', 'WARNING'):
+            self.assertIs(self.refuse(Native(others, raises(error))), error)
+        self.assertFalse(self.journal.path.exists())
+        self.assertEqual((self.mail.read_bytes(), self.legacy.read_bytes()), (b'{"token": "mail:mail-1:1"}\r\n', b'old'))
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), [self.mail.name, self.legacy.name])
+
+    def test_anything_that_may_have_been_pressed_keeps_the_record(self):
+        lost = lambda: blocked('所选窗口不在前台，已停止输入。')
+
+        def cleanup():
+            try:
+                raise OSError('松开失败')
+            finally:
+                raise lost()
+
+        class Covered(WindowTemporarilyBlocked):
+            pass
+
+        class Held(Native):
+            """按住期间核对窗口，如开箱、转盘。"""
+            def send(self, action, boxes):
+                self.sends += 1
+                self.press()
+                raise lost()
+
+        def f10():
+            INTERRUPTIONS.hard_stop = '按下 F10，停止本次前台操作'
+            raise lost()
+        for name, driver in {
+                '按住时失焦': Held(), '点完再核对时失焦': Native(after=raises(lost())),
+                '松开出错后又失焦': Native(cleanup), '其他玩法的子类': Native(raises(Covered('x'))),
+                'F10 后失焦': Native(f10), 'F10': Native(lambda: raises(hard_stop('按下 F10'))()),
+                '子会话结果不明': Native(lambda: raises(hard_stop(UNCLEAR_INPUT))()),
+                '超时': Native(raises(TimeoutError())), '出错': Native(raises(OSError()))}.items():
+            with self.subTest(name):
+                INTERRUPTIONS.clear()
+                error = self.refuse(driver, Exception)
+                record = self.read_record()
+                self.assertEqual(record['uncertain'], f'发送异常：{type(error).__name__}')
+                self.assertEqual(set(record), {'token', 'module_id', 'action_id', 'target_key', 'expected_page',
+                                               'expected_effect', 'created_at', 'uncertain', 'updated_at'})
+                self.journal.path.unlink()
+
+    def test_killed_during_the_press_keeps_the_record(self):
+        self.refuse(Native(raises(KeyboardInterrupt())), KeyboardInterrupt)
+        self.assertEqual(self.read_record()['uncertain'], '')
+
+    def test_changed_record_is_kept_as_it_is_with_a_warning(self):
+        def swap():
+            self.journal.path.write_text(json.dumps({**self.read_record(), 'token': 'other:x:1'}), encoding='utf8')
+
+        def edit():
+            self.journal.path.write_text(json.dumps({**self.read_record(), 'created_at': ''}), encoding='utf8')
+        for name, change in {'被换': swap, '被改': edit, '损坏': lambda: self.journal.path.write_bytes(b'{broken')}.items():
+            with self.subTest(name):
+                error, seen = blocked('目标被遮挡，停止点击。'), []
+                driver = Native(change, lambda: seen.append(self.journal.path.read_bytes()), raises(error))
+                with self.assertLogs('src.daily_flow.actions', 'WARNING') as logs:
+                    self.assertIs(self.refuse(driver), error)
+                self.assertEqual([self.journal.path.read_bytes()], seen)
+                self.assertIn('校验不符', logs.output[0])
+                self.journal.path.unlink()
+
+    def test_storage_error_keeps_the_record_and_the_exception(self):
+        error, before = blocked('目标被遮挡，停止点击。'), []
+        driver = Native(lambda: before.append(self.journal.path.read_bytes()), raises(error))
+        with patch.object(type(self.journal.path), 'unlink', side_effect=PermissionError(13, '拒绝访问')), \
+                self.assertLogs('src.daily_flow.actions', 'WARNING') as logs:
+            self.assertIs(self.refuse(driver), error)
+        self.assertEqual([self.journal.path.read_bytes()], before)
+        self.assertIn('存储异常（PermissionError）', logs.output[0])
+
+    def test_closing_the_reward_popup_still_marks_the_claim(self):
+        token = self.journal.begin(ActionPlan('signin', 'claim', 'HOME', 'signin_claim', '签到', mutating=True))
+        self.view = SimpleNamespace(page='reward_overlay')
+        self.refuse(Native(raises(blocked('目标被遮挡，停止点击。'))),
+                    plan=ActionPlan('signin', 'close', 'reward_overlay', 'reward_close_overlay', '关闭弹层'),
+                    continuation_token=token)
+        record = self.read_record()
+        self.assertEqual((record['token'], record['overlay_close_attempted']), (token, True))
+        self.assertEqual(record['uncertain'], '发送异常：WindowTemporarilyBlocked')
+
+
+class Keys:
+    """记下真的 LiveInput 按了什么。"""
+
+    def __init__(self):
+        self.events, self.native, self.fail = [], SimpleNamespace(action='点击'), lambda _: None
+
+    def press(self, key):
+        self.events.append(key)
+
+
+@unittest.skipIf(roam.np is None or not importlib.util.find_spec('ok'), '需要 NumPy 和 OK 输入库')
+class LiveInputTests(DispatchCase):
+    """真的 LiveInput、PynputInteraction、NativeRewardDriver、网关和记录文件。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.live = roam.load_live()
+
+    def setUp(self):
+        super().setUp()
+        INTERRUPTIONS.clear()
+        self.addCleanup(INTERRUPTIONS.clear)
+        self.task.config, live = {'自动执行授权': True}, self.live
+        self.lose = self.cover = None    # 第几次核对前台、落点时出事
+        self.looks = {'lose': 0, 'cover': 0}
+        still = SimpleNamespace(sleep=lambda _: None, monotonic=lambda: 0.)
+        self.enterContext(patch.object(live, 'time', still))
+        self.enterContext(patch.object(roam.sys.modules[live.PynputInteraction.__module__], 'time', still))
+        self.enterContext(patch.object(live, 'host_input_ready', lambda _: True))
+        self.enterContext(patch.object(live, '_reclaim_enabled', lambda: False))
+        self.enterContext(patch.object(live.Window, 'identify', lambda _: 'game'))
+        live.win32api.GetAsyncKeyState = lambda key: 0
+        live.win32gui.GetForegroundWindow = lambda: self.seen('lose')
+        live.win32gui.WindowFromPoint = lambda _: self.seen('cover')
+        live.win32gui.ClientToScreen = lambda hwnd, spot: tuple(spot)
+        live.win32gui.GetCursorPos = lambda: self.pad.spot
+
+    def seen(self, what):
+        self.looks[what] += 1
+        return 999 if getattr(self, what) in (self.looks[what], 'always') else 7
+
+    def send(self, key, *, background=False, post=None):
+        self.looks = {'lose': 0, 'cover': 0}
+        keys, native = Keys(), object.__new__(self.live.LiveInput)
+        self.keys, self.pad = keys, roam.Pad(keys)
+        self.pad.release = lambda: keys.fail('up')
+        native.target, native.size, native.identity = 7, (1920, 1080), 'game'
+        native.is_background, native.point, native._click_tol, native._post = background, None, 0, post
+        native.hwnd_window = SimpleNamespace(hwnd=7, top_hwnd=7, top_offset_x=0, top_offset_y=0, hwnds=[], visible_monitors=[])
+        native.capture = SimpleNamespace(capture_hwnd=7, get_abs_cords=lambda x, y: (x, y))
+        target = Target(key, None if key == ESC else (1500, 980))
+        self.driver = NativeRewardDriver(native, self.task, self.lease, self.gateway)
+        with roam.swapped(self.pad.modules()):
+            return self.gateway.dispatch(ActionPlan('m', 'claim', 'HOME', key, '', timeout=1., mutating=True), self.lease,
+                                         driver=self.driver, observe_fresh=lambda: (self.view, (target,)),
+                                         target_ok=lambda *_: True)
+
+    def test_every_window_check_comes_before_the_press(self):
+        """轮流在每一处核对失焦或被挡：没有按键，记录撤回。都不出事时正好按一次。"""
+        for key, what, least in ((ESC, 'lose', 2), ('rep_claim', 'lose', 5), ('rep_claim', 'cover', 5)):
+            refused = place = 0
+            while place <= self.looks[what]:    # 上一轮没轮到出事，说明每一处都试过了
+                place += 1
+                setattr(self, what, place)
+                with self.subTest(key=key, what=what, place=place):
+                    try:
+                        self.send(key)
+                    except WindowTemporarilyBlocked:
+                        refused += 1
+                        self.assertEqual((self.keys.events, self.journal.has_pending()), ([], False))
+                    else:       # 没轮到，或者光标刚落下时被挡，挪回去再试成功
+                        self.assertEqual((len(self.keys.events), self.read_record()['uncertain']), (1, ''))
+                        self.journal.path.unlink()
+            setattr(self, what, None)
+            self.assertGreaterEqual(refused, least, (key, what))
+
+    def test_error_once_pressed_keeps_the_record(self):
+        for key in (ESC, 'rep_claim'):
+            for step in ('按下', '松开'):
+                with self.subTest(key=key, step=step):
+                    real = Keys.press
+
+                    def press(keys, name):
+                        real(keys, name)
+                        self.lose = self.cover = 'always'    # 按下后窗口也没了
+                        keys.fail = raises_on_up
+                        if step == '按下':
+                            raise OSError('按下出错')
+
+                    def raises_on_up(_):
+                        raise OSError('松开出错')
+                    with patch.object(Keys, 'press', press), self.assertRaises(OSError):
+                        self.send(key)
+                    self.lose = self.cover = None
+                    self.assertEqual(len(self.keys.events), 1)
+                    self.assertEqual(self.read_record()['uncertain'], '发送异常：OSError')
+                    self.journal.path.unlink()
+
+    def test_foreground_post_message_is_refused_before_it_posts(self):
+        """同样轮流在每一处出事。投递后不能再核对窗口，否则已发出的记录会被撤回。"""
+        for what in ('lose', 'cover'):
+            refused = place = 0
+            while place <= self.looks[what]:
+                place += 1
+                setattr(self, what, place)
+                post = Mock()
+                with self.subTest(what=what, place=place):
+                    try:
+                        self.send('rep_claim', post=post)
+                    except WindowTemporarilyBlocked:
+                        refused += 1
+                        post.click.assert_not_called()
+                        self.assertFalse(self.journal.has_pending())
+                    else:
+                        post.click.assert_called_once()
+                        self.assertEqual(self.read_record()['uncertain'], '')
+                        self.journal.path.unlink()
+            setattr(self, what, None)
+            self.assertGreater(refused, 1, what)
+        post = Mock()
+        post.click.side_effect = OSError('投递出错')
+        with self.assertRaises(OSError):
+            self.send('rep_claim', post=post)
+        self.assertEqual(self.read_record()['uncertain'], '发送异常：OSError')
+
+    def test_background_never_refuses_for_focus(self):
+        post = Mock()
+        self.lose = self.cover = 'always'
+        self.send('rep_claim', background=True, post=post)
+        post.click.assert_called_once()
+        self.assertEqual(self.read_record()['uncertain'], '')
+
+
+class DailyCases:
+    """从真的一键日常进入：开菜单、进履迹或漫游，点领取时出事。"""
+    EXTRA = '咖啡工坊'
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(INTERRUPTIONS.clear)
+        self.path, self.ran = self.dir / 'daily-pending-reputation.json', []
+
+        def one(daily, key):
+            self.ran.append(key)
+            return extras.result(key, ModuleStatus.COMPLETED, ''), True
+        self.enterContext(patch.object(extras, 'go_home', lambda *_: None))
+        self.enterContext(patch.object(extras, 'run_one', one))
+
+    def reputation(self):
+        game = menu.Game()
+        game.ready, game.recovers = {38}, True
+        return game
+
+    def play(self, game, *modes, **config):
+        if modes:
+            return menu.play(game, self.dir, *modes, **config)
+        return roam.play(game, self.dir, **config)
+
+    def run_daily(self, game):
+        modes = (menu.REP,) if isinstance(game, menu.Game) else ()
+        return self.play(game, *modes, **{self.EXTRA: True})
+
+    def refuse_claim(self, game):
+        game.refuse = roam.Refused(3, roam.lost_focus)
+
+    def test_window_does_not_come_back(self):
+        game = self.reputation()
+        game.recovers = False
+        self.refuse_claim(game)
+        report = self.run_daily(game)
+        self.assertEqual(game.sent, [ESC, 'rep_entry'])
+        self.assertEqual((self.path.exists(), report.pending, report.round_stopped, self.ran), (False, False, True, []))
+        self.assertEqual(report.verified_count, 0)
+        again = self.reputation()     # 下次运行照常领一次，追加任务也做
+        report = self.run_daily(again)
+        self.assertEqual((again.sent.count('rep_claim'), report.pending, self.ran), (1, False, [self.EXTRA]))
+
+    def test_window_comes_back(self):
+        """沿用总调度原有的窗口恢复：重新开页面再认一遍，礼盒总共只点一次，追加任务照做。"""
+        game = roam.Game()
+        game.recovers = True
+        self.refuse_claim(game)
+        report = self.run_daily(game)
+        self.assertEqual((game.claims, report.pending, self.ran), (1, False, [self.EXTRA]))
+        self.assertEqual(list(self.dir.glob('*.json')), [])
+
+    def test_error_after_the_press_is_kept_and_not_repeated(self):
+        game = self.reputation()
+        game.fail = roam.Refused(3, roam.released_badly)
+        report = self.run_daily(game)
+        self.assertEqual((game.sent.count('rep_claim'), report.pending), (1, True))
+        self.assertEqual(json.loads(self.path.read_bytes())['uncertain'], '发送异常：OSError')
+
+
+@unittest.skipIf(roam.np is None, '需要 NumPy')
+class DailyTests(DailyCases, roam.Fixture):
+    pass
+
+
+@unittest.skipIf(roam.np is None or not importlib.util.find_spec('ok'), '需要 NumPy 和 OK 输入库')
+class LiveDailyTests(roam.RealDriver, DailyCases, roam.Fixture):
+    def refuse_claim(self, game):
+        hits = []
+
+        def lose():
+            if len(game.sent) == 2 and not hits:
+                hits.append(1)
+                return True
+        self.lose = lose
 
 
 class WithdrawUnsentTests(unittest.TestCase):

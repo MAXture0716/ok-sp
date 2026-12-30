@@ -31,6 +31,13 @@ class HotelBuffVisibilityTests(unittest.TestCase):
                     selected_x=960, pending_kind=new))
                 self.labels.clear()
 
+    def test_unknown_cards_share_one_read_without_becoming_exact(self):
+        titles = ('烧录唱片', '【未知新卡】', '齿轮啮合')
+        names = ('刻录唱片', '未知新卡', '齿轮咬合')
+        with patch.object(hotel_cards, 'card_names', return_value=titles) as read:
+            self.assertEqual(hotel_cards.buff_group(None, self.task, '礼宾卡'), (None, names))
+            read.assert_called_once_with(None, self.task, '礼宾卡')
+
     def test_group_names_require_three_distinct_known_names_of_the_visible_kind(self):
         known = ('云母铀','斜长晶','火欧珀')
         with patch.object(hotel_cards, 'card_names', return_value=known):

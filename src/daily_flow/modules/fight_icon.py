@@ -124,10 +124,8 @@ def single(frame):
             and _same(strokes[y-2:y+22, x+7:x+24], mark[2:22, 21:34]))
 
 
-def full(frame, task):
-    """目标行读作「击败……：10/10」这类两边相同的数字时返回该数字，「9/10」和读不出时为 None。
-
-    最后一击的闪光会盖住交叉剑约 1 秒，字仍读得清，所以不看图标。读一次约 40 毫秒，只在倒计时消失后使用。"""
+def progress(frame, task):
+    """目标行「击败……：3/10」的两个数字，读不出时为 None。读一次约 40 毫秒。"""
     import cv2
     if not callable(getattr(task, 'ocr', None)):
         return None
@@ -140,7 +138,46 @@ def full(frame, task):
                      threshold=.85, log=False, screenshot=False) or ()
     text = normalize('NFKC', ''.join(w.name for w in sorted(words, key=lambda w: w.x)))
     count = re.search(r'击败.*?(\d+)/(\d+)$', ''.join(text.split()))
-    return count[1] if count and count[1] == count[2] != '0' else None
+    return count.groups() if count else None
+
+
+def full(frame, task):
+    """目标行读作「击败……：10/10」这类两边相同的数字时返回该数字，「9/10」和读不出时为 None。
+
+    最后一击的闪光会盖住交叉剑约 1 秒，字仍读得清，所以不看图标。只在倒计时消失后使用。"""
+    done, total = progress(frame, task) or (None, None)
+    return done if done and done == total != '0' else None
+
+
+def _e_cap(key):
+    """四边都比内侧亮。另查 E 的中横和底横，尤其要排除 F。"""
+    return (min(key[1:3, 4:16].mean()-key[3:5, 4:16].mean(),
+                key[19:, 4:16].mean()-key[17:19, 4:16].mean(),
+                key[5:16, :2].mean()-key[5:16, 3:5].mean(),
+                key[5:16, 18:].mean()-key[5:16, 15:17].mean()) >= 10
+            and key[10:12, 10:13].mean()-key[7:9, 10:13].mean() >= 20
+            and key[15:17, 10:14].mean()-key[13:15, 10:13].mean() >= 20)
+
+
+def e_key(frame):
+    """亮地和技能光会透过键帽外沿。只用内部字形定位，再核对同一位置的键框。"""
+    import cv2
+    mark = _image('sp_auto_combat_e_key_1920x1080_1758_887.png', cv2.IMREAD_GRAYSCALE)
+    if mark is None:
+        return None
+    # 缩放后细笔画发虚，模板也稍作柔化。四档缩放实测字形最低 0.830，无键背景最高 0.754。
+    letter = cv2.GaussianBlur(mark[3:-3, 3:-3], (3, 3), .6)
+    found = None
+    # 键帽 20×21，中心在 (1768, 897) 或 (1828, 897)，左右浮动 8、上下浮动 5。
+    for left in (1750, 1810):
+        area = cv2.cvtColor(frame[882:913, left:left+36, :3], cv2.COLOR_BGR2GRAY)
+        scores = cv2.matchTemplate(area[3:-3, 3:-3], letter, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (x, y) = cv2.minMaxLoc(scores)
+        if score >= .78 and _e_cap(area[y:y+21, x:x+20]):
+            if found is not None:
+                return None
+            found = left+x+10, round(882+y+10.5)  # 与整键匹配一样对中心取整
+    return found
 
 
 def simple_mode(frame):

@@ -16,11 +16,14 @@ import time
 from src import child_session_transport as transport
 from src.daily_flow.failure import Failure, Kind, error_cause
 from src.daily_flow.frame_gate import FrameGate
-from src.title_readonly import TITLE_BUTTON_TEXT, TITLE_ENTRY_CENTER, task_start_page, title_screen
+from src.daily_flow import reconnect
+from src.launcher_readonly import global_install
+from src.title_readonly import (
+    TITLE_BUTTON_TEXT, TITLE_ENTRY_CENTER, YOUNG_PROCESS, global_title_target, task_start_page, title_screen,
+)
 
 LOAD_TIMEOUT = 300.0     # 开始等待、每次点击后，等到下一步的上限
 START_TIMEOUT = 600.0    # 从窗口出现、开始自动进入算起，这么久以内都按「刚启动」处理：首次启动可能要编译着色器
-YOUNG_PROCESS = 120      # 进程启动不到这么多秒时，认不出的画面按加载处理
 AWAY_TIMEOUT = 120.0     # 从未点击过的进程离开标题后，等大世界或主菜单的上限，与本机启动的载入时限相同
 GAME_TIMEOUT = 10.0      # 已认出是游戏内画面、但不是大世界或主菜单时的上限；加载画面不会认成这一类
 ENTERED_TIMEOUT = 60.0   # 同上，但这个进程已点击过：刚进入时可能有奖励或公告弹窗，留时间让玩家关闭
@@ -66,7 +69,8 @@ OTHER_PAGE = '进入游戏后停在其他页面，未确认大世界或主菜单
 NO_PICTURE = '画面一直是黑屏或读取不到', '看清子会话中的游戏是否正常显示，再启动任务'
 FAILED = '画面识别连续出错，文字识别或模板不可用', '重启助手后再启动任务；仍出现时检查安装是否完整'
 F10_STOP = '按下 F10，停止进入游戏。'
-UNCLEAR_ACTION = '看清子会话是否已进入游戏后再启动任务；同一个游戏进程不会再次点击'
+UNCLEAR_ACTION = '先看清子会话停留的画面，再决定是否重新启动任务'
+CONFIRM_UNCLEAR_ACTION = '看清子会话是否已进入游戏后再启动任务；同一个游戏进程不会再次点击'  # 只有「CLICK TO START」保证不重复
 
 
 class TitleStop(RuntimeError):
@@ -157,7 +161,7 @@ def same_view(before, after):
 TITLE_ENTRY_TASKS = ('src.tasks.DailyUnifiedTask', 'src.tasks.ActivityTask',
                      'src.tasks.CombatTask', 'src.tasks.TrainingTask',
                      'src.tasks.HotelTask', 'src.tasks.BountyTask', 'src.tasks.StreetHuntTask',
-                     'src.tasks.AutoEstateTask')
+                     'src.tasks.AutoEstateTask', 'src.tasks.WeeklyReviewTask', 'src.tasks.GachaTask')
 
 
 def _task_needs_title_entry(task):
@@ -188,6 +192,8 @@ class TitleEntry:
         self.gate = FrameGate()
         self.card = MonthlyCard(task)
         self.driver = None
+        self.confirm_unclear = False    # 「CLICK TO START」已发出，但不知道有没有点到
+        self.global_title = False   # 国际服须连续认出相同目标，不能用区服栏画面代替确认提示
         self.prompt = None          # 上一次看到的提示位置；标题上没有其他变化时，提示闪烁不清空
         self.last = None            # 上一张可用画面 (类别, 数据)；中间有读不出的画面时清空
         self.streak = None, 0., 0   # 连续处于同一种情形：(情形, 开始时间, 张数)
@@ -274,6 +280,9 @@ class TitleEntry:
                 if record[name] == pid:  # 不清除之后新进程的登记
                     record[name] = previous
                 raise
+            except transport.InputUnclear:
+                self.confirm_unclear = name == '_ok_title_clicked_pid'
+                raise
 
     def may_click(self, name):
         if self.record('_ok_title_clicked_pid'):
@@ -283,9 +292,29 @@ class TitleEntry:
                                                        or self.record('_ok_title_prompt_pid'))
 
     # ---- 画面 ----
+    def is_global(self):
+        """优先核对实际进程。仅旧 agent 没有路径时回退到宿主的游戏配置。"""
+        from ok import og
+        if self.driver is not None:
+            probe = self.driver._probe()
+            self.driver._require_front(probe, check_blocked=False)
+        else:
+            probe = self.adapter.client.try_call('ok_probe')
+        if not probe or probe.get('error'):
+            return False
+        path = probe.get('game_path')
+        if not path:
+            dm = getattr(og, 'device_manager', None)
+            try:
+                path = getattr(dm, 'config', {}).get('pc_full_path') or dm.get_exe_path(dm.get_preferred_device())
+            except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+                return False
+        return global_install(path)
+
     def look(self):
         """读一张新画面，返回 (类别, 数据)。重复、过期、黑屏或识别出错的画面不计入任何连续判断。"""
         from ok.task.exceptions import FinishedException, TaskDisabledException
+        self.global_title = False
         started = time.monotonic()
         try:
             frame = self.task.next_frame()
@@ -295,6 +324,20 @@ class TitleEntry:
             raise
         except Exception:
             return 'unreadable', None
+        if reconnect.is_reconnecting(frame, self.task):
+            self.open()
+            self.restart()
+
+            def check():
+                self.check_f10()
+                self.driver._require_front(self.driver._probe(), check_blocked=False)
+
+            def capture():
+                return self.gate.accept(self.task.next_frame(), self.task.executor, client_size=self.driver.size)
+
+            since = time.monotonic()
+            frame = reconnect.wait_for_frame(self.task, capture, check, clock=time.monotonic)
+            self.deadline += time.monotonic() - since
         self.frame_at = time.monotonic()
         state, boxes = title_screen(frame, self.task)
         if state == 'title':
@@ -302,13 +345,35 @@ class TitleEntry:
             return kind or 'title', point
         if state in ('game', 'other') and (target := self.card.target(frame, boxes)):
             return 'card', target
-        if state in ('game', 'other') and self.must_confirm():
+        # 先用纯内存规则筛出疑似国际服标题，命中时再探测进程路径，避免非标题帧额外发 RPC。
+        candidate = None
+        if state == 'other' and len(boxes) >= 6:
+            kind, point = global_title_target(boxes)
+            if kind and self.is_global():
+                candidate = kind, point
+        if state in ('game', 'other') and (self.must_confirm() or candidate):
             page = task_start_page(frame, self.task)
             if page:
                 return 'page', page
+            if page := self.own_page(frame):
+                return 'own', page
             if state == 'other' and self.in_battle(frame):
                 state = 'game'
+            elif candidate:
+                self.global_title = True
+                return candidate
         return state, None
+
+    def own_page(self, frame):
+        """这个任务自己还能从哪些页面开始；只有它自己认，读不清时按没有认出处理。"""
+        from ok.task.exceptions import FinishedException, TaskDisabledException
+        find = getattr(self.task, 'entered_page', None)
+        try:
+            return find and find(frame)
+        except (FinishedException, TaskDisabledException):
+            raise
+        except Exception:
+            return None
 
     def in_battle(self, frame):
         from src.daily_flow.modules.combat import frame_hit, training_visible
@@ -324,9 +389,10 @@ class TitleEntry:
             self.adapter._ok_title_seen_pid = self.driver.identity.pid
         if kind == 'confirm':
             self.adapter._ok_title_prompt_pid = self.driver.identity.pid
-        self.page_seen = self.page_seen or kind == 'page'
+        self.page_seen = self.page_seen or kind in ('page', 'own')
 
     def step(self):
+        previous_global = self.global_title
         view = kind, value = self.look()
         on_title = kind in ON_TITLE
         if self.driver is None and kind not in ('game', 'other'):
@@ -338,8 +404,8 @@ class TitleEntry:
         before, self.last = self.last, None if kind in ('unreadable', 'failed') else view
         if self.driver is not None:
             self.observe(kind)
-        same = before is not None and same_view(before, view)
-        if kind == 'confirm':
+        same = before is not None and previous_global == self.global_title and same_view(before, view)
+        if kind == 'confirm' and not self.global_title:
             same = self.prompt is not None and same_view(('confirm', self.prompt), view)
             self.prompt = value
         elif kind != 'wake':
@@ -349,6 +415,11 @@ class TitleEntry:
         if kind == 'card':
             if same and self.card.ready(value):
                 self.claim_card(view)
+            return None
+        if kind == 'own':
+            if same:    # 不登记为已进入：其他任务仍要确认大世界或主菜单
+                self.note(f'已在{value}，直接开始')
+                return False
             return None
         if kind == 'page':
             if same:
@@ -377,7 +448,7 @@ class TitleEntry:
     def limit(self, situation):
         """同一种情形持续太久时提前停止，不必等到总时限。"""
         now = time.monotonic()
-        if situation in ('title', 'page'):
+        if situation in ('title', 'page', 'own'):
             self.away_since = None
         elif self.away_since is None:
             self.away_since = now
@@ -397,11 +468,12 @@ class TitleEntry:
     # ---- 输入 ----
     def click(self, view, name):
         # 点击前再读一张新画面：弹窗可能刚刚出现。在移动鼠标之前读，免得指针或悬停效果盖住提示。
+        international = self.global_title
         latest = self.look()
         self.observe(latest[0])  # 这张不再经过 step()
-        # 提示正好闪灭时画面是没有其他文字的静止标题，仍可点原来的位置。读图期间暂停过时 last 已清空。
-        dimmed = view[0] == 'confirm' and latest[0] == 'wake'
-        if self.last is None or not (dimmed or same_view(view, latest)):
+        # 国服提示正好闪灭时画面是没有其他文字的静止标题，仍可点原来的位置。国际服必须再次读到提示。
+        dimmed = not international and view[0] == 'confirm' and latest[0] == 'wake'
+        if self.last is None or international != self.global_title or not (dimmed or same_view(view, latest)):
             self.last = self.prompt = None
             return
         kind, point = view if dimmed else latest
@@ -539,12 +611,15 @@ def ensure_title_entered(adapter, task, f10):
     """标题画面处理完并确认进入后返回；不能确认时抛出异常，任务不会开始。"""
     if not _task_needs_title_entry(task):
         return False
+    entry = TitleEntry(adapter, task, f10)
     try:
-        return TitleEntry(adapter, task, f10).run()
+        return entry.run()
     except RuntimeError as error:
-        if f10.pressed:
-            f10.stop()
-        report(task, error, f10)
+        try:    # 先写明原因，再停用任务：一键导入看到任务停用就会去读
+            report(task, error, f10, CONFIRM_UNCLEAR_ACTION if entry.confirm_unclear else UNCLEAR_ACTION)
+        finally:
+            if f10.pressed:
+                f10.stop()
         raise
 
 
@@ -552,12 +627,14 @@ def refuse_f10(task, f10):
     """任务运行前的准备步骤里按过 F10：不开始。"""
     if f10.pressed:
         error = RuntimeError(F10_STOP)
-        f10.stop()
-        report(task, error, f10)
+        try:
+            report(task, error, f10)
+        finally:
+            f10.stop()
         raise error
 
 
-def report(task, error, f10):
+def report(task, error, f10, unclear=UNCLEAR_ACTION):
     """任务的 run() 还没开始，这里补上与其他停止相同的一行说明；原异常照常抛出。"""
     if isinstance(error, TitleStop):
         kind, reason, action = error.kind, error.reason, error.action
@@ -565,7 +642,10 @@ def report(task, error, f10):
         cause = error_cause(error)
         kind, reason, action = cause.kind, cause.reason, cause.action
         if kind is Kind.UNCLEAR:
-            action = UNCLEAR_ACTION
+            action = unclear
     if f10.pressed and kind is not Kind.UNCLEAR:  # 点击结果不明更需要说明
         kind, reason, action = Kind.TAKEOVER, '按下 F10，任务没有开始', ''
-    task.info_set('结果', Failure(getattr(task, 'name', ''), '进入游戏', kind, reason, action).headline())
+    failure = Failure(getattr(task, 'name', ''), '进入游戏', kind, reason, action)
+    task.info_set('结果', failure.headline())
+    if refused := getattr(task, 'show_refused', None):
+        refused(failure)

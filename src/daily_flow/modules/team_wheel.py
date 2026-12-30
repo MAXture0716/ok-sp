@@ -11,8 +11,24 @@ TAGS = {1: (172, 816), 2: (94, 924), 3: (198, 999), 4: (270, 899)}  # 角标左�
 SIZE, DRIFT = 28, 8     # 战斗中整块界面会左右晃几像素
 SEEN, GONE = .75, .60   # 实测 4K、2K、1K 和战斗录像：有角标 0.88 以上，没有的最高 0.44
 DISC = (209, 894, 27)   # 中间圆盘
+GOLD_RED = 120          # 金色圆盘红通道均值下限，避免暗色暖光/棕色背景误判为攒满
 SURE = .85              # 头像认人：实测是本人 0.88～0.97，长得最像的别人 0.74
 _FILE = Path(__file__).resolve().parents[3]/'assets/templates/sp_auto_wheel_tags_1920x1080_0_0.png'
+
+
+def _frame1080(frame):
+    """校验并统一到 1080p BGR(A) 视图，不改动全局分辨率记录；无效画面返回 None。"""
+    if (not isinstance(frame, np.ndarray) or frame.ndim != 3
+            or frame.shape[2] < 3 or frame.dtype != np.uint8):
+        return None
+    if frame.shape[:2] == (1080, 1920):
+        return frame
+    from src.resolution import supported_size
+    if not supported_size((int(frame.shape[1]), int(frame.shape[0]))):
+        return None
+    import cv2
+    interp = cv2.INTER_AREA if frame.shape[0] > 1080 else cv2.INTER_CUBIC
+    return cv2.resize(frame[:, :, :3], (1920, 1080), interpolation=interp)
 
 
 @lru_cache(maxsize=1)
@@ -27,6 +43,9 @@ def _tags():
 
 def score(frame, slot):
     """这个位置有数字角标的相似度。"""
+    frame = _frame1080(frame)
+    if frame is None or slot not in TAGS:
+        return -1.0
     import cv2
     x, y = TAGS[slot]
     tag, mask = _tags()[slot]
@@ -36,10 +55,23 @@ def score(frame, slot):
 
 
 def active(frame, members=4):
-    """现在谁在场（1～4）。看不清、正在切换或演出时为 None。"""
+    """现在谁在场（1～4）。看不清、正在切换或演出时为 None。
+
+    允许至多一名后台队友角标短暂跌落到 [GONE, SEEN) 区间（须 3 人及以上队伍，且与在场位拉开至少 SEEN-GONE 差值）。"""
+    if type(members) is not int or not 2 <= members <= len(TAGS):
+        return None
+    frame = _frame1080(frame)
+    if frame is None:
+        return None
     scores = {slot: score(frame, slot) for slot in range(1, members+1)}
     gone = [slot for slot, value in scores.items() if value < GONE]
-    if len(gone) != 1 or members < 2 or any(value < SEEN for slot, value in scores.items() if slot != gone[0]):
+    if len(gone) != 1:
+        return None
+    others = [value for slot, value in scores.items() if slot != gone[0]]
+    if all(value >= SEEN for value in others):
+        return gone[0]
+    if (sum(value >= SEEN for value in others) < max(1, members - 2)
+            or min(others) - scores[gone[0]] < SEEN - GONE):
         return None
     return gone[0]
 
@@ -52,9 +84,14 @@ def _people():
 
 def mismatch(frame, team):
     """有人和 team 里写的不一样时，说明是几号位；没有就返回空。只有少数角色有轮盘头像，认不出的不管。"""
+    frame = _frame1080(frame)
+    if frame is None:
+        return ''
     from src.daily_flow.char_catalog import resolve_character, zh_name
     state = _people().recognize_wheel(frame, min_score=SURE)
     for n, (slug, name) in enumerate(zip(state.members if state else (), team), 1):
+        if not name or name == '空':
+            continue
         wanted = resolve_character(name)
         if slug and (wanted is None or wanted.slug != slug):
             return f'{n} 号位是{zh_name(slug)}，轴里写的是{name}'
@@ -63,8 +100,11 @@ def mismatch(frame, team):
 
 def charged(frame):
     """中间圆盘是否已攒满（金色）。只在轮盘看得见时才有意义。"""
+    frame = _frame1080(frame)
+    if frame is None:
+        return False
     x, y, r = DISC
     patch = frame[y-r:y+r+1, x-r:x+r+1, :3].astype(np.float32)
     yy, xx = np.ogrid[-r:r+1, -r:r+1]
     blue, green, red = (float(patch[..., i][yy*yy+xx*xx <= r*r].mean()) for i in range(3))
-    return red-blue >= 35 and .6 <= green/max(red, 1.) <= .93  # 实测：满 47～117，没满最多 14
+    return red >= GOLD_RED and red-blue >= 35 and .6 <= green/max(red, 1.) <= .93  # 实测：满 47～117，没满最多 14

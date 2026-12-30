@@ -25,7 +25,7 @@ class CoffeeExtraTest(unittest.TestCase):
         self.keys = set()
 
     def hit(self, name, x, y, r, b, threshold=.9):
-        order_x = {'fruit': 204, 'wine': 204, 'wood': 204,
+        order_x = {'paid': 960, 'fruit': 204, 'wine': 204, 'wood': 204,
                    'small': 304, 'medium': 304, 'large': 304,
                    'milk': 404, 'water': 404, 'vanilla': 404,
                    'nut': 404, 'sugar': 404, 'cream': 504}
@@ -63,6 +63,30 @@ class CoffeeExtraTest(unittest.TestCase):
         self.assertIsNone(self.module.heat_release(self.frame,None))
         self.assertIsNone(self.module.heat_release(self.frame[:540]))
 
+    def test_first_clear_reads_coins_beside_three_bonus_items(self):
+        self.keys = {'complete', 'stars', 'again', 'exit'}
+        def hit(name, x, *args):
+            if name == 'coffee_paid' and x <= coin_x < args[1]:
+                return coin_x, 594
+            return self.hit(name, x, *args)
+        coin_x = 1180
+        task = SimpleNamespace()
+        expected = self.reward.Reward('ready', 300, 300, 20, (1215, 989), 0, True)
+        words = {1735: ('280/300',), 864: ('获得道具',), 1120: ('20000',)}
+        from unittest.mock import patch
+        with patch.object(self.reward, '_read', side_effect=lambda frame, task, x, *rest: words.get(x, ())):
+            def read():
+                return self.reward.read_reward(self.frame, task, hit)
+            self.assertEqual(self.reward.result_view(self.frame, task, hit)['layout'], 'paid')
+            self.assertTrue(self.reward.verified(expected, read()))
+            words[1120] = ('15000',)
+            self.assertFalse(self.reward.verified(expected, read()))
+            coin_x = 1070
+            self.assertIsNone(read())
+            coin_x = 1180
+            self.keys.add('claim')
+            self.assertIsNone(read())
+
     def test_paid_requires_cost_and_reward(self):
         def read(*values):
             answers=iter(values)
@@ -91,13 +115,78 @@ class CoffeeExtraTest(unittest.TestCase):
         self.assertFalse(self.reward.verified(before,replace(after,amount=0)))
         self.assertFalse(self.reward.verified(after,after))
 
+    def test_reward_relaxed_ocr_variants_and_strict_spending_redlines(self):
+        from unittest.mock import patch
+        bgra = np.zeros((1080, 1920, 4), np.uint8)
+        hits_two = {'coffee_complete': (959, 202), 'coffee_claim': (1213, 988)}
+        hits_paid = {'coffee_complete': (959, 202), 'coffee_stars': (1046, 248),
+                     'coffee_paid': (960, 585), 'coffee_exit': (705, 989), 'coffee_again': (1213, 989)}
+        task = SimpleNamespace()
+
+        def read_two(header, left, bal, fee, btn, share, amount):
+            seq = iter((header, left, bal, fee, btn, share, amount))
+            with patch.object(self.reward, '_read', side_effect=lambda *a: next(seq)):
+                return self.reward.read_reward(bgra, task, lambda k, *a: hits_two.get(k))
+
+        # 合法 OCR 变体：乱序/拆词/标点/千分位/反序消耗
+        for case in (
+            (('经营评分', '营业完成'), ('跳过', '并退出'), ('260', '/300'), ('消耗：', '20'),
+             ('领取', '奖励'), ('耗费空闲行程', '1/1'), ('20,000',)),
+            (('营业', '完成', '经营评分:', '★'), ('跳', '过'), ('260/', '300'), ('20', '消耗:'),
+             ('领取奖励',), ('1/1耗费空闲行程',), ('20', '000')),
+            (('营业完成', '经营评分'), ('退出',), ('260', '/', '300'), ('消耗', '15'),
+             ('领取', '奖励'), ('1', '/', '1', '耗费', '空闲行程'), ('15,', '000')),
+            (('营业完成', '经营评分'), ('跳过',), ('260/300',), ('消耗:4',),
+             ('领取奖励',), ('1/1', '耗费空闲行程'), ('4', ',', '000')),
+        ):
+            with self.subTest(ok=case):
+                got = read_two(*case)
+                self.assertIsNotNone(got)
+                self.assertEqual(got.state, 'ready')
+
+        # 严格拦截非法的标题、余额、价格、份数与数量（绝不误放行消费）
+        good = [('营业完成', '经营评分'), ('跳过',), ('260/300',), ('消耗:', '20'),
+                ('领取奖励',), ('1/1', '耗费空闲行程'), ('20000',)]
+        bad_cases = (
+            (0, ('营业失败', '经营评分')), (0, ('营业完成',)), (0, ('经营评分',)), (0, ('未营业完成', '经营评分')),
+            (2, ('26O/300',)), (2, ('240', '300')), (2, ('260/300', '20')), (2, ('260/300', '1/1')), (2, ('2', '60/300')),
+            (3, ('消耗:', '2')), (3, ('消耗:', '40')), (3, ('消耗:', '14')), (3, ('消耗:', '24')),
+            (3, ('消耗:', '60')), (3, ('消耗:', '120')), (3, ('消耗:', '200')), (3, ('20',)), (3, ('消耗:', '4', '20')),
+            (5, ('1/2', '耗费空闲行程')), (5, ('0/1', '耗费空闲行程')), (5, ('1/10', '耗费空闲行程')),
+            (5, ('11/1', '耗费空闲行程')), (5, ('2/2', '耗费空闲行程')), (5, ('1/1',)), (5, ('耗费空闲行程',)),
+            (6, ('20',)), (6, ('2000',)), (6, ('4000',)), (6, ('200000',)), (6, ('120000',)),
+            (6, ('20,00',)), (6, ('4000', '20000')), (6, ('1', '5000')),
+        )
+        for idx, value in bad_cases:
+            row = list(good)
+            row[idx] = value
+            with self.subTest(bad_idx=idx, value=value):
+                self.assertIsNone(read_two(*row))
+
+        # 到账页拆词与千分位：避免假 RewardUncertain 锁死；错标题/错金额仍拒绝
+        for title, amount in ((('获得', '道具'), ('20,000',)), (('获得道具',), ('20', '000'))):
+            seq = iter((('240', '/', '300'), title, amount))
+            with patch.object(self.reward, '_read', side_effect=lambda *a: next(seq)):
+                paid = self.reward.read_reward(bgra, task, lambda k, *a: hits_paid.get(k))
+            self.assertEqual((paid.state, paid.energy, paid.amount), ('paid', 240, 20000))
+        for title, amount in ((('营业完成',), ('20000',)), (('获得',), ('20000',)), ((), ('20000',)),
+                              (('获得道具',), ('20',)), (('获得道具',), ('20,00',))):
+            seq = iter((('240/300',), title, amount))
+            with patch.object(self.reward, '_read', side_effect=lambda *a: next(seq)):
+                self.assertIsNone(self.reward.read_reward(bgra, task, lambda k, *a: hits_paid.get(k)))
+
+        # price() 同样支持千分位与拆词，拒绝非法数额
+        seq = iter((('营业完成', '经营评分'), ('跳过',), ('6,000',), ('消耗:',)))
+        with patch.object(self.reward, '_read', side_effect=lambda *a: next(seq)):
+            self.assertEqual(self.reward.price(bgra, task, lambda k, *a: hits_two.get(k)), 6)
+
 
 class CoffeeClaimTest(unittest.TestCase):
     def setUp(self):
         from src.daily_flow.modules.coffee_reward import Reward, claim_once
         self.claim = claim_once
-        self.ready = Reward('ready', 260, 20, (1298, 988), 0)
-        self.paid = Reward('paid', 240, 0, None, 20000)
+        self.ready = Reward('ready', 260, 300, 20, (1298, 988), 0)
+        self.paid = Reward('paid', 240, 300, 0, None, 20000)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.journal = ActionJournal(Path(temp.name)/'daily.json', Path(temp.name)/'estate.txt').coffee_reward()
@@ -134,6 +223,17 @@ class CoffeeClaimTest(unittest.TestCase):
             self.assertEqual(self.run_claim(self.ready, self.ready, invalid), 0)
         self.native.click_client.assert_not_called()
         self.assertFalse(self.journal.has_pending())
+
+    def test_cap_change_blocks_the_click_or_keeps_the_record(self):
+        before = replace(self.ready, energy=405, cap=350)
+        after = replace(self.paid, energy=385, cap=350)
+        self.assertEqual(self.run_claim(*[before, replace(before, cap=300), before]*6), 0)
+        self.native.click_client.assert_not_called()
+        self.assertEqual(self.run_claim(before, before, before, after, after), 20)
+        self.assertEqual(str(self.task._coffee_last_energy), '385/350')
+        with self.assertRaisesRegex(RuntimeError, '结果不明'):
+            self.run_claim(before, before, before, replace(after, cap=300), after, after)
+        self.assertTrue(self.journal.has_pending())
 
     def test_multiple_claims_need_a_new_ready_screen_and_budget(self):
         self.task.config = {'领取次数': 2, '自动领取咖啡奖励': False, '本轮空闲行程上限': 0}

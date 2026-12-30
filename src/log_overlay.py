@@ -16,13 +16,14 @@ ASK = '请移动一下鼠标'  # 等玩家动手的提示：标黄，玩家动�
 QUIET_AFTER = 8.  # 实时辅助这么多秒没有新消息就收成一条淡标题，不挡剧情
 ROW = .0496  # 行高占小窗宽度的比例
 FIGHT = '战斗中：'  # 战斗计数只占一行，原地更新
-_PRESSED = {'右键派发次数': '化解', 'Shift 派发次数': '闪避', 'F 追击次数': '追击'}
+_PRESSED = {'右键派发次数': '化解', 'Shift 派发次数': '闪避', 'F 追击次数': '追击', '支援技次数': '支援技'}
 _fight = {}  # 本场已按的次数
 INFO, GOOD, WARN, BAD = 'info', 'good', 'warn', 'bad'
 
 # 每帧都在刷的读数和内部诊断，不进小窗
 _HIDDEN = {'识别页面', '当前页面', '当前页', '主界面复核', '识别依据', '识别状态', '识别文字块数', '余额', '普通收益',
            '里程碑可领', '冷却秒数', '剩余秒数', '执行报告', '目标窗口', '交互方式', '战斗识别', '结论', '结果统计',
+           '旅馆定位', '旅馆停止前证据',
            '化解提示段数', '闪避提示段数', '普攻释放', '历练预计消耗', '操作模式检查', '技能回执', '上次操作意图', 'Log', 'Error'}
 _HIDDEN_WORDS = ('诊断', '统计', '权限级别', '耗时')
 _HIDDEN_VALUES = ('鼠标回中', '转向后指引未连续确认')
@@ -47,17 +48,22 @@ def translate(source, text, level=logging.INFO):
     if text.startswith('info_set '):
         key, _, value = _split_info(text[len('info_set '):])
         if (key in _HIDDEN or any(w in key for w in _HIDDEN_WORDS) or not value
-                or value.startswith(_HIDDEN_VALUES)):
+                or value.startswith(_HIDDEN_VALUES)
+                or key == '旅馆寻路' and re.match(r'第 \d+ 处第 \d+ 个方向：', value)):
             return None
         if key == '当前模块':
             return GOOD, f'▶ 开始：{value}'
+        if key == '加载进度':
+            return INFO, value
         if key == '本次操作':
             value = _ACTIONS.get(value, value)
             return (INFO, value if value in _ACTIONS.values() else f'点击「{value}」') if _CHINESE.search(value) else None
         if key.startswith('结果 · '):
             return _grade(value), f'{key[5:]}：{value}'
-        if value == '看到战斗，接手':
+        if value == '看到战斗，接手' or key == '战斗结果':
             _fight.clear()
+        if held := re.match(r'先让开：检测到按键或鼠标(?:持续)?按下（([^）]+)），停止输入', value):
+            return WARN, f'先让开：松开{held[1]}后自动继续。没按住就按一下再松开'
         if key in _PRESSED and value.isdigit():
             name, count = _PRESSED[key], int(value)
             if count <= _fight.get(name, 0):
@@ -72,6 +78,11 @@ def translate(source, text, level=logging.INFO):
     if re.search(r' - (partial|failed|skipped|unknown|uncertain|blocked)：', text):
         return None  # 「结果 · X」已经显示过同一条
     if level >= logging.ERROR:
+        if text == 'cant find a usable windows capture':  # 先开助手、后开游戏时，框架每次都这样报
+            from src.wgc_compat import TOO_OLD_LABEL, too_old_reason
+            if reason := too_old_reason():
+                return BAD, f'{TOO_OLD_LABEL}：{reason}'
+            return INFO, '还没截到游戏画面。没开游戏时都会这样，开好后自动连上'
         first = re.sub(r' exception stopped.*', ' 出错，已停止', text.splitlines()[0]) if text else ''
         return BAD, first if _CHINESE.search(first) else '出错：' + first
     # 其余只要任务自己写的中文说明，不要框架的英文启动日志
@@ -103,8 +114,8 @@ def _grade(text):
     return WARN if re.search(r'未完成|未开始|停止', text) else INFO
 
 
-def push(text, grade=INFO):
-    """任意线程可调用。与上一条相同的只刷新时间。"""
+def push(text, grade=INFO, last=False):
+    """任意线程可调用。与上一条相同的只刷新时间。last：这一轮到此结束。"""
     with _lock:
         if _lines and (_lines[-1][2] == text or text.startswith(FIGHT) and _lines[-1][2].startswith(FIGHT)):
             _lines[-1] = (time.time(), grade, text)
@@ -112,7 +123,7 @@ def push(text, grade=INFO):
             _lines.append((time.time(), grade, text))
         if text.startswith('▶ 开始：'):
             _state.update(module=text[5:], since=time.time(), ended=None)
-        elif text.startswith('任务结果：') and _state['module']:
+        elif last or text.startswith('任务结果：') and _state['module']:
             _state.update(module='本轮结束', ended=time.time())
         _state['version'] += 1
 
@@ -138,11 +149,12 @@ def alert_box(w, h, rows, em):
     return (w-width)//2, round(h*.1), width, height
 
 
-def reset():
-    """新一轮任务开始：清空旧内容。"""
+def reset(title=''):
+    """新一轮任务开始：清空旧内容，标题先写任务名。"""
     with _lock:
         _lines.clear()
-        _state.update(module='', since=time.time(), ended=None)
+        _fight.clear()
+        _state.update(module=title, since=time.time(), ended=None)
         _state['version'] += 1
 
 
@@ -153,17 +165,23 @@ def _task_name(class_name):
 
 
 class _Feed(logging.Handler):
+    task = ''  # 这一轮跑的任务；一键日常里接着跑的那些任务，结果不算这一轮结束
+
     def emit(self, record):
         try:
             message = record.getMessage()
-            if message.startswith('TaskExecutor:get queued onetime_task '):
-                reset()
-                push('任务启动：' + _task_name(message.rsplit(' ', 1)[-1]), GOOD)
+            start = re.match(r'TaskExecutor:get (?:queued|one enabled) onetime_task (.+)', message)
+            if start:
+                self.task = _task_name(start[1])
+                reset(self.task)
+                push('任务启动：' + self.task, GOOD)
                 return
             match = _LINE.match(message)
             found = match and translate(match['source'], match['text'], record.levelno)
             if found:
-                push(found[1], found[0])
+                # 启动日志用任务名，结果日志用类名。
+                last = found[1].startswith('结果：') and _task_name(match['source']) == self.task
+                push(found[1], found[0], last)
         except Exception:
             pass  # 小窗不能影响日志本身
 
@@ -192,7 +210,7 @@ def _build_widget(hwnd_of_game, enabled, keys):
             self.painted = None
             self.timer = QTimer(self)
             self.timer.timeout.connect(self.follow)
-            self.timer.start(250)
+            self.timer.start(80)  # 加上按键轮询的 40 ms，给绘制留出时间
 
         def follow(self):
             global _alert_seen
@@ -231,11 +249,25 @@ def _build_widget(hwnd_of_game, enabled, keys):
                 self.hide()
 
         def _hint(self):
-            from src.overlay_keys import ASSIST, assisting, running_task
+            from src.overlay_keys import ASSIST, HOLD, assisting, running_task
             running = running_task() is not None
-            if running or assisting():
-                return '' if running else ASSIST, (('结束', '长按 F10'), ('关闭小窗', 'F8'))
-            return keys.next_name(), (('开启', '长按 F10'), ('关闭小窗', 'F8'))
+            busy = running or assisting()
+            close = ('关闭小窗', 'F8')
+            now = time.monotonic()
+            if keys.stop_feedback:
+                requested, finished = keys.stop_feedback
+                if finished is None or now - requested < .25:
+                    return '正在停下…', (close,)
+                if not busy and now - finished < 1.5 and not keys.opening():
+                    return '已停止', (close,)
+            if busy:
+                return '' if running else ASSIST, (('', '按 F10 停止'), close)
+            since = keys.logic.since
+            if since:
+                elapsed = now - since
+                progress = '松开即可开始' if elapsed >= HOLD else f'继续按住 {int(elapsed/HOLD*100)}%'
+                return progress, (close,)
+            return keys.next_name(), (('', '长按 F10 开始'), close)
 
         def _quiet(self):
             from src.overlay_keys import assisting, running_task
@@ -359,7 +391,7 @@ def _build_widget(hwnd_of_game, enabled, keys):
                 right = cap.left() - row*.22 - width - row*.5
             painter.setFont(font)
             painter.setPen(QColor('#8FB8FF'))
-            title = (name if name and hints[0][0] == '结束' else f'正在开启：{name}' if keys.opening()
+            title = (name if len(hints) == 1 or (name and hints[0][1] == '按 F10 停止') else f'正在开启：{name}' if keys.opening()
                      else module or (f'准备中：{name}' if name else '准备中'))
             write(head, flags, title_metrics.elidedText(title, Qt.TextElideMode.ElideRight, right-pad))
             if not lines:

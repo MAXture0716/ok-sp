@@ -77,6 +77,20 @@ def _cmd_import_dev_pack(args) -> int:
     })
 
 
+def _cmd_gather(args) -> int:
+    # 基础地图 CLI 也用于无 cv2 的离线环境，只有采集子命令需要图标识别。
+    from tools import gather_resource as gather
+
+    try:
+        if args.command == 'gather-status':
+            return _json_out(gather.status(args.store))
+        return _json_out(gather.install(args.source, args.store,
+                                        replace=args.replace, local_only=args.local_only))
+    except gather.GatherResourceError as error:
+        print(f'[{error.code}] {error}', file=sys.stderr)
+        return 2
+
+
 def _cmd_verify(args) -> int:
     loaded = res.verify_resource_dir(args.target, expected_coord_version=args.expected_version)
     return _json_out({
@@ -150,7 +164,7 @@ def _cmd_remove(args) -> int:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='大世界地图定位资源离线管理工具（只读校验与本机库管理）')
-    parser.add_argument('--store', default=None, help='地图资源库目录（默认 configs/map_resources）')
+    parser.add_argument('--store', default=None, help='指定资源库目录（地图默认 configs/map_resources；采集默认 configs/gather_resources）')
     sub = parser.add_subparsers(dest='command', required=True)
 
     p_status = sub.add_parser('status', help='检测当前地图定位资源是否已安装且完整')
@@ -172,6 +186,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dev.add_argument('--any-version', action='store_true', help='允许导入其他版本号的本机资料包')
     p_dev.add_argument('--no-activate', action='store_true', help='仅导入，不切换为当前激活资源')
     p_dev.set_defaults(func=_cmd_import_dev_pack)
+
+    p_gather_status = sub.add_parser('gather-status', help='检查本机材料、地图和传送目录（不代表可以移动）')
+    p_gather_status.set_defaults(func=_cmd_gather)
+
+    p_gather = sub.add_parser('import-gather', help='导入有本机使用权的采集资料，不上传或分发')
+    p_gather.add_argument('source', help='本机资料包版本目录')
+    p_gather.add_argument('--local-only', action='store_true', help='确认仅使用自己有权使用的本机资料')
+    p_gather.add_argument('--replace', action='store_true', help='关闭助手后替换已有完整采集目录')
+    p_gather.set_defaults(func=_cmd_gather)
 
     p_ver = sub.add_parser('verify', help='仅校验一个地图资源目录是否完整有效')
     p_ver.add_argument('target', help='待校验的地图资源目录')

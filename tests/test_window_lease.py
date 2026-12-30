@@ -29,6 +29,24 @@ class LeaseBoundaryTests(TestCase):
 
 
 class WindowLeaseTests(TestCase):
+    def test_cleanup_is_exclusive_and_cannot_leak_to_next_task(self):
+        manager = actions.WindowLeaseManager()
+        events = []
+        self.assertFalse(manager.before_release(lambda: events.append('idle')))
+        with self.assertRaisesRegex(RuntimeError, 'cleanup'):
+            with manager.acquire():
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    self.assertFalse(pool.submit(manager.before_release, lambda: events.append('wrong')).result())
+                self.assertTrue(manager.before_release(lambda: events.append(manager.held)))
+                self.assertTrue(manager.before_release(lambda: self.fail_cleanup()))
+        with manager.acquire():
+            pass
+        self.assertEqual(events, [True])
+
+    @staticmethod
+    def fail_cleanup():
+        raise RuntimeError('cleanup')
+
     def test_release_on_error_and_stale_owner(self):
         manager = actions.WindowLeaseManager()
         with self.assertRaisesRegex(ValueError, 'interrupted'):

@@ -5,7 +5,7 @@
 12-25 在国服实机跑过：4K 全屏和 2K 窗口里揭发并打完八个，4K 下领奖两次；1080p 窗口和夜里还没有跑过。"""
 from dataclasses import dataclass
 from math import dist, inf
-from time import monotonic
+from src.daily_flow.reconnect import monotonic, release_on_reconnect
 
 from src.daily_flow import reward_budget, turn_rate
 from src.daily_flow.contracts import ActionPlan
@@ -47,8 +47,10 @@ ABOUT = {FAR: 14, NEAR: 5, BESIDE: 2}       # 尖角只分远近两档，走路�
 KEEP, CHASE = 3., 45.       # 外圈暂时看不出方向（漏读一张，或人走出了范围），还照原来的方向走这么多秒；最多追多少秒
 DOUBT = 1.                  # 小尖角一伸一缩，压在红叶上更难认，没认出来就像是人在身边。刚才还不在七米以内的，连着看这么多秒都没有尖角才信
 TRIES = 3                   # 一次没对上人，最多重新靠近、观察几次
+LATE_WINDOW = 8             # 按 F 后既没有窗口也没回到大世界，最多再等几秒
 CLOSER = 1.2                # 人在走，不一定追得到身边：离得近了再追这么多秒，也停下来看
 PACE = .45                  # 隔这么多秒才转下一下：一下约 .35 秒才转完。12-25 实机隔 .1 秒连着转，叠起来又被放大（见 turn_rate），5 度转成 60 度
+HORSE = 3.                  # 开走和跳过以后这么多秒内，留意有没有骑上马
 LOOK, RISE, BLIND = 12., .1, 1.     # 一次最多看多少秒，超过就走近再看；准星出现后多少秒镜头才停稳；准星和徽记最多多少秒认不出来
 SWAY = .15                  # 松开右键转向下一个人，多少秒以后再按
 ZOOM = .3                   # 松开右键以后，镜头多少秒才退回去；没退完就比两张画面，转角会算错
@@ -163,20 +165,36 @@ class HuntRun(BountyRun):
     def onward(self, here):
         """从大世界往高危人员地图走一页。"""
         if here == street_ui.CITY and self.plan.claims:
-            self.poor = self.wait(lambda frame: street_ui.balance(frame, self.task) in range(DEAREST), 0)
+            balance = self.wait(lambda frame: street_ui.balance(frame, self.task), 0)
+            self.poor = balance is not None and balance.amount < DEAREST
             if reward_budget.shared_resource(self.task, 'idle_trip') is not None:
-                self.short = self.exhausted(self.wait(lambda frame: street_ui.balance(frame, self.task), 0))
+                self.short = self.exhausted(balance.amount if balance else None)
         point = None if here == HOME else self.wait(lambda frame: street_ui.onward(frame, self.task, here), 6,
                                                     '菜单里没找到「侦破高危人员」')
         self.act((lambda: self.click('next', point)) if point else lambda: self.native.send_reward_esc(self.guard),
                  lambda frame: self.place(frame) == here, lambda frame: self.place(frame) not in (None, here),
                  '没有打开高危人员地图')
 
-    def open_map(self):
-        """打开高危人员地图，返回地图右侧说明里的巡逻点。"""
-        while (here := self.where()) != street_ui.MAP:
+    def _enter_map(self):
+        for _ in range(6):
+            if (here := self.where()) == street_ui.MAP:
+                return
             self.onward(here)
-        return self.wait(lambda frame: street_ui.spot(frame, self.task), 5, '高危人员地图上没有选中的巡逻点')
+        raise RuntimeError('没有打开高危人员地图')
+
+    def open_map(self):
+        """打开高危人员地图，返回地图右侧说明里的巡逻点。没有选中巡逻点时退回重进一次。"""
+        bare_map = lambda frame: street_ui.ready(frame, self.task, None) and not street_ui.spot(frame, self.task)
+        for attempt in range(2):
+            self._enter_map()
+            if spot := self.wait(lambda frame: street_ui.spot(frame, self.task), 5):
+                return spot
+            if attempt == 0:
+                self.wait(bare_map, 1, '高危人员地图上没有选中的巡逻点')
+                self.act(lambda: self.native.send_reward_esc(self.guard), bare_map,
+                         lambda frame: self.place(frame) not in (None, street_ui.MAP),
+                         '高危人员地图上没有选中的巡逻点')
+        raise RuntimeError('高危人员地图上没有选中的巡逻点')
 
     def drag(self, right, down):
         """把地图上往右、往下这么多像素的地方拖到正中。"""
@@ -209,6 +227,13 @@ class HuntRun(BountyRun):
             if self.send(lambda: self.click('spot', (x+right, y+down))) and self.wait(chosen, 2.5):
                 return True
         return False
+
+    def travel(self, here, spot):
+        if not self.select(here, spot):
+            return False
+        self.departure = spot
+        self.depart(*self.wait(self.offered, 5, '地图上没有「快速移动」或「前往」'))
+        return True
 
     # ---- 找人 ----
     def ring(self, frame):
@@ -286,24 +311,54 @@ class HuntRun(BountyRun):
         else:
             spot, self.departure = self.departure, None
             self.sure = None        # 玩家随时可能动一下鼠标，每次出发都核对
-            if not self.wait(self.marked, 3):
-                return 0            # 看不到标记，说明就在旁边
+            clear = 0
+
+            def look(frame):
+                nonlocal clear
+                clear = clear+1 if self.walkable(frame) and read_ring(frame) is not None else 0
+                return self.marked(frame)
+            if not self.wait(look, 3):
+                return 0 if clear > 1 else None     # 近处标记会消失。最后两帧小地图也看不清时，不能据此开始找人
             route = Route(str(spot) if spot else None, self.journal.path.with_name('street-routes.json'), self.say)
             ground = Ground()
+        return self.walk_street(route, ground, reach, until)
+
+    def get_off(self):
+        """高处往下跳时多按一下空格会叫出马。骑着马没有「宣战」，路也不好认，下来再走。"""
+        end = monotonic()+12
+        while monotonic() < end:
+            # 刚叫出来的一两秒里按了没反应，看见还骑着就再按
+            frame = self.fresh()
+            if self.walkable(frame) and street_ui.mounted(frame, self.task):
+                self.native.activity_keys(('v',), .06, self.guard)
+            if self.wait(lambda f: self.walkable(f) and not street_ui.mounted(f, self.task), 1.5):
+                return
+        raise RuntimeError('骑着马下不来，已停下')
+
+    def walk_street(self, route, ground, reach=None, until=None, observe=None, *, way=None, timeout=NEARER[0]):
+        """不给巡逻范围时只走传入的路线。到达返回 True，路点超时返回 False，定位丢失返回 None。"""
+        searching, fixed = until is not None, reach is None
         self.check_turn()
-        way = Way(read_map=None if searching else street_map.read)
+        if way is None:
+            way = Way(read_map=None if searching or fixed else street_map.read)
         note = ''
         last, best, now = None, inf, monotonic()
         end, placed, shown, result = now+NEARER[0], now, now, inf
         at = facing = sent = bend = None        # 自己在哪；上一张画面的朝向；上一次什么时候转的视角、转之前朝哪、转多少单位；松开 W 后要转多少单位
 
         began, walked = now, 0.             # 只累计按着 W 的时间，定位偶尔对不上时松键等，不把等待算进去
+        riding, watch_horse = False, now+HORSE  # 开始时可能就骑着马，跳过以后也可能
 
-        def look(walking=False):
+        def look(walking=False, backing=False):
             """看一张新画面，往该走的方向转一点。该松开 W 了返回 True。"""
             nonlocal last, best, end, placed, shown, result, at, facing, sent, bend, note, marker, lost, close
+            nonlocal riding, watch_horse
             frame, now = self.frame(), monotonic()
             lost = not self.walkable(frame)
+            riding = not lost and now < watch_horse and street_ui.mounted(frame, self.task)
+            if riding:
+                way.landing = None
+                return True
             if searching and not lost:
                 # 找人时巡逻标记会消失，仍要看清外圈。
                 ring = self.ring(frame)
@@ -311,20 +366,34 @@ class HuntRun(BountyRun):
             if lost:
                 way.landing = None             # 先松键。一张认不出不算数，外面再等两秒看看
                 return True
-            marker, at = find_marker(frame, self.task, kind=PATROL), ground(frame, now)
+            marker = None if fixed else find_marker(frame, self.task, kind=PATROL)
+            at = ground(frame, now)
             if at:
                 placed = now
                 way.mark(at, *(marker.bearing, marker.metres) if marker else ())
                 last = way.far
                 if route:
                     route.locate(at, marker)
+                if observe:
+                    observe(frame)
             if last is not None and last <= best-10:
                 best, end = last, now+NEARER[0]
             shown = now if marker else shown
             # 标记快到跟前会消失，路上冒出别的事件时也会换掉，照记着的地方接着走；小地图偶尔几张对不上，停下等一等
             close = last is not None and now-placed < LOST
-            near = now-shown >= 3 if last is None else last <= AT or last <= GONE and marker is None and at is None    # 一直没读到距离的，标记没了就在旁边
-            if searching:
+            # 没读到过米数，只有小地图还能定位，才把标记消失当作走到了附近。
+            if last is None:
+                near = at is not None and now-shown >= LOST
+            else:
+                near = last <= AT or last <= GONE and marker is None and at is None
+            if fixed:
+                if route.index != best:
+                    best, end = route.index, now+timeout
+                if now-placed >= LOST:
+                    result = None
+                elif at and now >= end:
+                    result = False
+            elif searching:
                 if ring.color == RED:
                     result = True
                 elif now >= until:
@@ -334,17 +403,34 @@ class HuntRun(BountyRun):
             elif near or self.alarmed(frame) or last is not None and last <= reach and now >= end-NEARER[0]+CLOSE:
                 result = round(last) if marker and last is not None and AT < last <= reach else 0
             elif now >= end or now-shown >= LOST and not close:
-                result = 0 if last is not None and last <= GONE else None
-            if result is not inf or at is None or marker is None and not searching and not close:
+                result = 0 if marker is None and last is not None and last <= GONE else None
+            if result is not inf or at is None or marker is None and not (fixed or searching or close):
                 way.landing = None             # 丢了标记或定位就松键，恢复时不补跳
                 return True
             stops, walls = len(way.stops), len(way.walls)
             # 巡逻点在小地图外圈时只有方向也能确认不在跟前。两种距离只要有一个近就不跳。
             allowed = (last is None or last > AT) and (not marker or marker.metres is None or marker.metres > AT)
-            angle = way.jump(walked+now-start, at, allowed, lambda: street_ui.can_climb(frame, self.task)) if walking else None
-            if angle is not None:
-                self.jump(frame, angle)
-                sent = None
+            if backing:
+                return not allowed
+            if way.back:
+                way.backed(at, route.path and not route.lost)
+                if way.retry:
+                    return False
+            if walking:
+                t = walked+now-start
+                side = way.dodge
+                if not side:
+                    angle = way.jump(t, at, allowed, lambda: street_ui.can_climb(frame, self.task))
+                    if angle is not None:
+                        self.jump(frame, angle)
+                        sent, watch_horse = None, monotonic()+HORSE
+                        return False
+                if way.dodge:
+                    if not allowed:
+                        way.rest()
+                        return True
+                    way.step(t, at, route.room)
+                    return way.dodge != side or bool(way.back)
             if way.landing is not None:
                 return False
             if marker is None and not searching and last is not None and last <= GONE and len(way.walls) > walls:
@@ -352,12 +438,12 @@ class HuntRun(BountyRun):
                 return True
             heading = None
             if route and route.path:
-                heading = route.turn(at, len(way.walls) > walls, searching or last is not None and last <= max(GONE, reach))
+                heading = route.turn(at, len(way.walls) > walls, fixed or searching or last is not None and last <= max(GONE, reach))
                 if heading is not None:
                     way.slant = SLANT if marker and wrap(marker.bearing-heading) > 0 else -SLANT
                     heading = way.aside(at, heading)
-            if searching and heading is None:
-                result = None
+            if (fixed or searching) and heading is None:
+                result = True if fixed and not route.path and not route.lost else None
                 return True
             if route and route.arrived:
                 result = round(last) if marker else 0       # 去程走完了，接下来绕圈找人
@@ -369,7 +455,7 @@ class HuntRun(BountyRun):
             if not turning and (sent is None or now-sent[0] >= PACE):
                 if heading is None:
                     heading = way.turn(now, at, frame, marker.bearing if marker else way.side(at))
-                turn = self.checked(heading, at, sent)
+                turn = self.checked(way.steer(at, heading, route.room), at, sent)
                 if way.note and way.note != note:
                     self.task.log_info(way.note)
                 note = way.note
@@ -384,6 +470,12 @@ class HuntRun(BountyRun):
         marker, lost, close = None, False, False
         look()
         while result is inf:
+            if riding:
+                self.task.log_info('骑上了马，先下来')
+                self.get_off()
+                way.rest()
+                look()
+                continue
             if lost:
                 if not self.wait(lambda f: self.walkable(f) and (not searching or self.ring(f) is not None), 2):
                     if searching and self.wait(self.walkable, 0):
@@ -392,15 +484,19 @@ class HuntRun(BountyRun):
                 way.rest()
                 look()
                 continue
-            if at is None or marker is None and not searching and not close:
+            if at is None or marker is None and not (fixed or searching or close):
                 if monotonic()-placed >= LOST and marker is not None and not searching:
                     self.task.log_info('小地图对不上，照标记的方向走')
                     if route and route.path:
                         route.fail()
                     return self.approach_by_mark(reach, last)
-                if marker is None:
-                    way.rest()
+                way.rest()
                 look()
+                continue
+            if way.back:
+                self.native.activity_keys(('s',), .3, self.guard, release_when=lambda: look(backing=True))
+                if result is inf and not lost and at is not None:
+                    look()
                 continue
             if bend:
                 if searching and until-monotonic() <= PACE+turn_rate.SETTLE:
@@ -409,16 +505,31 @@ class HuntRun(BountyRun):
                 self.shift(bend)
                 sent, bend = (monotonic(), at[2], bend), None
                 self.task.sleep(turn_rate.SETTLE)
+                if fixed:
+                    facing = None
+                    look()
+                    continue
             facing, placed = None, monotonic()
             start = placed
-            self.native.activity_keys(('w',), LEG, self.guard, release_when=lambda: look(True))
+            with release_on_reconnect():
+                if way.dodge:
+                    # 前台的 activity_keys 只在起步时按侧键，run 才会一直按住两键。
+                    self.native.run(('w', 'd' if way.dodge > 0 else 'a'), LEG, self.guard, lambda: look(True))
+                else:
+                    self.native.activity_keys(('w',), LEG, self.guard, release_when=lambda: look(True))
             walked += monotonic()-start
+            if self.gate.resumed:
+                sent = facing = None
+                way.rest()
+                look()
+        if fixed:
+            return result
         if route and not searching:
             if result is None:
                 if route.path:
                     route.fail()
             elif at and last is not None and last <= max(GONE, reach):
-                route.remember(monotonic()-began, reach)
+                route.remember(monotonic()-began, reach, [point for point, _ in way.pillars])
                 if route.path and route.lap and not route.lost:
                     self.patrol = route, ground
         return result
@@ -448,7 +559,8 @@ class HuntRun(BountyRun):
                     or last is not None and (last <= AT or sight.bearing is None and last <= GONE))
         while monotonic() < end:
             if not self.wait(self.marked, 3):
-                return 0        # 看不到标记，说明就在旁边
+                # 刚从小地图切过来就丢标，不能把远处的巡逻点算成已到。
+                return 0 if last is not None and last <= GONE else None
             self.check_turn()
             # 对不上小地图时，画面里的动作也会变。按住 W 快 3 秒仍没近一米就试跳。
             way = walk_to(self.native, Eyes(self.frame, self.task, PATROL), self.guard, Walker(Limits(idle=2.7)), near,
@@ -566,6 +678,21 @@ class HuntRun(BountyRun):
                 self.turn(ASIDE)
         return True
 
+    def walk_for(self, key, seconds, halt, resume):
+        """只在重连打断持键时核对能否继续。目标变了就提前结束这一趟。"""
+        while seconds > 0:
+            start = monotonic()
+            with release_on_reconnect():
+                self.native.activity_keys((key,), seconds, self.guard, release_when=halt)
+                return False
+            seconds -= monotonic()-start
+            frame = self.frame()
+            if not self.walkable(frame):
+                raise RuntimeError('没有确认能自由走动的大世界画面，已停下')
+            if not resume(frame):
+                return True
+        return False
+
     def ahead(self, seconds):
         """往前走，外圈变红就停。跳不过去返回 True，让找人的一方换方向。"""
         still, since, jumps, blocked = Still(), None, 0, False
@@ -588,7 +715,13 @@ class HuntRun(BountyRun):
             self.jump(frame, SLANT if jumps else 0)
             jumps, since = jumps+1, now
             return False
-        self.native.activity_keys(('w',), seconds, self.guard, release_when=halt)
+
+        def resume(frame):
+            nonlocal still, since
+            still, since = Still(), None
+            return not self.alarmed(frame)
+
+        self.walk_for('w', seconds, halt, resume)
         return blocked
 
     def face(self, color=RED):
@@ -718,7 +851,14 @@ class HuntRun(BountyRun):
                 hold_keys(press, ('w',), LOOK, self.guard, lambda: look() or not aim.walk)
                 walking = False
             return done
-        hold_keys(press, ('right',), 2*LOOK+LOCKED, self.guard, look)
+        interrupted = True
+        with release_on_reconnect():
+            hold_keys(press, ('right',), 2*LOOK+LOCKED, self.guard, look)
+            interrupted = False
+        if interrupted:
+            if not struck and not self.wait(self.walkable, 2):
+                raise RuntimeError('没有确认能自由走动的大世界画面，已停下')
+            return bool(struck)
         if struck and ready:        # 按着右键点没有反应，就松开马上再点一次：12-23 成功的那次是这样点的
             hold_keys(press, ('left',), .08, self.guard)
         if away:
@@ -764,11 +904,14 @@ class HuntRun(BountyRun):
         task, left = self.task, False
         loot = lambda frame: street_ui.loot(frame, task)
 
-        def gilded(frame):      # 人常常就站在奖励跟前，已经能按 F；旁边还有伪装者时外圈是红的
+        def gilded(frame):
             ring = read_ring(frame)
-            return loot(frame) or ring is not None and ring.color == GOLD
+            return ring is not None and ring.color == GOLD
+
+        window = lambda frame: street_ui.offer(frame, task)
         for _ in range(TRIES):
-            if not self.wait(gilded, 5):
+            # 人常常就站在奖励跟前，已经能按 F；旁边还有伪装者时外圈是红的
+            if not self.wait(lambda frame: loot(frame) or gilded(frame), 5):
                 break
             self.say('去拿奖励')
             if not self.wait(loot, 0):
@@ -776,16 +919,21 @@ class HuntRun(BountyRun):
                 for _ in range(4):      # 松开 W 还会滑出一步，走过头就一点点往回退
                     if self.wait(loot, .5):
                         break
-                    self.native.activity_keys(('s',), .3, self.guard, release_when=lambda: loot(self.frame()))
+                    if self.walk_for('s', .3, lambda: loot(self.frame()),
+                                     lambda frame: not loot(frame) and gilded(frame)):
+                        break
             left = not self.wait(loot, .5)
             if left:
                 continue
             self.native.activity_keys(('f',), .06, self.guard)
-            offer = self.wait(lambda frame: street_ui.offer(frame, task), 4)
-            if offer:
+            offer = self.wait(window, 4)
+            if not offer and not self.wait(self.world, 2):
+                # 网络慢时窗口会晚几秒才开。只多等，不再按 F；等到的是大世界就照旧再试一次。
+                offer = self.wait(lambda frame: window(frame) or self.world(frame), LATE_WINDOW)
+                if not offer:
+                    raise RuntimeError('按 F 后没有看到认得的领奖窗口，没有领，请手动处理')
+            if isinstance(offer, tuple):
                 return self.claim(*offer)
-            if not self.wait(self.world, 2):
-                raise RuntimeError('按 F 后没有看到认得的领奖窗口，没有领，请手动处理')
         if left:
             self.skipped.append(f'{place}的奖励没捡到（没花空闲行程）')
 
@@ -810,7 +958,8 @@ class HuntRun(BountyRun):
     def claim(self, price, point):
         """窗口里的价钱核对过才来。点一次「领取」，看到到账才算领到；看不清就保留记录并停下，不再点。"""
         task, coins = self.task, price*WORTH
-        before = self.wait(lambda frame: street_ui.balance(frame, task, street_ui.PURSE_AREA), 3)
+        purse = self.wait(lambda frame: street_ui.balance(frame, task, street_ui.PURSE_AREA), 3)
+        before = purse.amount if purse else None
         budget = reward_budget.shared_resource(task, 'idle_trip')
 
         def authorization():
@@ -840,12 +989,13 @@ class HuntRun(BountyRun):
                 return
             frame = self.frame()
             now = street_ui.offer(frame, task)
-            if not now or now[0] != price or dist(now[1], point) > SAME:
+            if (not now or now[0] != price or dist(now[1], point) > SAME
+                    or street_ui.balance(frame, task, street_ui.PURSE_AREA) != purse):
                 raise RuntimeError('点「领取」前窗口变了，没有领，请手动处理')
             if budget is not None:
                 # begin 已锁住本笔额度，按下前核对同一份预算、授权与余额。
                 if (reward_budget.shared_resource(task, 'idle_trip') is not budget or budget.pending != token
-                        or authorization() < price or street_ui.balance(frame, task, street_ui.PURSE_AREA) != before):
+                        or authorization() < price):
                     raise RuntimeError('点「领取」前空闲行程预算、授权或余额变了，没有领，请手动处理')
             looked = True
         try:
@@ -854,11 +1004,16 @@ class HuntRun(BountyRun):
             self.native.click_client(f'{self.KEY}_claim', point, last_look)
             if self.wait(lambda frame: street_ui.receipt(frame, task, coins), 4):
                 verified = budget is None or budget.confirm_charge(token, price, verified=True)
-            elif budget is None:
-                verified = self.paid(before-price)
             else:
-                after = self.city_balance()
-                verified = after == before-price and budget.confirm(token, balance=after, verified=True)
+                # 没赶上到账提示，回城中动向核对。独立运行时仍容许自然恢复 1 点。
+                self.open_city()
+                after = self.wait(lambda frame: street_ui.balance(frame, task), 5)
+                if after is None or after.cap != purse.cap:
+                    verified = False
+                elif budget is None:
+                    verified = after.amount in (before-price, before-price+1)
+                else:
+                    verified = before-price == after.amount and budget.confirm(token, balance=after.amount, verified=True)
             if not verified:
                 raise RuntimeError('点了「领取」没有读到到账')
             self.journal.confirm(token, plan.expected_effect)
@@ -872,24 +1027,24 @@ class HuntRun(BountyRun):
         self.claimed.append(price)
         task.info_set(CLAIMED, f'{len(self.claimed)} 次，花了 {sum(self.claimed)} 点空闲行程')
 
-    def paid(self, left):
-        """到账那一行只出现两秒，没赶上就去城中动向看：空闲行程正好剩这么多（中间可能刚回了 1 点）。"""
-        self.open_city()
-        return self.wait(lambda frame: street_ui.balance(frame, self.task), 5) in (left, left+1)
-
     def open_city(self):
-        while (here := self.where()) != street_ui.CITY:
-            self.onward(here)
+        for _ in range(6):
+            if (here := self.where()) == street_ui.CITY:
+                return
+            if here in (street_ui.AFFAIRS, street_ui.MAP):
+                def visible(frame):
+                    if self.place(frame) != here:
+                        return False
+                    if here == street_ui.AFFAIRS:
+                        return street_ui.affairs_ready(frame, self.task)
+                    return street_ui.ready(frame, self.task, street_ui.spot(frame, self.task))
 
-    def city_balance(self):
-        self.open_city()
-
-        # wait 忽略假值，余额恰好为零也要能连续两帧读到。
-        def read(frame):
-            balance = street_ui.balance(frame, self.task)
-            return (balance,) if balance is not None else None
-        result = self.wait(read, 5)
-        return result[0] if result else None
+                self.wait(visible, 1, '没有打开高危人员地图')
+                self.act(lambda: self.native.send_reward_esc(self.guard), visible,
+                         lambda frame: self.place(frame) not in (None, here), '没有打开高危人员地图')
+            else:
+                self.onward(here)
+        raise RuntimeError('没有打开高危人员地图')
 
     # ---- 一轮 ----
     def run(self):
@@ -921,9 +1076,7 @@ class HuntRun(BountyRun):
             spot = next(tour, None)
             if spot is None:
                 return self.finish('选的巡逻点走完一圈了')
-            if self.select(here, spot):
-                self.departure = spot
-                self.depart(*self.wait(self.offered, 5, '地图上没有「快速移动」或「前往」'))
+            if self.travel(here, spot):
                 self.visit(spot)
             else:
                 self.skipped.append(f'{spot}在地图上点不开')
@@ -933,5 +1086,6 @@ class HuntRun(BountyRun):
     def finish(self, reason):
         """退回大世界，返回本次的结果说明。"""
         self.home()
+        hint = '。如果打过希尔伯特旅馆，返回登录界面再进来试试' if self.walked >= 2 and not self.seen else ''
         return (f'{reason}。选了 {len(self.plan.spots)} 个巡逻点，走到 {self.walked} 个，看到 {self.seen} 个可疑的人，'
-                f'抓到 {len(self.done)} 个，领奖 {len(self.claimed)} 次' + ('。' + '、'.join(self.skipped) if self.skipped else ''))
+                f'抓到 {len(self.done)} 个，领奖 {len(self.claimed)} 次{hint}' + ('。' + '、'.join(self.skipped) if self.skipped else ''))

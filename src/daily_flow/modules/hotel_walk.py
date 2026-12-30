@@ -16,8 +16,9 @@ from math import atan, atan2, cos, degrees, exp, hypot, radians, sin, tan
 import time
 
 from src.daily_flow import turn_rate
+from src.daily_flow.reconnect import release_on_reconnect
 from src.daily_flow.camera_turn import RUN_LIMITS
-from src.daily_flow.modules.marker_walk import ARRIVED, LOOK, STOP, TURN, Intent, stop, wrap
+from src.daily_flow.walk_intent import ARRIVED, LOOK, STOP, TURN, Intent, stop, wrap
 
 PASSED = 'passed'
 GONE = 'gone'            # 读不到房号了，也没见它变成下一间：可能走过去了，也可能只是一时读不出
@@ -163,6 +164,7 @@ class DoorWalker:
     close = False                                # 就在旁边，一下一下地点着走：每下之前不必先核对转角
     above = CLOSE                                # 离得这么近时标记会在画面外面，看不到不算丢了
     slides = True                                # 松键后滑的一米多算进位置：停下来再看时常常已经看不到门标
+    limit = 60.                                  # 走一扇门最多多少秒
     unseen = stop('换了几个地方环视，都没看到门标，已停下')
     left = Intent(PASSED, '已离开这间房')
     unsure = Intent(GONE, '读不到房号，停下看看在哪')
@@ -196,9 +198,11 @@ class DoorWalker:
         self.wrong = None                        # 上次绕到哪个方向进门，重新找门时也记着
         self.line = None                         # 到了门口就一直朝着这个方向
         self.scan, self.moves = None, 0          # 环视：(开始时的朝向, 看过几个方向)；换过几次地方
+        self.peeks = iter((-20, -28))            # 起步前丢了门标，逐次往左多看一点，都在能核对转角的 30 度内
         self.looks, self.saw = 0, ()             # 这个方向认过几张；各样最像的有多像
         self.legs, self.vain = 0, []             # 朝门洞走过几段；走不进去的门洞在哪
         self.sight, self.lit = None, None        # 刚才看到的门洞在哪个方向；房号变的时候人在哪
+        self.hole = None                         # 这一圈里最值得试的门洞：(优先顺序, 位置)
         self.report = ''                         # 要写进日志的一句话
         self.leave = None                        # 正在换地方：(从哪里, 朝哪个方向)
         self.last = self.start = self.done = None
@@ -419,7 +423,7 @@ class DoorWalker:
         else:
             self._moved(look, walking)
         self.last = look
-        if look.t-self.start > 60:
+        if look.t-self.start > self.limit:
             return self._end(stop('走向门超过 60 秒，已停下'))
         self._notice(look)
         if look.next and self._through(look):
@@ -485,14 +489,19 @@ class DoorWalker:
             if self.saw:
                 self.report = '第 {} 处第 {} 个方向：图标最像 {:.2f}，名字最像 {:.2f}，门洞最像 {:.2f}'.format(
                     self.moves+1, seen+1, *self.saw)
-            spot, seen_at = self.legs < LEGS and self._nearest(look.gates or ()), look.t
-            if not spot and self.sight is not None:      # 刚才还看得到，现在被挡住或太近了：朝那边再走一段
-                spot, seen_at = self._along(self.sight, LEG+1), 0.
-            self.sight = None
-            if spot:
-                self.goal, self.scan, self.blind = Place(GATE, spot, seen_at, self.turned), None, 0.
+            if not seen:
+                self.hole = None
+            if self.legs < LEGS:
+                self._remember_gates(look)
+            # 灯饰也像门洞，先看完一圈找门标。走到半路或碰过门口的光，就接着走。
+            if self.hole and (seen == len(SCAN) or self.sight is not None or self.lit is not None):
+                self.goal = self.hole[1]
+            elif self.sight is not None:         # 刚才还看得到，现在被挡住或太近了：朝那边再走一段
+                self.goal = Place(GATE, self._along(self.sight, LEG+1), 0., self.turned)
+            if self.goal:
+                self.sight, self.scan, self.blind = None, None, 0.
                 self.looks, self.saw, self.legs, self.way = 0, (), self.legs+1, None
-                self.report += f'，朝门洞走，大约 {hypot(*self._ahead(spot, 0)):.0f} 米'
+                self.report += f'，朝门洞走，大约 {hypot(*self._ahead(self.goal.spot, 0)):.0f} 米'
                 return self._toward(look)
         self.looks, self.saw = 0, ()
         if seen < len(SCAN):
@@ -509,16 +518,21 @@ class DoorWalker:
         self.leave, self.moves, self.held = (self.ran, MOVES[self.moves]), self.moves+1, 0.
         return self._search(look)
 
-    def _nearest(self, gates):
-        """最近的门洞在平面上哪里。走不进去过两次的不算；房号已经变了时，只算碰到光的那一扇。"""
-        for gate in gates:
+    def _remember_gates(self, look):
+        """先试没撞过的门洞，再比远近。房号已经变了时，只算碰到光的那一扇。"""
+        for gate in look.gates or ():
             fall = max(.1, atan((gate.y-540)/FOCAL)+radians(LEAN))
             # 房号已经变了，再走一次时往里多算一米半：远近只估得出大概，算近了会以为已经进去了
             depth = (FLOOR+BOOM*sin(radians(LEAN)))/tan(fall)+1.5*(self.lit is not None)
             x, z = self._spot((gate.x-960)/FOCAL*depth+SHOULDER, depth-BOOM)
-            if (sum(hypot(x-a, z-b) < 3 for a, b in self.vain) < 2
-                    and (self.lit is None or hypot(x-self.lit[0], z-self.lit[1]) < 5)):
-                return x, z
+            misses = sum(hypot(x-a, z-b) < 3 for a, b in self.vain)
+            if misses >= 2 or self.lit is not None and hypot(x-self.lit[0], z-self.lit[1]) >= 5:
+                continue
+            rank = misses, hypot(*self._ahead((x, z), 0))
+            if self.hole is None or rank < self.hole[0]:
+                self.hole = rank, Place(GATE, (x, z), look.t, self.turned)
+            if not misses:                       # 这一张里的门洞已经按从近到远排好了
+                break
 
     def _along(self, way, far):
         dx, dz = rotate(0, far, way)
@@ -643,6 +657,10 @@ class DoorWalker:
                 self.doors.remove(self.goal)
                 self.goal = self.line = self.front = None
                 self.angle, self.align = 0., False
+                # 靠墙时转正会被自己挡住。让门标露在右边，免得每次都从同一角度重找。
+                if look.here and not look.next and not self.doors and self.ran == (0., 0.):
+                    if turn := next(self.peeks, None):
+                        return self._send(TURN, '停下再认一次门标', turn)
                 return self._search(look)
         way = self.final+door                    # 门在平面上的哪个方向
         if self.front is not None and (self.align or abs(wrap(way-self.front)) < 15):
@@ -704,6 +722,7 @@ class ThingWalker(DoorWalker):
     unseen = stop('换了几个地方环视，都没看到要找的标记，已停下')
     left, unsure = stop('画面换了，没有走到要去的东西旁边，已停下'), None
     drift, learns = .4, False
+    limit = float('inf')                         # 时限每次不同，在 _next 里看，停下时才说得出原因
 
     def __init__(self, kind, seconds=25.):
         super().__init__()
@@ -713,6 +732,7 @@ class ThingWalker(DoorWalker):
         self.waits, self.backs = 0, 0            # 停下以后看过几张；连着退了几下
         self.faced = False                       # 上一下是不是朝着它走的
         self.close = True
+        self.found = False                       # 见过标记或提示没有
 
     def _ground(self, door):
         """6 米以外按字的大小只看得出大概。远的不能当成近的：以为快到了就会转头去对，把它转出画面。"""
@@ -752,10 +772,12 @@ class ThingWalker(DoorWalker):
         return Door(door.kind, max(200, min(1700, door.x)), max(60, door.y)) if self.goal and door else door
 
     def _next(self, look, walking):
+        self.found |= bool(look.doors or look.prompt)
         if look.prompt:
             return self._end(Intent(ARRIVED, '出现 F 提示'))
         if look.t-self.start > self.seconds:
-            return self._end(stop(f'走了 {self.seconds:.0f} 秒还没有出现 F 提示，已停下'))
+            why = '还没有出现 F 提示' if self.found else '一直没看到标记'
+            return self._end(stop(f'走了 {self.seconds:.0f} 秒{why}，已停下'))
         if self.goal is None and self.ran == (0., 0.) and not look.doors and self.waits < 2:
             self.waits += 1                      # 提示可能马上就出来；还没有，多半是离得太近，标记在头顶上
             return self._send(*((LOOK, '停稳了看有没有 F 提示') if self.waits == 1 else ('s', '没看到标记，先退一步')))
@@ -814,11 +836,9 @@ class ChestSearch(ThingWalker):
     """接手已打完的房间。看过宝箱标记就照常找到底，没走到不能当作没有。"""
     def __init__(self):
         super().__init__('住宿激励', 60.)
-        self.found = False
         self.scans = 0
 
     def _next(self, look, walking):
-        self.found |= bool(look.doors or look.prompt)
         if not self.scan:
             self.clear_view = look.here
         elif look.still or not look.here:
@@ -871,21 +891,30 @@ def _walk(native, see, guard, walker, note, wait):
         return last
 
     def send(left):
+        """房号已经没了就不要转。大角度拆成几段时，每段之间再看一次，结算框或别的页面出来就停。返回还有多少没转。"""
+        fresh = getattr(walker.last, 'fresh', None)
+        if callable(fresh) and not walker.last.here:
+            return left
         while left:
             part = max(-20000, min(20000, left))
             native.view_turn(part, guard)
             left -= part
             if left:
                 wait(.07)
+                if callable(fresh) and fresh() is None:
+                    break
+        return left
 
     def check(before, units):
-        """转 units，返回 (新画面, 实际转了多少度)；量不出转了多少度时为 None。"""
+        """转 units，返回 (新画面, 实际转了多少度, 发出去多少)；量不出转了多少度时为 None。
+        没转完就停下时画面也是 None：房号马上又回来，剩下的也不接着转，先重新认画面。"""
         nonlocal ready
-        send(units)
+        left = send(units)
+        units -= left
         wait(SETTLE)
-        after = walker.last.fresh()
+        after = None if left else walker.last.fresh()
         if after is None:
-            return None, None
+            return None, None, units
         expected = units*rate.value
         angle = turn_rate.turned(before, after)
         # 差得多，多半是玩家刚碰过鼠标。先按这一下实际转的记账；不是量定过的比例，下一步再恢复、重新量。
@@ -895,7 +924,7 @@ def _walk(native, see, guard, walker, note, wait):
             ready = rate.known = rate.known and rate.usual
         elif abs(angle-expected) > max(1.5, .2*abs(expected)):
             ready = rate.known = rate.learn(units, angle) and rate.usual
-        return after, angle
+        return after, angle, units
 
     def turn(before, units):
         nonlocal checked
@@ -904,22 +933,22 @@ def _walk(native, see, guard, walker, note, wait):
         if not checked and abs(degrees) > 30:
             # 先转一小段。比例变了时，剩下的按新比例算。
             first = rate.units(20 if units > 0 else -20)
-            before, angle = check(before, first)
-            checked = True
-            done = first*rate.value if angle is None else angle
+            before, angle, sent = check(before, first)
+            checked = before is not None
+            done = sent*rate.value if angle is None else angle
             units = rate.units(degrees-done) if before is not None else 0
         proven = angle is not None
         if units and abs(units*rate.value) <= 30:
-            _, angle = check(before, units)
-            checked = True
+            after, angle, sent = check(before, units)
+            checked = checked or after is not None
             proven = proven and angle is not None
-            done += units*rate.value if angle is None else angle
+            done += sent*rate.value if angle is None else angle
         elif units:
-            send(units)
+            units -= send(units)
             wait(SETTLE)
             proven = False
             done += units*rate.value
-        walker._send(TURN, intent.reason, done)
+        walker._send(TURN, intent.reason, done)   # 中途停下时只记已经转过的，房号回来后才知道自己朝着哪
         walker.proven = proven
 
     intent = walker.decide(see(walker.door))
@@ -958,7 +987,10 @@ def _walk(native, see, guard, walker, note, wait):
             else:
                 turn(before, intent.step)
         else:
-            send(intent.step)
+            left = send(intent.step)
+            if left:                              # 没转完就换了页面：不接着跑，只记已经转过的
+                done = (intent.step-left)*rate.value
+                intent = walker._send(TURN if done else LOOK, '没看到标记，停下重新认', done)
             if intent.action in (TURN, LOOK):
                 wait(.1 if walker.missing and intent.action == LOOK else SETTLE)
         if intent.action == LOOK and moving and not walker.close:       # 跑着跑着跟丢了
@@ -985,6 +1017,7 @@ def _walk(native, see, guard, walker, note, wait):
                     previous = following.step
                     native.view_turn(following.step, guard)
                 return False
-            native.run(tuple(intent.action), intent.seconds, guard, release)
+            with release_on_reconnect():
+                native.run(tuple(intent.action), intent.seconds, guard, release)
         intent = following if following is not None and following.action != intent.action else walker.decide(see(walker.door))
     return intent

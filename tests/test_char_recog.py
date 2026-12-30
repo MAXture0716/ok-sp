@@ -34,6 +34,71 @@ class CharCatalogTests(unittest.TestCase):
         self.assertEqual(zh_name('firtho'), '法索')
 
 
+class DetectiveTests(unittest.TestCase):
+    female, male = 'detective-muninn', 'detective-huginn'
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cache = self.root / 'cache'
+        for folder in ('avatars', 'wheel', 'cache'):
+            (self.root / folder).mkdir()
+        self.faces = {}
+        for i, slug in enumerate((self.female, self.male, 'rex')):
+            face = np.full((92, 92, 3), (70, 90, 125), np.uint8)
+            cv2.circle(face, (28 + i * 16, 38), 10, (220, 45, 136), -1)
+            cv2.line(face, (25, 26 + 20 * i), (67, 64 - 20 * i), (15, 220, 38), 5)
+            self.faces[slug] = face
+            cv2.imencode('.png', face)[1].tofile(self.root / 'avatars' / f'{slug}.png')
+            if slug != self.male:
+                cv2.imencode('.png', self.face(slug, 60))[1].tofile(self.root / 'wheel' / f'{slug}.png')
+        self.recog = CharacterRecognizer(self.root, self.cache)
+
+    def face(self, slug, size):
+        return cv2.resize(self.faces[slug], (size, size), interpolation=cv2.INTER_AREA)
+
+    def test_both_looks_get_one_place_and_the_best_score(self):
+        self.assertEqual(set(self.recog.avatars), {self.female, 'rex'})
+        self.assertEqual(resolve_character('海基'), resolve_character('雾宁'))
+        for look in (self.male, self.female):
+            frame = np.full((1080, 1920, 3), 40, np.uint8)
+            corners = list(zip(ROSTER_COLS, [ROSTER_ROWS[0]] * 2))
+            for (x, y), (cx, cy), slug in zip(corners, HOTEL_SLOT_CENTERS, ('rex', look)):
+                frame[y + 10:y + 102, x + 10:x + 102] = self.faces[slug]
+                frame[cy - 32:cy + 32, cx - 32:cx + 32] = self.face(slug, 64)
+            self.assertEqual(self.recog.rank_cards(frame, self.female, corners), [1, 0])
+            cards = self.recog.recognize_roster_grid(frame)
+            self.assertEqual([c.slug for c in cards], ['rex', self.female])
+            self.assertGreater(cards[1].score, .99)
+            self.assertEqual(self.recog.recognize_hotel_slots(frame)[1].slug, self.female)
+            heads = self.recog.recognize_heads(frame, HOTEL_SLOT_CENTERS, 'hotel_slots')
+            self.assertEqual(heads.members[:2], ('rex', self.female))
+        x, y = corners[0]
+        frame[y + 10:y + 102, x + 10:x + 102] = self.faces[self.male]
+        self.assertEqual([c.slug for c in self.recog.recognize_roster_grid(frame, min_score=.99)], [self.female])
+
+    def test_learning_huginn_keeps_muninn_even_after_reload(self):
+        def wheel(slug):
+            frame = np.full((1080, 1920, 3), 40, np.uint8)
+            frame[766:834, 162:230] = self.face(slug, 68)
+            return frame
+
+        female, male = wheel(self.female), wheel(self.male)
+        before = self.recog.recognize_wheel(female)
+        self.assertEqual(before.active, self.female)
+        self.assertEqual(self.recog.learn_wheel_from_frame(male, (self.female,)), [self.female])
+        self.assertTrue((self.cache / f'{self.male}.png').is_file())
+        for _ in range(2):
+            self.assertEqual(self.recog.recognize_wheel(female), before)
+            self.assertEqual(self.recog.recognize_wheel(male).active, self.female)
+            self.assertEqual(self.recog.learn_wheel_from_frame(female, (self.female,)), [])
+            self.recog.reload()
+
+    def test_old_cache_cannot_hide_the_bundled_detective(self):
+        cv2.imencode('.png', self.face(self.male, 60))[1].tofile(self.cache / f'{self.female}.png')
+        self.recog.reload()
+        np.testing.assert_array_equal(self.recog.wheel_templates[self.female], self.face(self.female, 60))
+
+
 class CharRecogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

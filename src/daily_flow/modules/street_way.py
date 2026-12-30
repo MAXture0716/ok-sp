@@ -37,6 +37,13 @@ class Way:
         self.next, self.planned = None, -inf    # 现在往哪一处走；什么时候想的
         self.checked, self.landing = [], None   # 已经判断过能否试跳的地点；何时再看走没走动
         self.detouring = False
+        self.leg = self.speed = None            # 当前路段朝向，平路上实测的速度
+        self.slow = self.veer = None            # 从何时起在贴墙，暂时朝哪走
+        self.dodge = 0                          # 按着 W 往哪一侧斜走，右为正
+        self.pillars = []                       # 斜走就能过去的地方和当时选的一侧
+        self.retry = False                      # 退不出或到了路边，按原来的办法试跳
+        self.back = 0                           # 两边都不通，退一步后往最后试的那边绕
+        self.exit = self.mouth = None           # 走出夹角前先沿墙往外走；从哪一侧走出的巷口
 
     def mark(self, at, side=None, metres=None):
         """标记在镜头右边 side 度、离这里 metres 米。看不到标记时照记着的地方算；看得到、读不到距离时只改方向。"""
@@ -70,6 +77,93 @@ class Way:
     def rest(self):
         """松开过 W，或刚转过一个大弯：从头看走没走动。"""
         self.path = []
+        self.slow = self.veer = None
+        self.dodge = 0
+        self.back = 0
+        self.retry = False
+
+    def steer(self, at, heading, room):
+        """记住这段路的方向。绕行时即使离标记越来越远，也算在前进。"""
+        if self.veer is not None:
+            angle = wrap(self.veer-at[2])
+            if room(at, angle, self.speed or SPEED):
+                heading = angle
+            else:
+                self.veer = None
+        self.leg = at[2]+heading
+        return heading
+
+    def _slow_side(self, t, at):
+        """只看按 W 走直线的最近约 .6 秒。后半段多算一次，免得刚撞停还把之前的快跑算进去。"""
+        if self.leg is None or self.detouring or self.exit is not None:
+            return 0
+        start = next((p for p in reversed(self.path) if t-p[0] >= .6-1e-6), None)
+        if not start or abs(wrap(at[2]-start[3])) >= 8:
+            return 0
+        middle = next(p for p in reversed(self.path) if t-p[0] >= .3-1e-6)
+        u, v = ahead(at[2])
+
+        def speed(p):
+            return ((at[0]-p[1])*u+(at[1]-p[2])*v)/(t-p[0])
+
+        if (speed(start)+speed(middle))/2 >= .3*(self.speed or SPEED):
+            return 0
+        across = (at[0]-start[1])*v-(at[1]-start[2])*u
+        # 刚出死胡同又撞上外墙，没明显横移时沿巷口往外走，别再滑回里面。
+        if abs(across) <= DRIFT and self.mouth and dist(at[:2], self.mouth[:2]) < ROOM:
+            return 1 if wrap(self.mouth[2]-at[2]) > 0 else -1
+        if abs(across) > .1:
+            return 1 if across > 0 else -1
+        for point, side in reversed(self.pillars):
+            if dist(point, at[:2]) < 1:
+                return side
+        angle = wrap(self.leg-at[2])
+        if abs(angle) < 4 and self.goal:
+            angle = self.side(at)
+        return 1 if angle >= 0 else -1
+
+    def step(self, t, at, room):
+        """斜走时不动镜头。恢复前进就松侧键，横着也走不动才换边。"""
+        x, z, yaw = at
+        u, v = ahead(yaw)
+        usual = self.speed or SPEED
+        self.path.append((t, x, z, yaw))
+        while len(self.path) > 1 and t-self.path[1][0] >= .6:
+            self.path.pop(0)
+        since, a, b, _ = self.path[0]
+        dx, dz = x-self.here[0], z-self.here[1]
+        if (dx*v-dz*u)*self.dodge >= .5:
+            self.moved, self.here = t, (x, z)
+        stuck = t-self.moved >= .4-1e-6
+        passed = (stuck or t-since >= .5) and (x-a)*u+(z-b)*v >= .3*usual*(t-since)
+        inside = room(at, self.dodge*45, usual*.5)
+        if passed or not stuck and t > since and not inside:
+            # 还没走通就到了录好的路边，从这里照原来的办法试跳。
+            self.pillars.append((self.hit[:2], self.dodge))
+            self.dodge, self.retry = 0, not passed
+            self.path = []
+            return
+        if not stuck and inside:
+            return
+        if not self.second and room(at, -self.dodge*45, usual*.5):
+            self.dodge = -self.dodge
+            self.second = True
+            self.moved, self.here = t, (x, z)
+            self.path = [(t, x, z, yaw)]
+            return
+        self.back, self.dodge = self.dodge, 0
+        self.here = x, z
+        self.path = []
+
+    def backed(self, at, on_road):
+        """两边都堵住时，先往巷口绕。还在路线上就交给原来的绕行。"""
+        side, self.back = self.back, 0
+        if on_road or dist(self.here, at[:2]) <= DRIFT:
+            self.retry = True
+            return
+        self.walls.append(self.hit)
+        self.planned = -inf
+        self.exit, self.clear = at[2]+side*120, None
 
     def blocked(self, t, at):
         """按着 W 时每张新画面问一次。该走的和真走了的差出来的那一份，就是被挡住的方向：正着撞上是正前方，贴着墙滑是墙那边。"""
@@ -86,23 +180,64 @@ class Way:
         right, forward = sum(dx for dx, _ in want), sum(dz for _, dz in want)
         dx, dz = x-path[0][1], z-path[0][2]
         travel = hypot(dx, dz)
-        # 慢慢上坡时后半段也在往前走。刚撞停时只有前半段走得快，贴墙横滑则方向不对。
+        along, across = dx*right+dz*forward, dx*forward-dz*right
+        u, v = ahead(self.leg if self.leg is not None else yaw)
+        progress = dx*u+dz*v
+        speed = along/span
+        sideways = abs(across) > max(.25, travel*.18)
+        # 走直线时量平路速度。缓坡和台阶也会慢，但没有一直往一边滑。
+        if along > .98*travel and 2 < speed <= 7:
+            self.speed = max(speed, self.speed or 0)
+        usual = self.speed or SPEED
+        if self.exit is not None:
+            # 两侧都走不通，沿墙退到能全速斜走的地方。再走一小段让过墙角。
+            if speed < .9*usual:
+                self.clear = None
+            elif self.clear is None:
+                self.clear = t
+            if speed > .2*usual and (self.clear is None or t-self.clear < WATCH):
+                return False
+            if self.clear is not None:
+                self.mouth = at
+            self.exit = None
+            self.planned = -inf
+        if speed >= .9*usual:
+            self.veer = None
+        sliding = sideways and abs(wrap(yaw-path[0][3])) < 8
+        if sliding and progress > DRIFT and .4*usual < speed < .8*usual and not self.detouring:
+            if self.slow is None:
+                self.slow = path[0][0]
+            if t-self.slow >= 1.5:
+                self.veer = yaw+(16 if across > 0 else -16)
+                self.slow = t
+            if self.speed:
+                return False
+        else:
+            self.slow = None
+        # 刚撞停时只有前半段走得快。严重受阻或已经在绕墙时，照常记下这面墙。
         middle = path[(len(path)-1)//2]
-        if travel > DRIFT and dx*right+dz*forward > .85*travel and hypot(x-middle[1], z-middle[2]) >= travel/3:
+        if progress > DRIFT and along > .85*travel and hypot(x-middle[1], z-middle[2]) >= travel/3:
             return False
         u, v = right-dx/(SPEED*span), forward-dz/(SPEED*span)
         if hypot(u, v) < SHORT:
             return False
+        self.veer = self.slow = None
         self.walls.append((x, z, u/hypot(u, v), v/hypot(u, v)))
-        self.stalled = travel < SPEED*span*SHORT
+        self.stalled = progress <= DRIFT or travel < SPEED*span*SHORT
         self.path, self.planned = [], -inf
         return True
 
     def jump(self, t, at, allowed, climb=None):
-        """返回跳前转角，直跳是 0。等落地时不改方向，跳不过去才记下墙。"""
+        """直跳返回 0，斜跳返回转角。没有翻越提示时先试斜走，此时只改 dodge。"""
         here = at[:2]
         if self.landing is None:
-            if not self.blocked(t, at) or not allowed:
+            retry, self.retry = self.retry, False
+            side = self._slow_side(t, at) if allowed else 0
+            if allowed and (side or retry):
+                self.stalled = True
+                self.walls.append((*here, *ahead(at[2])))
+                self.path, self.planned = [], -inf
+            elif not self.blocked(t, at) or not allowed:
                 return None
             # 图上看不出栏杆有多长。在同一面墙旁又撞上，沿用绕行，直到走出这一带。
             _, _, u, v = self.walls[-1]
@@ -110,9 +245,15 @@ class Way:
                 self.unsure = here
                 return None
             # 旁边碰过墙，这里却有「翻越」，先从这里直跳一次。
+            over = self.stalled and not retry and climb and climb()
+            if side and not over:
+                self.hit = self.walls.pop()
+                self.dodge, self.second = side, False
+                self.moved, self.here = t, here
+                self.slow = self.veer = None
+                return None
             if self.stalled:
                 self.checked.append(here)
-            over = self.stalled and climb and climb()
             if not over and any(dist(here, (x, z)) < 2*LONG and u*a+v*b > .9 for x, z, a, b in self.walls[:-1]):
                 self.unsure = here
                 return None
@@ -176,6 +317,9 @@ class Way:
     def turn(self, t, at, frame=None, bearing=None):
         """现在该往右转多少度。"""
         here = at[:2]
+        if self.exit is not None:
+            self.note = '这里过不去，换条路'
+            return wrap(self.exit-at[2])
         if self.read_map and bearing is not None:
             route = self._route(frame, at, bearing)
             if route:

@@ -60,6 +60,29 @@ class HotelEntryTests(unittest.TestCase):
         self.words[(72,285,235,356)] = '每周报酬1700/3000'
         self.assertEqual(self.read(),('选择辉煌岁月层级',(1080,981)))
 
+    def test_lobby_accepts_alternative_anchors_when_weekly_label_missing(self):
+        """红点遮挡或新赛季未显示「每周报酬」时，凭会员特权、积分等级或另一块层级牌仍可确认大厅；每周报酬浮层压暗时绝不穿透点击。"""
+        base = {(100, 29, 297, 98): entry.HOTEL, (1115, 947, 1350, 1011): LAYER}
+        self.frame[50:65, 120:260] = 210  # 正常大厅顶部亮标题
+        for box, text in (
+            ((74, 189, 182, 225), '会员特权'),
+            ((69, 385, 185, 436), 'LV.7'),
+            ((1416, 873, 1651, 937), '窃语与秘辛层级'),
+        ):
+            with self.subTest(anchor=text):
+                self.words = {**base, box: text}
+                self.assertEqual(self.read(), ('选择辉煌岁月层级', (1080, 981)))
+        # 仅有单块层级牌且无任何其他大厅锚点时仍拒绝放行。
+        self.words = dict(base)
+        self.assertIsNone(self.read())
+        # 每周报酬浮层盖在大厅上时：无论浮层标题可见还是仅顶部标题被压暗，lobby_level 均不得穿透点击层级牌。
+        self.words = {**base, (74, 189, 182, 225): '会员特权', (568, 311, 793, 377): '每周报酬'}
+        self.assertIsNone(entry.lobby_level(self.frame, self.task, '辉煌岁月'))
+        self.words.pop((568, 311, 793, 377))
+        self.frame[50:65, 120:260] = 60  # 压暗背后标题，保留画面其他亮区（如浮层本身）
+        self.frame[400:420, 800:900] = 200
+        self.assertIsNone(entry.lobby_level(self.frame, self.task, '辉煌岁月'))
+
     def test_lobby_opens_the_level_chosen_in_the_settings(self):
         self.words = {(100,29,297,98): entry.HOTEL, (72,285,235,356): '每周报酬1700/3000',
                       (1115,947,1350,1011): LAYER, (1416,873,1651,937): '窃语与秘辛层级', (1628,772,1863,836): '摩登时代层级'}
@@ -72,6 +95,17 @@ class HotelEntryTests(unittest.TestCase):
             with self.subTest(text):
                 self.words[(1628,772,1863,836)] = text
                 self.assertEqual(self.read() is not None, seen)
+
+    def test_lobby_reads_original_plate_without_the_configured_one(self):
+        self.task.config = {difficulty.LEVEL: '摩登时代'}
+        self.words = {(100,29,297,98): entry.HOTEL, (72,285,235,356): '每周报酬',
+                      (1416,873,1651,937): '窃语与秘辛层级'}
+        self.assertIsNone(self.read())
+        self.assertEqual(entry.entry_action(self.frame, self.task, None, '窃语与秘辛'),
+                         ('选择窃语与秘辛层级', (1381,907)))
+        self.words[(1416,873,1651,937)] = ''
+        self.words[(1628,772,1863,836)] = '摩登时代层级'
+        self.assertIsNone(entry.entry_action(self.frame, self.task, None, '窃语与秘辛'))
 
     def registration(self, selected=0, highest=2):
         self.frame.fill(0)
@@ -210,21 +244,23 @@ class HotelEntryTests(unittest.TestCase):
         self.assertFalse(info)
 
     def test_tier_without_a_team_is_never_taken_for_a_registration(self):
-        """退出一局后停在最高档；那一档没配队时按钮是「配置阵容」：不是目标档就换档，是目标档就报没配队。"""
-        self.registration(2)
-        self.words[(1539,953,1742,1026)] = '配置阵容'
-        self.assertEqual(self.read(),('选择难度I',(116,959)))
-        self.registration(0)
-        self.words[(1539,953,1742,1026)] = '配置阵容'
-        self.assertEqual(self.read(),(entry.NO_TEAM + 'I',(1518,988)))
-        self.words[(1430,132,1565,174)] = ''
-        self.assertIsNone(self.read())
+        """退出一局后停在最高档；那一档没配队、没挑过奖励时按钮不一样：不是目标档就换档，是目标档就报缺什么。"""
+        for button, label in (('配置阵容', entry.NO_TEAM), ('自选奖励', entry.NO_REWARD)):
+            with self.subTest(button):
+                self.registration(2)
+                self.words[(1539,953,1742,1026)] = button
+                self.assertEqual(self.read(),('选择难度I',(116,959)))
+                self.registration(0)
+                self.words[(1539,953,1742,1026)] = button
+                self.assertEqual(self.read(),(label + 'I',(1518,988)))
+                self.words[(1430,132,1565,174)] = ''
+                self.assertIsNone(self.read())
 
     def test_outside_run_needs_a_finished_register_page_or_the_world(self):
         def outside():
             return entry.outside_run(self.frame,self.task,lambda *a,**k:None)
         self.assertFalse(outside())
-        for button, expected in (('登记入住',True),('配置阵容',True),('',False)):
+        for button, expected in (('登记入住',True),('配置阵容',True),('自选奖励',True),('',False)):
             self.registration(2)
             self.words[(1539,953,1742,1026)] = button
             with self.subTest(button):
@@ -369,6 +405,32 @@ class HotelEntryTests(unittest.TestCase):
         self.words.pop((402, 582, 502, 622))
         self.assertIsNone(self.read())
 
+    def test_main_menu_todo_supports_2k_scale_real_menu_label_and_all_six_slots(self):
+        # 2K 下 1.0 模板未命中时回退 1.03 缩放模板，且 menu_label 使用真实背包坐标 (490, 568, 632, 644)。
+        seen_calls = []
+
+        def hit_2k(key, x, y, r, b, threshold=.90, **kw):
+            seen_calls.append((key, (x, y, r, b), kw.get('scale', 1.)))
+            if key == 'menu_label' and (x, y, r, b) == (490, 568, 632, 644):
+                return (550, 600)
+            if key == 'roam_entry' and kw.get('scale') == 1.03:
+                return (666, 480)
+            return None
+
+        self.assertEqual(entry.entry_action(self.frame, self.task, hit_2k), ('打开待办事项', (666, 480)))
+        self.assertTrue(any(k == 'menu_label' and box == (490, 568, 632, 644) for k, box, _ in seen_calls))
+
+        # 模板均未命中时，仅凭 menu_anchor 也可在全部 6 格 TODO_AREAS 内 OCR 定位（如第 2 格/第 4 格），并拒绝格外杂字。
+        hit_anchor = lambda key, *a, **kw: (350, 310) if key == 'menu_anchor' else None
+        for box, expected in (
+            (SimpleNamespace(name='待办事项', x=632, y=468, width=68, height=24), ('打开待办事项', (666, 480))),
+            (SimpleNamespace(name='待办事项', x=520, y=588, width=72, height=24), ('打开待办事项', (556, 600))),
+            (SimpleNamespace(name='待办事项', x=860, y=468, width=72, height=24), None),
+        ):
+            with self.subTest(expected=expected):
+                self.task.ocr = Mock(return_value=[box])
+                self.assertEqual(entry.entry_action(self.frame, self.task, hit_anchor), expected)
+
     def test_todo_page_switches_from_any_default_tab_and_waits_for_card_ready(self):
         self.words[(90, 22, 260, 68)] = '待办事项'
         tab_boxes = [
@@ -432,6 +494,25 @@ class HotelEntryTests(unittest.TestCase):
         self.assertEqual(cx, 573)
         self.assertLessEqual(cy, 754 - 80)
         self.assertTrue(440 <= cy <= 600)
+
+        # 未显示「每周积分」仅显示倒计时与底部「积分兑换」时，仍可凭标题+积分兑换+画作纹理点击主画作。
+        card_boxes[:] = [
+            SimpleNamespace(name='493天3小时', x=678, y=303, width=144, height=30),
+            SimpleNamespace(name=entry.HOTEL, x=497, y=677, width=153, height=30),
+            SimpleNamespace(name='积分兑换', x=385, y=753, width=70, height=25),
+        ]
+        act = self.read()
+        self.assertEqual(act, ('点击希尔伯特旅馆卡片', (574, 527)))
+
+        # 仅有卡片标题但缺少「每周积分」和「积分兑换」锚点时，或「积分兑换」不在标题下方时，拒绝盲点。
+        card_boxes[:] = [SimpleNamespace(name=entry.HOTEL, x=497, y=677, width=153, height=30)]
+        self.assertIsNone(self.read())
+        self.assertIn('加载中', entry.todo_entry_reject_reason(self.frame, self.task))
+        card_boxes[:] = [
+            SimpleNamespace(name=entry.HOTEL, x=497, y=677, width=153, height=30),
+            SimpleNamespace(name='积分兑换', x=385, y=690, width=70, height=25),
+        ]
+        self.assertIsNone(self.read())
 
     def test_world_with_only_the_inside_of_tab_visible(self):
         from tests.test_training_reward_glow import template
@@ -497,6 +578,16 @@ class HotelEntryTests(unittest.TestCase):
         self.assertEqual(entry.entry_action(self.frame, self.task, overworld_hit), ('进入希尔伯特旅馆', 'f'))
         self.assertIsNone(entry.entry_action(np.zeros((720,1280,3),np.uint8),self.task,Mock()))
 
+    def test_wagon_distance_requires_an_independent_f_and_no_other_key(self):
+        self.words[(1050, 537, 1300, 590)] = entry.HOTEL
+        for line, center in (('654m', 'F'), ('654mF', 'F'), ('654mE', 'F'),
+                             ('654mF', ''), ('654m', 'E'), ('654mF', 'E')):
+            with self.subTest(line=line, center=center):
+                self.words[(913, 533, 983, 599)] = line
+                self.words[(932, 556, 966, 583)] = center
+                expected = ('进入希尔伯特旅馆', 'f') if center == 'F' and line != '654mE' else None
+                self.assertEqual(self.read(), expected)
+
     def renewal(self):
         self.frame.fill(0)
         self.words.update({
@@ -513,3 +604,82 @@ class HotelEntryTests(unittest.TestCase):
     def test_entry_falls_back_to_renew_when_saved_run_exists(self):
         self.renewal()
         self.assertEqual(self.read(), ('续订客房', (1742, 988)))
+
+    def test_renewal_with_single_channel_and_full_screen_filters(self):
+        gains = [(1., 1., 1.)]
+        for k in (.85, 1.15):
+            gains.extend(((k, 1, 1), (1, k, 1), (1, 1, k), (k, k, k)))
+        renew = '续订客房', (1742, 988)
+        for color, expected in (((125, 165, 205), renew), ((160, 180, 195), renew),
+                                ((140, 140, 140), None), ((95, 160, 190), None), ((140, 134, 195), None)):
+            self.renewal()
+            self.frame[950:970, 90:150] = (231, 250, 255)
+            for x in (1648, 1792):
+                self.frame[972:1004, x:x+40] = color
+            row = self.frame[940:1004].copy()
+            for gain in gains:
+                with self.subTest(color=color, gain=gain):
+                    self.frame[940:1004] = np.clip(row * gain, 0, 255)
+                    self.assertEqual(self.read(), expected)
+                    self.assertEqual(entry.renew_action(self.frame, self.task, 'IV'), expected)
+
+    def test_renewal_checks_gold_and_exit_after_restoring_blue(self):
+        self.renewal()
+        self.frame[950:970, 90:150] = (196, 250, 255)
+        wing = self.frame[972:1004, 1648:1688]
+        wing[:] = (153, 180, 180)  # 灰色也能达到亮度要求
+        self.assertIsNone(self.read())
+        wing[:] = (106, 165, 205)
+        left = self.frame[972:1004, 1520:1580]
+        left[:] = (106, 110, 120)
+        self.assertEqual(self.read(), ('续订客房', (1742, 988)))
+        left[:] = (106, 111, 120)
+        self.assertIsNone(self.read())
+
+    def test_normal_difficulty_text_keeps_the_renewal_limits(self):
+        self.renewal()
+        for white in ((231, 250, 255), (225, 244, 248)):
+            with self.subTest(white=white):
+                self.frame[950:970, 90:150] = white
+                wing = self.frame[972:1004, 1792:1832]
+                wing[:] = (114, 155, 200)
+                self.assertIsNone(self.read())
+                wing[:] = (115, 154, 200)
+                self.assertIsNone(self.read())
+                wing[:] = (115, 155, 200)
+                self.assertEqual(self.read(), ('续订客房', (1742, 988)))
+                wing[:] = (160, 170, 168)
+                self.assertIsNone(self.read())
+                wing[:] = (160, 170, 169)
+                self.assertEqual(self.read(), ('续订客房', (1742, 988)))
+                self.frame[972:1004, 1520:1580] = 111
+                self.assertIsNone(self.read())
+                self.frame[972:1004, 1520:1580] = 110
+                self.assertEqual(self.read(), ('续订客房', (1742, 988)))
+
+    def test_dim_renewal_needs_both_gold_wings_and_the_dark_exit(self):
+        self.renewal()
+        self.frame[950:970, 90:150] = 244
+        self.frame[972:1004, 1792:1832] = (140, 187, 212)
+        self.frame = (self.frame * .7).astype(np.uint8)
+        self.assertEqual(self.read(), ('续订客房', (1742, 988)))
+        self.frame[972:1004, 1520:1580] = 95
+        self.assertIsNone(self.read())
+        self.frame[972:1004, 1520:1580] = 28
+        self.frame[972:1004, 1792:1832] = 130
+        self.assertIsNone(self.read())
+        self.frame[972:1004, 1792:1832] = (84, 131, 148)
+        self.assertIsNone(self.read())
+        self.frame[972:1004, 1792:1832] = (98, 131, 148)
+        self.frame[950:970, 90:150] = 244
+        self.assertIsNone(self.read())
+
+    def test_renewal_with_an_extra_letter_needs_both_button_names(self):
+        self.renewal()
+        wide = (1635, 953, 1850, 1026)
+        left, right = (1439, 960, 1592, 1016), (1648, 960, 1832, 1016)
+        self.words.update({wide: '续订客房H', left: '终止并结算', right: '续订客房'})
+        self.assertEqual(self.read(), ('续订客房', (1742, 988)))
+        for box, text in ((wide, '续订客房60'), (wide, ''), (left, ''), (right, '确认')):
+            with patch.dict(self.words, {box: text}):
+                self.assertIsNone(self.read())

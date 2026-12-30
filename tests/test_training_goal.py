@@ -65,6 +65,86 @@ class ReadGoalTests(unittest.TestCase):
         self.assertEqual(self.read([], title='').page, 'other')
         self.assertEqual(self.read([], heading=False).page, 'unknown')
 
+    def test_title_tab_heading_and_stamina_resilience_without_weakening_safety(self):
+        # 标价 30 允许全角、空格、乘号及同行拆开的「×」+「30」。
+        for price_words in (
+            [Word('３０', 1385/1920, 740/1080)],
+            [Word(' 30 ', 1385/1920, 740/1080)],
+            [Word('×30', 1385/1920, 740/1080)],
+            [Word('x30', 1385/1920, 740/1080)],
+            [Word('X30', 1385/1920, 740/1080)],
+            [Word('30', 1395/1920, 740/1080), Word('×', 1380/1920, 740/1080)],
+        ):
+            with self.subTest(price=[w.text for w in price_words]):
+                words = [Word('·纯化实验', 640/1920, 740/1080), *price_words]
+                self.assertEqual(self.read(words).rows, (('纯化实验', 740),))
+
+        # 严格拒绝 60、花形图标百位误读（230/130）、300/305/30/240、残缺数字与同行多价。
+        for bad_prices in (
+            [Word('60', 1385/1920, 740/1080)],
+            [Word('×60', 1385/1920, 740/1080)],
+            [Word('x60', 1385/1920, 740/1080)],
+            [Word('230', 1385/1920, 740/1080)],
+            [Word('130', 1385/1920, 740/1080)],
+            [Word('300', 1385/1920, 740/1080)],
+            [Word('305', 1385/1920, 740/1080)],
+            [Word('30/240', 1385/1920, 740/1080)],
+            [Word('3000', 1385/1920, 740/1080)],
+            [Word('3', 1385/1920, 740/1080)],
+            [Word('30元', 1385/1920, 740/1080)],
+            [Word('30%', 1385/1920, 740/1080)],
+            [Word('30', 1380/1920, 740/1080), Word('0', 1400/1920, 740/1080)],
+            [Word('30', 1380/1920, 740/1080), Word('60', 1400/1920, 740/1080)],
+            [Word('30', 1380/1920, 740/1080), Word('30', 1400/1920, 740/1080)],
+            [Word('30', 1380/1920, 740/1080), Word('×', 1400/1920, 740/1080)],
+            [Word('×', 1390/1920, 740/1080), Word('30', 1390/1920, 740/1080)],
+            [Word('×', 1380/1920, 721/1080), Word('30', 1395/1920, 759/1080)],
+        ):
+            with self.subTest(bad_price=[w.text for w in bad_prices]):
+                words = [Word('纯化实验', 640/1920, 740/1080), *bad_prices]
+                self.assertEqual(self.read(words).rows, ())
+
+        # 标题/页签容忍非汉字噪点与乱序分块，绝不把「培养目标」误判为列表标题或其他分类误判为页签。
+        self.assertEqual(self.read([], title='·培养还需获取资源：').page, 'goal')
+        self.assertEqual(self.read([], title='培养目标').page, 'other')
+        self.assertEqual(self.read([], title='角色培养').page, 'other')
+
+        def read_custom(box_map, *, heading=True, frame=FRAME, notice=False,
+                        task=SimpleNamespace(ocr=lambda **kw: [])):
+            def hit(name, *a):
+                if name == 'training_heading':
+                    return (664, 239) if heading else None
+                if name == 'training_notice':
+                    return (960, 414) if notice else None
+                return None
+            with patch.object(tg, '_read', lambda t, f, box: box_map.get(box, [])):
+                return tg.read_goal(frame, task, hit)
+
+        # 乱序分块标题与带圆点页签。
+        self.assertEqual(read_custom({(545, 298, 770, 336): [Word('获取资源', .36, .3), Word('培养还需', .30, .3)]}).page, 'goal')
+        for good_tab in ('●培养目标', '培养目标1', ' 培养 目标 '):
+            self.assertEqual(read_custom({(296, 308, 406, 344): [Word(good_tab, .2, .3)]}).page, 'other')
+        for bad_tab in ('日常筹备', '潜质探索', '培养还需获取资源', '培养', '没有培养目标'):
+            self.assertEqual(read_custom({(296, 308, 406, 344): [Word(bad_tab, .2, .3)]}).page, 'unknown')
+
+        # training_heading 模板漏检时，仅在亮底历练页签 + 同行 OCR 确认「历练」（容忍前后红点）且无弹窗时补读（含 BGRA）。
+        bright = np.zeros((1080, 1920, 4), np.uint8)
+        bright[225:255, 540:600, :3] = 190
+        for heading_word in ('·历练', '历练·', '历练•'):
+            box_map = {(560, 182, 784, 290): [Word(heading_word, .35, .22)],
+                       (545, 298, 770, 336): [Word(tg.TITLE, .33, .3)]}
+            self.assertEqual(read_custom(box_map, heading=False, frame=bright).page, 'goal')
+        self.assertEqual(read_custom(box_map, heading=False, frame=bright, notice=True).page, 'unknown')
+        self.assertEqual(read_custom(box_map, heading=False, frame=FRAME).page, 'unknown')
+        self.assertEqual(read_custom({**box_map, (560, 182, 784, 290): [Word('日常历练', .35, .22)]},
+                                     heading=False, frame=bright).page, 'unknown')
+        # 108px 高页头裁区内跨行拼接的「历」+「练」绝不放行。
+        split_cross_y = [Word('历', 640/1920, 195/1080), Word('练', 680/1920, 280/1080)]
+        self.assertEqual(read_custom({**box_map, (560, 182, 784, 290): split_cross_y},
+                                     heading=False, frame=bright).page, 'unknown')
+        # 未替换 _read 时，亮底 + task=None 绝不抛 AttributeError。
+        self.assertEqual(tg.read_goal(np.full((1080, 1920, 3), 200, np.uint8), None, lambda *a: None), tg.Goal())
+
 
 class ChooseTests(unittest.TestCase):
     def choose(self, views, scroll=2, skipped=(), config={}, start='list'):
@@ -74,7 +154,7 @@ class ChooseTests(unittest.TestCase):
         def read(*_):
             last[0] = next(views, last[0])
             return last[0]
-        native = Mock(goal_scroll=Mock(return_value=scroll))
+        native = Mock(goal_scroll=Mock(side_effect=scroll) if callable(scroll) else Mock(return_value=scroll))
         task = SimpleNamespace(config={tg.GOAL: True, **config}, sleep=lambda s: None, info_set=Mock(), next_frame=Mock(),
                                executor=SimpleNamespace(feature_set=None))
         session = SimpleNamespace(guard=Mock(), sample=Mock(return_value=SimpleNamespace(page=start)))
@@ -118,6 +198,30 @@ class ChooseTests(unittest.TestCase):
         name, native = self.choose([top, top, low, low])
         self.assertEqual((name, native.goal_scroll.call_count), ('凶手的执意', 1))
 
+    def test_long_list_is_read_to_the_end_at_every_resolution(self):
+        """滚轮一格在 4K 下只挪二十像素，别的分辨率可能挪得多。都要翻得到底，中间一行也不漏。"""
+        names = [f'第{c}种材料' for c in '一二三四五六七八九十甲乙']
+        for last, notch in ((last, notch) for last in ('凶手的执意', '大世界击败敌人') for notch in (19.5, 39, 78, 120)):
+            rows, at, read = [*names, last], [0.], set()
+
+            def pages():
+                while True:
+                    shown = tuple((name, y) for i, name in enumerate(rows) if 402 <= (y := round(448+144*i-at[0])) <= 780)
+                    read.update(name for name, _ in shown)
+                    yield tg.Goal('goal', None, tuple(r for r in shown if r[0] in tg.TARGETS), shown, False)
+
+            def scroll(guard, n, still):
+                self.assertTrue(1 <= n <= 16)
+                at[0] = min(144*len(rows)-400, at[0]+n*notch)
+                return n
+            got, native = self.choose(pages(), scroll)
+            self.assertEqual(read, set(rows), notch)
+            if last in tg.TARGETS:
+                self.assertEqual(got, last)
+            else:
+                self.assertIsInstance(got, tg.NoGoal)
+            self.assertLessEqual(native.goal_scroll.call_count, tg.SCROLL_CAP)
+
     def test_skipped_dungeon_is_not_chosen_again(self):
         goal = tg.Goal('goal', None, (('资金筹集', 448), ('纯化实验', 646)), (('资金筹集', 448),), False)
         self.assertEqual(self.choose([goal, goal], skipped=['资金筹集'])[0], '纯化实验')
@@ -146,6 +250,39 @@ class ChooseTests(unittest.TestCase):
             error, native = self.choose([tg.Goal()]*9)
         self.assertIsInstance(error, TrainingSkip)
         self.assertNotIsInstance(error, tg.NoGoal)
+
+    def test_scroll_on_page_uses_heading_fallback_and_rejects_notice(self):
+        bright = np.zeros((1080, 1920, 3), np.uint8)
+        bright[225:255, 540:600] = 190
+        notice = [False]
+        checks = []
+        top = tg.Goal('goal', texts=(('于采集区获取', 60),), only=False)
+        low = tg.Goal('goal', None, (('凶手的执意', 700),), only=False)
+
+        def scroll(guard, step, on_page):
+            checks.append(on_page())
+            notice[0] = True
+            checks.append(on_page())
+            return step
+
+        def fake_unique_hit(frame, features, spec, threshold):
+            return (960, 414) if notice[0] and spec.name == 'sp_auto_training_notice' else None
+
+        views = iter([top, top, low, low])
+        native = Mock(goal_scroll=Mock(side_effect=scroll))
+        task = SimpleNamespace(config={tg.GOAL: True}, sleep=lambda s: None, info_set=Mock(),
+                               next_frame=Mock(), ocr=lambda **kw: [],
+                               executor=SimpleNamespace(feature_set=None))
+        session = SimpleNamespace(guard=Mock(), sample=Mock(return_value=SimpleNamespace(page='list')))
+        with (patch.object(tg, 'open_session', return_value=session),
+              patch.object(tg, 'read_goal', lambda *a: next(views)),
+              patch.object(tg, 'read_frame', return_value=bright),
+              patch.object(tg, 'unique_hit', fake_unique_hit),
+              patch.object(tg, '_read', lambda *a: [Word('历练·', .35, .22)]),
+              patch.object(tg, 'FrameGate', return_value=SimpleNamespace(resumed=False))):
+            got = tg.choose(task, native, None, None, lambda *a: a[4]())
+        self.assertEqual(got, '凶手的执意')
+        self.assertEqual(checks, [True, False])
 
 
 class RunGoalTests(unittest.TestCase):
@@ -206,6 +343,21 @@ class RunGoalTests(unittest.TestCase):
             config = {**fresh, **raw}
             notes = task.migrate_config(raw, config)
             self.assertEqual((config[tg.GOAL], bool(notes)), (goal, not goal))
+
+    def test_unavailable_after_entry_or_submission_does_not_switch(self):
+        from src.tasks import TrainingTask as module
+        for flag in ('entered', 'submitted'):
+            def run(*args, receipt, **kwargs):
+                setattr(receipt, flag, True)
+                raise module.training_run.TargetUnavailable('没有副本直达按钮')
+
+            task = SimpleNamespace(_potions=[], config={}, check_exit_policy=Mock(), show_outcome=Mock(),
+                                   _show_rounds=Mock())
+            with patch.object(module.training_run, 'run_training', run):
+                result = module.TrainingTask._run_target(task, None, None, Mock(has_pending=lambda: False),
+                                                         '资金筹集', goal=True)
+            self.assertIsNone(result)
+            task.show_outcome.assert_called_once()
 
     def test_finished_run_does_not_pick_again(self):
         self.assertEqual(len(self.run_goal([None])[0]), 1)

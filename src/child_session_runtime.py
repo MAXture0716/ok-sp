@@ -10,6 +10,7 @@ with a not-sent error rather than reactivating a window.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import copy_context
 from dataclasses import dataclass
 import os
 import threading
@@ -30,6 +31,7 @@ from src.daily_flow.training_aim import (
     aim_sweep_geometry, check_aim_sweep, training_aim_cycle)
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT, hard_stop
 from src.estate_run import BONUS, ESC, INCOME, TARGETS, button
+from src.launcher_readonly import LAUNCHER_EXES, LAUNCHER_NAMES, launcher_edition, launcher_edition_conflict
 from src.resolution import client_point, supported_size, unsupported_reason
 from src.start_queue import onetime_tasks as _onetime_tasks
 # 保留子会话和旧回放入口使用的名称。
@@ -46,9 +48,12 @@ from src.title_readonly import (
 TITLE_RECORD = ("_ok_title_started_pid", "_ok_title_started_at", "_ok_title_seen_pid", "_ok_title_prompt_pid",
                 "_ok_title_wake_pid", "_ok_title_clicked_pid")
 CHILD_SESSION = "ChildSession"  # OK 中截图方式和输入方式共用的名字
+AUTO_START_GAME = "auto_start_game"  # configs/child_session.json 里的开关，OK 自己没有这一项
 
-_KEY_VK = {"space": 32, "w": 87, "a": 65, "d": 68, "s": 83, "q": 81, "e": 69, "f": 70,
-           "shift": 16, "lshift": 160, "rshift": 161, "ctrl": 17, "alt": 18, "esc": 27}
+_KEY_VK = {"space": 32, "w": 87, "a": 65, "d": 68, "s": 83, "q": 81, "e": 69, "f": 70, "v": 86, "m": 77,
+           "1": 49, "2": 50, "3": 51, "4": 52,
+           "shift": 16, "lshift": 160, "rshift": 161, "ctrl": 17, "alt": 18, "esc": 27, "f2": 113}
+_WATCH_FIRST = ("f2", "1", "v", "m")  # 旧 agent 不查这些键有没有被玩家按着；它没有报告会查时不发送
 _BUTTON_VK = {"left": 1, "right": 2, "middle": 4, "mouse4": 5, "mouse5": 6, "xbutton1": 5, "xbutton2": 6}
 _MOUSE_NAMES = ("left", "right", "middle", "mouse4", "mouse5", "xbutton1", "xbutton2")
 
@@ -82,6 +87,17 @@ def _key_vks(key):
     if key == "alt":
         return {18, 164}
     return {_KEY_VK[key]}
+
+
+def _latched_f10():
+    """小窗已经记下这一轮按过 F10。松手以后子会话仍要停，不能只看此刻还按着没有。"""
+    try:
+        from ok import og
+    except Exception:
+        return False
+    from src.daily_flow.player_input import stopped_by_f10
+    task = getattr(getattr(og, 'executor', None), 'current_task', None)
+    return bool(stopped_by_f10(getattr(task, 'within', None) or task))
 
 
 class DriverRetired(InputNotSent):
@@ -149,6 +165,7 @@ class ChildInputBase:
                 or self.identity.title != "SilverPalace" or self.identity.pid <= 0):
             raise RuntimeError("子会话窗口身份与白银之城不匹配，未发送输入。")
         self._validate_probe(probe)
+        self._watched = frozenset(probe.get("watched") or ())  # 换了 agent 会停止，记一次即可
         self.target = self.hwnd_window.hwnd
         self.hwnd_window.visible_monitors.append(self)
         try:
@@ -203,6 +220,8 @@ class ChildInputBase:
         else:
             if self._unclear:
                 raise InputNotSent("上一次子会话输入结果不明，本驱动不再发送输入。")
+            kwargs["expected_window"] = dict(hwnd=self.identity.hwnd, game_pid=self.identity.pid,
+                                             width=self.size[0], height=self.size[1])
             try:
                 reply = _send_once(self.adapter.client, self.identity, cmd, kwargs)
                 if not isinstance(reply, dict):
@@ -212,6 +231,8 @@ class ChildInputBase:
                     raise InputNotSent(f"子会话命令 {cmd} 被拒绝: {error}")
                 if error:
                     raise InputUnclear(f"子会话命令 {cmd} 执行出错，结果不明: {error}")
+                if reply.get("ok") is not True or reply.get("window_checked") is not True:
+                    raise InputUnclear(f"子会话命令 {cmd} 结果不明，未确认窗口核对结果。")
             except InputUnclear:
                 self._unclear = cmd
                 hard_stop(UNCLEAR_INPUT)  # 迟到的操作可能落在后面的画面上，整轮不再继续
@@ -219,8 +240,14 @@ class ChildInputBase:
         self._stalled.clear()
         return reply
 
+    def _need_watched(self, name):
+        if _KEY_VK[name] not in self._watched:
+            raise RuntimeError("子会话 agent 还是旧版本，未按键")  # 处理办法在 failure.KNOWN
+
     def _own_call(self, held, name, cmd, **kwargs):
         """按下前先登记。确定未按下时撤销登记，不去松开用户正按着的同一个键。"""
+        if name in _WATCH_FIRST:
+            self._need_watched(name)
         held.add(name)
         try:
             self._call(cmd, **kwargs)
@@ -264,6 +291,8 @@ class ChildInputBase:
 
     def _validate_probe(self, probe):
         self._validate_basic(probe)
+        if probe.get("window_binding") is not True:
+            raise InputNotSent("窗口身份不匹配，未绑定游戏，未发送输入")
         if int(probe.get("session") or -1) != self.identity.session or int(probe.get("agent_pid") or 0) != self.identity.agent_pid:
             raise RuntimeError("子会话或 agent 已切换，请重启任务。")
         if (int(probe.get("hwnd") or 0) != self.identity.hwnd
@@ -286,7 +315,7 @@ class ChildInputBase:
         self._validate_probe(probe)
         if probe.get("safety_stop"):
             raise RuntimeError("子会话 agent 已触发安全停止（F10、失焦或人工输入），请重新启动任务")
-        if _f10_pressed():
+        if _f10_pressed() or _latched_f10():
             raise RuntimeError("按下 F10，停止本次子会话操作")
         if not probe.get("foreground"):
             raise RuntimeError("子会话游戏窗口不在前台，已停止输入。")
@@ -741,7 +770,7 @@ class ChildInputBase:
         return "turned"
 
     @one_action
-    def weekly_scan_for_glow(self, guard, observe, *, max_units=WEEKLY_SCAN_MAX_UNITS):
+    def weekly_scan_for_glow(self, guard, observe, *, max_units=WEEKLY_SCAN_MAX_UNITS, progress=None):
         """原地连续转一整圈找白光；约定见 LiveInput.weekly_scan_for_glow。
 
         子会话的输入线程按同一时钟配速连续发相对位移，每小步前后都核对前台与
@@ -758,7 +787,8 @@ class ChildInputBase:
         start = (round(WEEKLY_SCAN_START_X * w / 1920), row)
         recenter_x = round(WEEKLY_SCAN_RECENTER_X * w / 1920)
         stop_event = threading.Event()
-        state = {"moved": 0}
+        state = {} if progress is None else progress
+        state["moved"] = 0
         worker_error = [None]
 
         def near(pos, target):
@@ -819,7 +849,7 @@ class ChildInputBase:
                 worker_error[0] = exc
                 stop_event.set()
 
-        rotator = threading.Thread(target=rotate, name="ok-sp-weekly-child-scan", daemon=True)
+        rotator = threading.Thread(target=copy_context().run, args=(rotate,), name="ok-sp-weekly-child-scan", daemon=True)
         rotator.start()
         point = None
         observer_error = None
@@ -876,7 +906,7 @@ class ChildInputBase:
         return "looked_up"
 
     @one_action
-    def _scroll_once(self, point, guard, *, training=False, ticks=1, still_list=None):
+    def _scroll_once(self, point, guard, *, training=False, ticks=1, still_list=None, upward=False):
         point = client_point(point, self.size)
         with self._guarded():
             def check():
@@ -899,7 +929,7 @@ class ChildInputBase:
                     check()
                     if training:
                         self._training_scrolled = True
-                    self._call("scroll", x=int(point[0]), y=int(point[1]), amount=-1)
+                    self._call("scroll", x=int(point[0]), y=int(point[1]), amount=1 if upward else -1)
                 return ticks
             finally:
                 self.point = None
@@ -922,7 +952,7 @@ class ChildInputBase:
         return self._scroll_once((960, 540), guard)
 
     def goal_scroll(self, guard, ticks, still_list):
-        if type(ticks) is not int or not 1 <= ticks <= 3 or not callable(still_list):
+        if type(ticks) is not int or not 1 <= ticks <= 16 or not callable(still_list):
             raise RuntimeError("培养目标滚动范围或列表复核无效")
         return self._scroll_once((900, 650), guard, ticks=ticks, still_list=still_list)
 
@@ -986,6 +1016,29 @@ class ChildInputBase:
             self._call("move", x=x, y=y)
 
     @one_action
+    def hotel_turn_step(self, step, guard):
+        """步长上限、单位和分片与 LiveInput.hotel_turn_step 相同；每片都经 view_turn 核对，按着 W 时也能用。
+
+        view_turn 每次都把光标放回中央，所以不会到边，也没有 edge_retry。"""
+        if type(step) is not int or step == 0 or abs(step) > 1600 or not supported_size(self.size):
+            raise RuntimeError("旅馆视角步长或尺寸不明")
+        units = step * 2
+        while units:
+            part = max(-120, min(120, units))
+            self.view_turn(part, guard)
+            units -= part
+            if units:
+                time.sleep(.016)
+        guard()
+        return "turned"
+
+    def hotel_steer(self, step, guard):
+        """按住 W 时的小幅纠偏，约定见 LiveInput.hotel_steer。"""
+        if type(step) is not int or step == 0 or abs(step) > 60 or not supported_size(self.size):
+            raise RuntimeError("旅馆行进微调步长或尺寸不明")
+        return self.hotel_turn_step(step, guard)
+
+    @one_action
     def run(self, keys, seconds, guard, release_when):
         """按住方向键跑，约定见 LiveInput.run。"""
         check_run(keys, seconds, release_when)
@@ -997,8 +1050,9 @@ class ChildInputBase:
     def activity_keys(self, keys, seconds, guard, release_when=None):
         if keys == ("space",):
             allowed = seconds in (.07, .95) or (seconds == 1.1 and release_when is not None)
-        elif keys in (("f",), ("esc",)):
-            allowed = seconds == .06 and release_when is None
+        elif keys in (("f",), ("esc",), ("1",), ("2",), ("3",), ("v",), ("m",)):
+            allowed = (seconds == .06 and release_when is None
+                       or keys == ("f",) and seconds == 2.2 and callable(release_when))  # QTE 按住
         elif keys in (("a",), ("d",)):
             allowed = seconds == .12 and release_when is None
         elif keys == ("s",):
@@ -1010,6 +1064,9 @@ class ChildInputBase:
             allowed = keys in (("w",), ("w", "a"), ("w", "d"), ("w", "shift")) and 0 < seconds <= .12
         if not allowed:
             raise RuntimeError("不支持的操作")
+        if keys[0] in ("1", "2", "3"):
+            with self._guarded():
+                self._need_watched("1")     # 旅馆选卡：旧 agent 会查 2、3 却不查 1，三个键都不发。支援键的 2、3 不走这里，照旧
         self._guarded_activity_keys(keys, seconds, guard, release_when)
 
     @one_action
@@ -1316,7 +1373,7 @@ for _name in TITLE_RECORD:
 
 
 _INSTALLED = False
-LAUNCHER_NAMES = ("Launcher.exe", "SilverPalaceLauncherCN.exe")
+_LAUNCHER_BY_ROOT = {name.removesuffix(".exe").casefold(): name for name in LAUNCHER_NAMES[1:]}
 LAUNCHER_ENV = "OK_SP_CHILD_LAUNCHER_PATH"
 CHILD_START_TIMEOUT = 180
 
@@ -1330,33 +1387,162 @@ def find_launcher(game_path, env=None):
     """
     source = os.environ if env is None else env
     override = (source.get(LAUNCHER_ENV) or "").strip()
-    allowed = {name.casefold() for name in LAUNCHER_NAMES}
+    root = None
+    if game_path:
+        folder = os.path.dirname(os.path.abspath(game_path))
+        root = next((part.casefold() for part in reversed(folder.split(os.sep))
+                     if part.casefold() in _LAUNCHER_BY_ROOT), None)
     if override:
-        if not os.path.isfile(override) or os.path.basename(override).casefold() not in allowed:
+        if not os.path.isfile(override) or os.path.basename(override).casefold() not in LAUNCHER_EXES:
             raise RuntimeError(
                 f"{LAUNCHER_ENV} 必须是存在的官方启动器完整路径（" + " / ".join(LAUNCHER_NAMES) + "）")
+        if launcher_edition_conflict(override):
+            raise RuntimeError(f"{LAUNCHER_ENV} 路径与可执行文件名包含冲突的国服/国际服标识")
+        expected = launcher_edition(game_path) if root else None
+        actual = launcher_edition(os.path.basename(override)) or launcher_edition(override)
+        if expected and actual and actual != expected:
+            raise RuntimeError(f"{LAUNCHER_ENV} 指向与当前游戏目录不符的启动器版本（预期 {expected}，实际 {actual}）")
+        if not expected and not actual and len(_editions_near_launcher(override)) > 1:
+            raise RuntimeError(f"{LAUNCHER_ENV} 所在目录同时存在国服与国际服启动器，无法判断归属")
         return os.path.abspath(override)
     if not game_path:
         return None
-    folder = os.path.dirname(os.path.abspath(game_path))
+    names = (_LAUNCHER_BY_ROOT[root],) if root else LAUNCHER_NAMES[1:]
     for _ in range(6):
-        for name in LAUNCHER_NAMES:
-            candidate = os.path.join(folder, name)
-            if os.path.isfile(candidate):
-                return candidate
+        matches = {}
+        for name in names:
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                matches[name] = path
         try:
             with os.scandir(folder) as entries:
                 for entry in entries:
                     if entry.is_dir():
-                        candidate = os.path.join(entry.path, "SilverPalaceLauncherCN.exe")
-                        if os.path.isfile(candidate):
-                            return candidate
+                        for name in names:
+                            candidate = os.path.join(entry.path, name)
+                            if name not in matches and os.path.isfile(candidate):
+                                matches[name] = candidate
         except OSError:
             pass
+        if not root and len(matches) > 1:
+            # 自定义目录里两服并存，即使存在通用 Launcher.exe 也无法判断归属，拒绝猜测。
+            return None
+        entrypoint = os.path.join(folder, "Launcher.exe")
+        if os.path.isfile(entrypoint):
+            return entrypoint
+        if matches:
+            return next(iter(matches.values())) if len(matches) == 1 else None
+        if os.path.basename(folder).casefold() == root:
+            break
         parent = os.path.dirname(folder)
         if parent == folder:
             break
         folder = parent
+    return None
+
+
+_WTS_API = None
+
+
+def _get_wts_api():
+    """缓存 wtsapi32 句柄与结构体/函数签名，确保 64 位 Windows 上指针不截断且不增长 ctypes 缓存。"""
+    global _WTS_API
+    if _WTS_API is not None:
+        return _WTS_API
+    import ctypes
+    from ctypes import wintypes
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+
+    class _WTSProcessInfoW(ctypes.Structure):
+        _fields_ = [
+            ("SessionId", wintypes.DWORD),
+            ("ProcessId", wintypes.DWORD),
+            ("pProcessName", wintypes.LPWSTR),
+            ("pUserSid", ctypes.c_void_p),
+        ]
+
+    wts = win_dll("wtsapi32", use_last_error=True)
+    wts.WTSEnumerateProcessesW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.POINTER(_WTSProcessInfoW)),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    wts.WTSEnumerateProcessesW.restype = wintypes.BOOL
+    wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+    wts.WTSFreeMemory.restype = None
+    _WTS_API = (wts, _WTSProcessInfoW)
+    return _WTS_API
+
+
+def _wts_session_map():
+    """用 WTSEnumerateProcessesW 读取全会话 PID→SessionId，避开 ProcessIdToSessionId 跨会话提权拒绝。"""
+    import ctypes
+    from ctypes import wintypes
+    try:
+        api = _get_wts_api()
+        if api is None:
+            return None
+        wts, info_cls = api
+        info = ctypes.POINTER(info_cls)()
+        count = wintypes.DWORD()
+        if not wts.WTSEnumerateProcessesW(None, 0, 1, ctypes.byref(info), ctypes.byref(count)):
+            return None
+        try:
+            return {int(info[i].ProcessId): int(info[i].SessionId) for i in range(int(count.value))}
+        finally:
+            wts.WTSFreeMemory(info)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _launcher_conflict(identity, launcher):
+    """只读检查跨会话单实例冲突。无法核实的进程不作为冲突证据。"""
+    from ok.child_session import win_api
+    session = identity.session
+    wts_sessions = False
+
+    def session_of(pid):
+        nonlocal wts_sessions
+        sid = win_api.process_session_id(pid)
+        if isinstance(sid, int) and not isinstance(sid, bool):
+            return sid
+        if wts_sessions is False:
+            wts_sessions = _wts_session_map()
+        return wts_sessions.get(pid) if isinstance(wts_sessions, dict) else None
+
+    try:
+        if (not isinstance(session, int) or isinstance(session, bool) or session <= 0
+                or win_api.child_session_id() != session
+                or session_of(identity.agent_pid) != session):
+            return None
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+    import psutil
+    try:
+        for proc in psutil.process_iter(["name"]):
+            name = proc.info.get("name") or ""
+            if name.casefold() not in LAUNCHER_EXES:
+                continue
+            try:
+                other = session_of(proc.pid)
+                if not isinstance(other, int) or isinstance(other, bool) or other <= 0 or other == session:
+                    continue
+                if name.casefold() == "launcher.exe":
+                    # 通用文件名也被其他应用使用，只认本次入口或白银之城安装根目录。
+                    exe = os.path.normcase(proc.exe())
+                    if (exe != os.path.normcase(launcher)
+                            and os.path.basename(os.path.dirname(exe)).casefold() not in _LAUNCHER_BY_ROOT):
+                        continue
+                return other, name
+            except (psutil.Error, OSError, RuntimeError, TypeError, ValueError):
+                continue  # 进程在枚举期间退出或不可读
+    except (psutil.Error, OSError):
+        pass
     return None
 
 
@@ -1379,22 +1565,78 @@ def _finite_float(value, default):
     return number if number == number and number not in (float("inf"), float("-inf")) else default
 
 
-def _wait_for_launcher(client, deadline, exit_event, cancelled):
+def _editions_near_launcher(launcher):
+    """扫描启动器所在目录及其一级子目录中存在的国服/国际服主程序集合。"""
+    if not launcher:
+        return set()
+    folder = os.path.dirname(os.path.abspath(launcher))
+    editions = set()
+    for name in LAUNCHER_NAMES[1:]:
+        if os.path.isfile(os.path.join(folder, name)):
+            ed = launcher_edition(name)
+            if ed:
+                editions.add(ed)
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.is_dir():
+                    for name in LAUNCHER_NAMES[1:]:
+                        if os.path.isfile(os.path.join(entry.path, name)):
+                            ed = launcher_edition(name)
+                            if ed:
+                                editions.add(ed)
+    except OSError:
+        pass
+    return editions
+
+
+def _edition_near_launcher(launcher):
+    """通用 Launcher.exe 所在目录及其一级子目录中若唯一存在单服主程序，返回其版本。"""
+    editions = _editions_near_launcher(launcher)
+    return next(iter(editions)) if len(editions) == 1 else None
+
+
+def _wrong_launcher_edition(info, expected_edition):
+    """宿主侧双保险校验，防止旧 agent 或已打开的另一服启动器跨服误点。"""
+    if not isinstance(info, dict) or not info.get("launcher_found"):
+        return None
+    if info.get("wrong_edition"):
+        return info.get("reason") or f"launcher edition mismatch: expected {expected_edition}"
+    launcher_path = str(info.get("launcher_path") or "").strip()
+    exe = str(info.get("launcher_exe") or "").strip()
+    title = str(info.get("launcher_title") or "")
+    if launcher_path and exe:
+        path_base = launcher_path.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if path_base != exe.casefold():
+            return f"启动器进程路径与可执行文件名不一致（{launcher_path} vs {exe}）"
+    target = launcher_path or exe
+    if launcher_edition_conflict(target, title) or launcher_edition_conflict(exe, title):
+        return f"检测到包含冲突国服/国际服标识的启动器（{target or title}）"
+    if not expected_edition:
+        return None
+    actual = launcher_edition(target, title)
+    if actual != expected_edition:
+        return f"检测到与当前配置不符或身份不明的启动器（预期 {expected_edition}，实际 {actual or target or title or 'unknown'}）"
+    return None
+
+
+def _wait_for_launcher(client, deadline, exit_event, cancelled, expected_edition=None):
     """Return the latest launcher info once its Start button is usable."""
     last = None
+    info_kwargs = {"expected_edition": expected_edition} if expected_edition else {}
     while time.monotonic() < deadline:
         if exit_event.is_set() or cancelled():
             return None
         try:
-            info = client.call("launcher_info") or {}
+            info = client.call("launcher_info", **info_kwargs) or {}
         except Exception as exc:
             last = {"ok": False, "launcher_found": False, "reason": str(exc)}
             info = last
         else:
             last = info
-        if info.get("ambiguous"):
-            # Ambiguity is not a transient "not ready" state: stop immediately
-            # rather than waiting the full startup timeout or choosing a window.
+        if info.get("ambiguous") or _wrong_launcher_edition(info, expected_edition):
+            # Ambiguity or wrong edition is not a transient "not ready" state:
+            # stop immediately rather than waiting the full startup timeout.
             return info
         if info.get("launcher_found") and info.get("startable"):
             return info
@@ -1474,8 +1716,35 @@ def _start_game_locked(controller, client, device, exit_event, stopped):
     if not launcher:
         _emit_start_error(controller, f"未找到白银之城官方启动器，请先打开启动器（或设置 {LAUNCHER_ENV}）")
         return False
+    expected_edition = launcher_edition(game_path) or launcher_edition(launcher)
+    if not expected_edition:
+        near_editions = _editions_near_launcher(launcher)
+        if len(near_editions) > 1:
+            message = "检测到启动器目录同时存在国服与国际服主程序，无法确认归属，已停止自动启动。"
+            if getattr(controller, "_ok_silent_start", False):
+                _switch_user_message(message)
+            else:
+                logger.warning(message)
+                _emit_start_error(controller, message)
+            return False
+        if len(near_editions) == 1:
+            expected_edition = next(iter(near_editions))
+    info_kwargs = {"expected_edition": expected_edition} if expected_edition else {}
+
+    def report_mismatch(payload):
+        reason = _wrong_launcher_edition(payload, expected_edition)
+        if not reason:
+            return False
+        message = f"子会话中的启动器与当前游戏版本不符，未点击「开始游戏」：{reason}"
+        if getattr(controller, "_ok_silent_start", False):
+            _switch_user_message(message)
+        else:
+            logger.warning(message)
+            _emit_start_error(controller, message)
+        return True
+
     try:
-        info = client.call("launcher_info") or {}
+        info = client.call("launcher_info", **info_kwargs) or {}
     except Exception as exc:
         logger.error(f"child session launcher_info failed: {exc}")
         _emit_start_error(controller, f"无法读取白银之城启动器：{exc}")
@@ -1483,11 +1752,28 @@ def _start_game_locked(controller, client, device, exit_event, stopped):
     if info.get("ambiguous"):
         _emit_start_error(controller, f"检测到多个白银之城启动器窗口，请先只保留一个：{info.get('reason') or '启动器目标不唯一'}")
         return False
+    if report_mismatch(info):
+        return False
     remaining = record.remaining(session, "launch", REOPEN_AFTER)
     if not info.get("launcher_found") and remaining:  # 上一次请求刚打开过，可能还没显示出来
-        info = _wait_for_launcher(client, min(deadline, time.monotonic() + remaining), exit_event, stopped) or {}
+        info = _wait_for_launcher(
+            client, min(deadline, time.monotonic() + remaining), exit_event, stopped,
+            *((expected_edition,) if expected_edition else ())) or {}
+        if report_mismatch(info):
+            return False
     if not info.get("launcher_found"):
         if stopped():
+            return False
+        conflict = _launcher_conflict(request.identity, launcher)
+        if conflict:
+            other, exe = conflict
+            message = (f"会话 {other} 中的 {exe} 已在运行，子会话 {session} 无法重复启动。"
+                       "请在宿主机的系统托盘中彻底退出白银之城启动器后重试。")
+            if getattr(controller, "_ok_silent_start", False):
+                _switch_user_message(message)
+            else:
+                logger.warning(message)
+                _emit_start_error(controller, message)
             return False
         logger.info(f"starting official launcher in child session: {launcher}")
         try:
@@ -1501,11 +1787,15 @@ def _start_game_locked(controller, client, device, exit_event, stopped):
             logger.error(f"child session launcher launch failed: {exc}")
             _emit_start_error(controller, f"启动白银之城启动器失败：{exc}")
             return False
-        info = _wait_for_launcher(client, deadline, exit_event, stopped)
+        info = _wait_for_launcher(
+            client, deadline, exit_event, stopped,
+            *((expected_edition,) if expected_edition else ()))
         if info is None and stopped():
             return False  # 说明停止的原因，不说成启动器未就绪
         if info and info.get("ambiguous"):
             _emit_start_error(controller, f"检测到多个白银之城启动器窗口，请先只保留一个：{info.get('reason') or '启动器目标不唯一'}")
+            return False
+        if report_mismatch(info):
             return False
         if not info or not info.get("launcher_found") or not info.get("startable"):
             status = (info or {}).get("status") or (info or {}).get("reason") or "启动器未就绪"
@@ -1514,11 +1804,15 @@ def _start_game_locked(controller, client, device, exit_event, stopped):
     if info.get("launcher_found") and not info.get("startable"):
         status = info.get("status") or ""
         if "运行中" not in status and "running" not in status.casefold():
-            info = _wait_for_launcher(client, deadline, exit_event, stopped)
+            info = _wait_for_launcher(
+            client, deadline, exit_event, stopped,
+            *((expected_edition,) if expected_edition else ()))
             if info is None and stopped():
                 return False
             if info and info.get("ambiguous"):
                 _emit_start_error(controller, f"检测到多个白银之城启动器窗口，请先只保留一个：{info.get('reason') or '启动器目标不唯一'}")
+                return False
+            if report_mismatch(info):
                 return False
             if not info or not info.get("startable"):
                 status = (info or {}).get("status") or (info or {}).get("reason") or "启动按钮不可用"
@@ -1527,11 +1821,27 @@ def _start_game_locked(controller, client, device, exit_event, stopped):
     if info.get("ambiguous"):
         _emit_start_error(controller, f"检测到多个白银之城启动器窗口，请先只保留一个：{info.get('reason') or '启动器目标不唯一'}")
         return False
+    if report_mismatch(info):
+        return False
     if info and info.get("startable"):
         if stopped():
             return False
+        if expected_edition and info.get("edition_guard") is not True:
+            message = ("子会话 agent 还是旧版本，不支持启动器版本与窗口绑定校验，未点击「开始游戏」。"
+                       "请在「Child Session」页停止并重启子会话后重试。")
+            if getattr(controller, "_ok_silent_start", False):
+                _switch_user_message(message)
+            else:
+                logger.warning(message)
+                _emit_start_error(controller, message)
+            return False
+        start_kwargs = {}
+        if expected_edition:
+            start_kwargs["expected_edition"] = expected_edition
+        if info.get("hwnd"):
+            start_kwargs["expected_hwnd"] = info["hwnd"]
         try:
-            started = request.send("launcher_start")
+            started = request.send("launcher_start", **start_kwargs)
         except StartStopped:
             return False
         except Exception as exc:
@@ -1549,6 +1859,8 @@ def _start_game_locked(controller, client, device, exit_event, stopped):
             reason = started.get("reason") or "启动器目标不唯一"
             logger.warning(f"child session launcher_start ambiguous: {reason}")
             _emit_start_error(controller, f"检测到多个白银之城启动器窗口，请先只保留一个：{reason}")
+            return False
+        if report_mismatch(started):
             return False
         if not started.get("invoked"):
             reason = started.get("reason") or "启动器未接受启动操作"
@@ -1712,7 +2024,7 @@ def maybe_auto_start_child_game(tab, status):
     if not getattr(tab, "_agent_ready", False):
         return False
     settings = getattr(tab, "settings", None)
-    auto_game = settings.get("auto_start_game", True) if settings is not None and hasattr(settings, "get") else True
+    auto_game = settings.get(AUTO_START_GAME, True) if settings is not None and hasattr(settings, "get") else True
     if auto_game is False:
         return False
     task_consent = bool(getattr(tab, "_ok_explicit_task_start", False))
@@ -1943,6 +2255,29 @@ def agent_script():
     return os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "child_session_agent.py"))
 
 
+def keep_auto_start_game(host):
+    """让 configs/child_session.json 保留 auto_start_game。
+
+    OK 读取配置时会删掉默认值里没有的键并立即写回文件，所以要赶在它第一次读取之前取出用户的值。
+    不是 true/false 的值按默认的 true 处理，与 OK 的其他开关一致。
+    """
+    original = host.settings
+
+    def settings():
+        if host._settings is not None:
+            return original()
+        from ok.util.config import Config
+        from ok.util.file import get_relative_path, read_json_file
+        saved = read_json_file(get_relative_path(Config.config_folder, 'child_session.json'))
+        value = saved.get(AUTO_START_GAME) if isinstance(saved, dict) else None
+        current = original()
+        current.default[AUTO_START_GAME] = True
+        current[AUTO_START_GAME] = value if isinstance(value, bool) else True
+        return current
+
+    host.settings = settings
+
+
 def install():
     """Install project child-session hooks in-process (no upstream files are changed)."""
     global _INSTALLED
@@ -1952,6 +2287,7 @@ def install():
     from ok.device import DeviceManager as device_manager_module
 
     host.agent_script = agent_script
+    keep_auto_start_game(host)
     from ok.child_session.host import project_dir as child_project_dir
     from src.child_session_paths import configure as configure_child_state
     configure_child_state(child_project_dir())

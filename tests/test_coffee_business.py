@@ -246,7 +246,7 @@ class BusinessTest(unittest.TestCase):
         from src.daily_flow.activities import run_activity
         win = NS(hwnd=1)
         native = NS(hwnd_window=win, target=1, size=(1920,1080), point=None,
-                    check=Mock(), click_client=Mock(), send_reward_esc=Mock())
+                    check=Mock(), click_client=Mock(), send_reward_esc=Mock(), center_cursor=Mock())
         ex = NS(method=NS(hwnd_window=win), feature_set=Mock(), _last_frame_time=0)
 
         def next_frame():
@@ -288,3 +288,134 @@ class BusinessTest(unittest.TestCase):
         native.click_client.assert_called_once()
         self.assertEqual(native.click_client.call_args.args[1], (1214,990))
         self.assertIn('2/2', status)
+
+    def test_paid_coffee_still_waits_five_seconds_without_moving(self):
+        end = dict(page='result', layout='two', won=True)
+        paid = dict(page='result', layout='paid', won=True)
+        times = iter((4.9, 5.1))
+        now = 0.
+
+        def sleep(seconds):
+            nonlocal now
+            if seconds == .12:
+                now = next(times)
+
+        self.task.sleep = sleep
+        with patch('src.daily_flow.activities.monotonic', new=lambda: now), \
+                patch.object(self.reward, 'claim_once', return_value=20) as claim:
+            status, native = self.run_views([dict(page='beans'), end, end, paid, paid, paid], 领取次数=2)
+        self.assertEqual(now, 5.1)
+        self.assertEqual(status, '已核验领取 1/2，未确认重新挑战，停止')
+        claim.assert_called_once()
+        native.center_cursor.assert_not_called()
+        native.click_client.assert_not_called()
+
+    def _list_frame(self, unlocked, selected, *, stars=None, bgra=False):
+        from src.daily_flow.modules.coffee_business import STAGES
+        frame = np.zeros((1080, 1920, 4 if bgra else 3), np.uint8)
+        frame[101:142, 113:234, :3] = 220
+        frame[912:952, 1613:1725, :3] = 220
+        stars = stars if stars is not None else [3] * (unlocked + 1)
+        for i in range(min(unlocked + 1, len(STAGES))):
+            y = round(270 + 106.67 * i)
+            frame[y - 38:y + 6, 280:337, :3] = 220
+            for j, x in enumerate((97, 132, 168)):
+                frame[y - 12:y + 12, x - 13:x + 13, 1] = 230
+                if j < stars[i]:
+                    frame[y - 12:y + 12, x - 5:x + 5, 1] = 60
+            if i == selected:
+                frame[y - 42:y - 2, 50:58, 1] = 245
+        return frame
+
+    def test_stage1_punctuation_and_split_boxes_in_header_and_list(self):
+        from src.daily_flow.modules import coffee_business as cb
+        self.frame[101:142, 113:234] = 220
+        self.frame[912:952, 1613:1725] = 220
+        variants = (
+            ('小杯、中杯、大杯', '?'), ('小杯、中杯、大杯', '？'), ('小杯、中杯、大杯',),
+            ('小杯,中杯,大杯?',), ('小杯，中杯，大杯？',), ('小杯.中杯.大杯?',),
+            ('小杯中杯大杯?',), ('小杯', '中杯', '大杯?'),
+        )
+        for words in variants:
+            with self.subTest(header=words):
+                self.task.ocr = Mock(return_value=[NS(name=w) for w in words])
+                view = self.step('daily', 'active', 'start')
+                self.assertEqual((view['page'], view['level']), ('list', 1))
+        for words, level in ((('理论', '与实践'), 6), (('苦中', '亦有甜'), 3)):
+            self.task.ocr = Mock(return_value=[NS(name=w) for w in words])
+            self.assertEqual(self.step('daily', 'active', 'start')['level'], level)
+        # 左侧列表选关同样容忍 STAGES[1] 标点与拆词
+        frame = self._list_frame(2, 0, stars=[3, 0, 0])
+        for words in variants:
+            with self.subTest(list_row=words):
+                p = self.c.Player()
+                p.campaign_level, p.next_level, p.campaign_won = 0, 1, True
+                task = NS(config={'通关后进入下一关': True, '领取次数': 0}, ocr=Mock())
+                with patch.object(self.c, 'read_region_words',
+                                  side_effect=lambda f, t, x, *_: (cb.STAGES[0],) if x == 526 else words if x == 73 else ()):
+                    action = p.step(frame, task, lambda k, x, y, r, b, threshold=.9:
+                                    ((x + r) // 2, (y + b) // 2) if k[7:] in ('daily', 'active', 'start') else None)
+                self.assertEqual(action['page'], 'select')
+                self.assertEqual(action['label'], '选择' + cb.STAGES[1])
+        # 残缺或多关混入仍须拒绝
+        for bad in (('小杯',), ('小杯、中杯、大杯?', '苦中亦有甜'), ('大胆的新尝试', '理论与实践'),
+                    ('未知关卡',), ('需要通关前置关卡',), ()):
+            self.assertIsNone(cb.parse_stage(bad))
+
+    def test_business_new_mode_accepts_stage_0_to_5_prices_and_rejects_wrong_cost(self):
+        from src.daily_flow.modules import coffee_business as cb
+        hit = lambda key, x, y, r, b, threshold=.9: ((x + r) // 2, (y + b) // 2) if key in ('active', 'start') else None
+        for idx, cost in enumerate(cb.STAGE_COSTS[:6]):
+            stars = [3] * idx + [0]
+            frame = self._list_frame(idx, idx, stars=stars)
+            header = ('小杯、中杯、大杯', '?', str(cost)) if idx == 1 else (cb.STAGES[idx], str(cost))
+            with self.subTest(stage=idx, cost=cost), patch.object(
+                    cb, '_read', side_effect=lambda f, t, x, *_, h=header, i=idx: (cb.STAGES[i],) if x == 73 else h):
+                action = cb.business(frame, NS(), hit, cb.NEW)
+            self.assertEqual((action['page'], action['level']), ('list', idx))
+        # 错误标价、双关名或 theory 误亮均须拒绝
+        frame = self._list_frame(4, 4, stars=[3, 3, 3, 3, 0])
+        for bad in (('大胆的新尝试', '99'), ('大胆的新尝试', '20'), ('大胆的新尝试', '理论与实践'),
+                    ('大胆的新尝试', '一点小小的挑战'), ('需要通关前置关卡',)):
+            with self.subTest(bad=bad), patch.object(
+                    cb, '_read', side_effect=lambda f, t, x, *_, b=bad: (cb.STAGES[4],) if x == 73 else b):
+                self.assertEqual(cb.business(frame, NS(), hit, cb.NEW), {'page': 'transition'})
+        with patch.object(cb, '_read', side_effect=lambda f, t, x, *_: (cb.STAGES[4],) if x == 73 else (cb.STAGES[4], '15')):
+            hit_theory = lambda key, x, y, r, b, threshold=.9: ((x + r) // 2, (y + b) // 2) if key in ('active', 'stage', 'start') else None
+            self.assertEqual(cb.business(frame, NS(), hit_theory, cb.NEW), {'page': 'transition'})
+        # 全部通关时停机提示保持不变
+        done = self._list_frame(6, 6, stars=[3] * 7)
+        self.assertEqual(cb.business(done, NS(), hit, cb.NEW),
+                         {'page': 'stuck', 'label': '未发现已解锁且未通关的关卡，停止营业'})
+
+    def test_business_4k_2k_720p_ocr_fallbacks_and_bgra_parity(self):
+        from src.daily_flow.modules import coffee_business as cb
+        # 4K/2K/悬停 + BGRA：active/stage/start 模板均未命中，仍靠文字兜底启动末关
+        frame = self._list_frame(6, 6, stars=[3] * 7, bgra=True)
+        ocr_map = {64: ('日常', '营业'), 526: ('理论', '与实践', '20'), 1560: ('开始', '制作')}
+        with patch.object(cb, '_read', side_effect=lambda f, t, x, *_: ocr_map.get(x, ())):
+            action = cb.business(frame, NS(), lambda *a: None, cb.DAILY)
+        self.assertEqual((action['page'], action['level'], action['click']), ('list', cb.LAST, (1667, 932)))
+        # 末关未解锁时明确返回 stuck
+        locked = self._list_frame(3, 3, stars=[3] * 4, bgra=True)
+        with patch.object(cb, '_read', side_effect=lambda f, t, x, *_: {64: ('日常营业',), 526: (cb.STAGES[3], '6')}.get(x, ())):
+            self.assertEqual(cb.business(locked, NS(), lambda *a: None, cb.DAILY),
+                             {'page': 'stuck', 'label': '未确认「理论与实践」已解锁'})
+        # 720p 峰值营业页：变暗的 daily_tab 模板未命中，DAILY 切回日常、PEAK 正常开局
+        peak_frame = np.zeros((1080, 1920, 4), np.uint8)
+        peak_frame[105:138, 368:468, :3] = 220
+        peak_frame[921:957, 1490:1550, :3] = 220
+        peak_hit = lambda key, x, y, r, b, threshold=.9: ((x + r) // 2, (y + b) // 2) if key in ('peak_tab', 'peak_title') else None
+        peak_words = {64: ('日常', '营业'), 1720: ('2',), 1550: ('开始', '制作')}
+        with patch.object(cb, '_read', side_effect=lambda f, t, x, *_: peak_words.get(x, ())):
+            self.assertEqual(cb.business(peak_frame, NS(), peak_hit, cb.DAILY),
+                             {'page': 'stage', 'click': (178, 123), 'label': '切换至日常营业'})
+            peak_start = cb.business(peak_frame, NS(), peak_hit, cb.PEAK)
+            self.assertEqual(peak_start, {'page': 'list', 'click': (1645, 940), 'label': '峰值营业 · 开始制作'})
+            self.assertNotIn('level', peak_start)
+        # 日常页切去峰值营业
+        daily_frame = np.zeros((1080, 1920, 4), np.uint8)
+        daily_frame[101:142, 113:234, :3] = 220
+        with patch.object(cb, '_read', side_effect=lambda f, t, x, *_: {64: ('日常营业',), 302: ('峰值', '营业')}.get(x, ())):
+            self.assertEqual(cb.business(daily_frame, NS(), lambda *a: None, cb.PEAK),
+                             {'page': 'peak_tab', 'click': (422, 124), 'label': '切换至峰值营业'})

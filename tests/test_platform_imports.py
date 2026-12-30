@@ -30,14 +30,20 @@ NEEDS_PLATFORM = {
     'src.gacha.page': 'Qt',
     'src.gacha.paint': 'Qt',
     'src.gacha.poster': 'Qt',
+    'src.harvest_map_view': 'Qt 独立只读采集地图窗口',
     'src.look.controls': 'Qt',
+    'src.look.board': 'Qt 任务卡片',
+    'src.look.today': 'Qt 日常清单',
+    'src.look.shelf': 'Qt 跑图和辅助',
     'src.look.desk': 'Qt',
     'src.look.melt': 'Qt',
     'src.look.pages': 'Qt',
+    'src.look.plates': 'Qt 框和滚动区',
     'src.look.popups': 'Qt',
     'src.look.settings': 'Qt',
     'src.look.shell': 'Qt',
     'src.look.tasklist': 'Qt',
+    'src.look.workshop': 'Qt 工坊卡片和详情',
     'src.offline': 'OK 与 Qt 本地工具界面',
     'src.overview': 'OK 界面组件与 Qt',
     'src.preview': 'OK 调试界面与 Qt',
@@ -46,6 +52,9 @@ NEEDS_PLATFORM = {
     'src.tasks.BaseSPTask': 'OK BaseTask',
     'src.tasks.BountyTask': 'OK BaseTask',
     'src.tasks.GachaTask': 'OK BaseTask',
+    'src.tasks.GatherTask': 'OK BaseTask',
+    'src.tasks.HerdTask': 'OK BaseTask',
+    'src.tasks.WorkshopRouteTask': 'OK BaseTask',
     'src.tasks.StreetHuntTask': 'OK BaseTask',
     'src.tasks.CombatTask': 'OK BaseTask',
     'src.tasks.ConnectionCheckTask': 'OK BaseTask',
@@ -121,7 +130,8 @@ class PlatformImportTest(unittest.TestCase):
     def test_core_logic_modules_are_portable(self):
         # 核心识别和编排逻辑应保持可在 WSL 离线测试。
         for name in ('main', 'src.config', 'src.resolution', 'src.daily_flow.orchestrator',
-                     'src.daily_flow.template_match', 'src.daily_flow.ocr',
+                     'src.daily_flow.modules.gather', 'src.daily_flow.modules.harvest_run',
+                     'src.harvest_overlay', 'src.daily_flow.template_match', 'src.daily_flow.ocr',
                      'src.daily_flow.frame_gate', 'src.daily_flow.actions'):
             with self.subTest(name=name):
                 self.assertEqual(self.result.get(name), '')

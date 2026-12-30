@@ -14,8 +14,10 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from src.daily_flow import failure
 from src.daily_flow.modules import vine_recog as recog
-from tests.test_vine_discard import FEATURES, scene, step, table
+from src.daily_flow.window_retry import WindowTemporarilyBlocked
+from tests.test_vine_discard import FEATURES, paste, scene, step, table
 from tests.test_vine_duplicate import ELEVEN, DuplicateTable, discard, play, read
 from tests.test_vine_raised import AFTER, HAND, RAISED, BrightTable, bright, move
 from tests.test_vine_receipt import DISCARD_KEY, PLAY_KEY, select
@@ -109,7 +111,7 @@ class LiveScopeTests(unittest.TestCase):
 
 
 class LookAgainTests(unittest.TestCase):
-    """出牌、弃牌前指针已落位的复核画面：只是没读全时多看一张新画面，内容有变化时不发送。"""
+    """出牌、弃牌前指针已落位的复核画面：只在手牌没读全时等牌停稳，内容有变化时不发送。"""
 
     def table(self, make, hover, **kw):
         t = DuplicateTable([HAND, AFTER], {HAND: make, AFTER: play(7)}, max_inputs=3, **kw,
@@ -120,50 +122,137 @@ class LookAgainTests(unittest.TestCase):
     def looks(self, t, key):
         return t.hovers.count(key[1])
 
-    def test_one_unread_frame_before_submitting_leads_to_one_more_look(self):
-        def moving(t, n, shown):
-            return scene(move(shown.base, 3, 14, up=True), HAND, **shown.text) if n == 1 else None
+    @staticmethod
+    def moving(t, n, shown):
+        return scene(move(shown.base, 3, 14, up=True), HAND, **shown.text)
+
+    def test_wait_for_the_last_card_then_submit_once(self):
         for make, key in ((play(3), PLAY_KEY), (discard(3), DISCARD_KEY)):
-            with self.subTest(key=key):
-                t = self.table(make, moving)
-                t.run()
-                self.assertEqual(t.inputs, [select(3), key, select(7)])
-                self.assertEqual((self.looks(t, key), t.receipts), (2, 1))
+            for frames in (1, 3, 8):
+                with self.subTest(key=key, frames=frames):
+                    def hover(t, n, shown):
+                        self.assertEqual(t.player.read_pass, 0)
+                        if n <= frames:
+                            return self.moving(t, n, shown)
+                    t = self.table(make, hover)
+                    t.run()
+                    self.assertEqual(t.inputs, [select(3), key, select(7)])
+                    self.assertEqual((self.looks(t, key), t.receipts), (frames+1, 1))
+
+    def test_wait_before_selecting_the_next_card(self):
+        def hover(t, n, shown):
+            if t.raised and n <= 8:
+                return self.moving(t, n, shown)
+
+        def check():
+            # 取图后才会设置这一帧的识别档位，在识别后的检查里核对。
+            if t.raised and t.hovered >= 2:
+                self.assertEqual(t.player.read_pass, 1 if t.hovered == 2 else 0)
+
+        t = DuplicateTable([HAND], {HAND: play(3, 4)}, max_inputs=2, hover=hover)
+        t.task.check_runtime = check
+        t.task.vine_retry = {'红藤重新识别次数': 1}
+        t.redealt = True
+        t.run()
+        self.assertEqual(t.inputs, [select(3), select(4)])
+        self.assertEqual(self.looks(t, select(4)), 9)
+        self.assertEqual(t.player.read_pass, 0)
+
+    def test_a_card_that_never_rests_is_not_submitted(self):
+        times = []
+
+        def hover(t, n, shown):
+            times.append(t.clock.now)
+            return self.moving(t, n, shown)
+        t = self.table(play(3), hover)
+        with self.assertRaisesRegex(RuntimeError, '等了 1[.]5 秒仍有牌没停稳') as caught:
+            t.run()
+        self.assertIn('第 4 张', failure.known_cause(str(caught.exception)).reason)
+        self.assertEqual(t.inputs, [select(3)])
+        self.assertLess(times[-1]-times[0], 1.7)
+
+    def test_slow_computer_still_gets_its_one_more_look(self):
+        # 看一张画面就要 1.5 秒：时间已到，但新画面和原决定完全一致，照样提交一次。
+        def hover(t, n, shown):
+            t.clock.now += 1.5
+            if n == 1:
+                return self.moving(t, n, shown)
+        t = self.table(play(3), hover)
+        t.run()
+        self.assertEqual(t.inputs, [select(3), PLAY_KEY, select(7)])
+        self.assertEqual(self.looks(t, PLAY_KEY), 2)
+
+    def test_the_submission_is_checked_as_the_hand_was_read(self):
+        # 抬牌后的画面一直没读全，放宽了才认出来。提交前复核和多等的画面都用同一档，不更严也不更宽。
+        levels = []
+
+        def hover(t, n, shown):
+            if t.raised:
+                levels.append(t.player.read_pass)
+                return self.moving(t, n, shown) if n <= 3 else None
+        t = self.table(play(3), hover)
+        current = t.current
+
+        def blurred():
+            shown = current()
+            if t.redealt and t.raised and not t.player.read_pass and getattr(t.native, 'point', None) is None:
+                return self.moving(t, 0, shown)
+            return shown
+        t.current = blurred
+        t.run()
+        self.assertEqual(t.inputs, [select(3), PLAY_KEY, select(7)])
+        self.assertTrue(levels[0])
+        self.assertEqual(levels, levels[:1]*4)
+
+    def test_stop_focus_loss_and_changed_settings_during_wait(self):
+        for cause in ('F10', '失焦', '领取次数已变更'):
+            with self.subTest(cause=cause):
+                t = self.table(play(3), self.moving)
+                def check():
+                    if self.looks(t, PLAY_KEY) >= 3:
+                        if cause == '失焦':
+                            raise WindowTemporarilyBlocked(cause)
+                        if cause == 'F10':
+                            raise RuntimeError(cause)
+                        t.task.config['领取次数'] = 1
+                t.task.check_runtime = check
+                if cause == '失焦':
+                    self.assertIn(cause, t.run())
+                else:
+                    with self.assertRaisesRegex(RuntimeError, cause):
+                        t.run()
+                self.assertEqual(t.inputs, [select(3)])
 
     def test_a_readable_frame_is_not_looked_at_twice(self):
         t = self.table(play(3), lambda *a: None)
         t.run()
         self.assertEqual((t.inputs, self.looks(t, PLAY_KEY)), ([select(3), PLAY_KEY, select(7)], 1))
 
-    def test_unread_twice_or_changed_meanwhile_is_not_sent(self):
-        def lasting(t, n, shown):
-            return scene(move(shown.base, 3, 14, up=True), HAND, **shown.text)
-        def another(t, n, shown):       # 第二张读得出，但抬起的牌已经不是计划的
-            return lasting(t, n, shown) if n == 1 else scene(table(HAND, (3, 5)), HAND, **shown.text)
-        def other_card(t, n, shown):
-            return lasting(t, n, shown) if n == 1 else scene(table(('aB',)+HAND[1:], (3,)), HAND, **shown.text)
-        for hover, why in ((lasting, '手牌未读全，第 4 张：'), (another, '不一致'), (other_card, '不一致')):
-            with self.subTest(hover=hover.__name__):
+    def test_change_during_wait_stops_on_that_frame(self):
+        for change in ('抬牌', '换牌', '次数', '换页'):
+            with self.subTest(change=change):
+                def hover(t, n, shown):
+                    if n <= 3:
+                        return self.moving(t, n, shown)
+                    if n == 4:
+                        if change == '换页':
+                            frame = np.zeros_like(shown.base)
+                            paste(frame, 'notice')
+                            return scene(frame, ())
+                        cards = ('aB',)+HAND[1:] if change == '换牌' else HAND
+                        raised = (3, 5) if change == '抬牌' else (3,)
+                        plays = t.plays-1 if change == '次数' else t.plays
+                        return scene(table(cards, raised, plays, t.discards), cards, **shown.text)
                 t = self.table(play(3), hover)
-                with self.assertRaisesRegex(RuntimeError, f'未提交（出牌.*：.*{why}'):
+                with self.assertRaisesRegex(RuntimeError, '未提交'):
                     t.run()
-                self.assertEqual((t.inputs, self.looks(t, PLAY_KEY)), ([select(3)], 2))
+                self.assertEqual((t.inputs, self.looks(t, PLAY_KEY)), ([select(3)], 4))
 
     def test_a_readable_change_stops_at_the_first_look(self):
         t = self.table(play(3), lambda t, n, shown: scene(table(HAND, (3, 5)), HAND, **shown.text))
         with self.assertRaisesRegex(RuntimeError, '未提交'):
             t.run()
         self.assertEqual((t.inputs, self.looks(t, PLAY_KEY)), ([select(3)], 1))
-
-    def test_tolerance_is_not_widened_before_submitting(self):
-        passes = []
-        def hover(t, n, shown):
-            passes.append(t.player.read_pass)
-            return scene(move(shown.base, 3, 14, up=True), HAND, **shown.text)
-        t = self.table(play(3), hover)
-        with self.assertRaisesRegex(RuntimeError, '未提交'):
-            t.run()
-        self.assertEqual(passes, [0, 0])
 
 
 class OfflineTrialTests(unittest.TestCase):

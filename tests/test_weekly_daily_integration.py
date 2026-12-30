@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from src.daily_flow import consumption_plan as cp, daily_order
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.report import DailyReport
-from src.daily_flow.modules import weekly_review, weekly_review_runner
+from src.daily_flow.modules import combat, weekly_review, weekly_review_runner
 from tests.test_daily_flow_estate import load_task
 
 
@@ -211,13 +211,35 @@ class WeeklyReviewTaskEntryTests(unittest.TestCase):
         self.assertEqual(defaults[cp.WEEK_MODE_KEY], cp.MODE_NONE)
         self.assertEqual([defaults[key] for key in cp.WEEK_COUNT_KEYS.values()], [0, 0])
         self.assertEqual(defaults['重案回顾阶段'], '最高已解锁')
-        self.assertEqual(self.task.advanced_keys, ('保存执行报告', '总超时（秒）', weekly_review.LEDGER_UI_KEY))
+        self.assertEqual(self.task.advanced_keys[-3:], ('保存执行报告', '总超时（秒）', weekly_review.LEDGER_UI_KEY))
         self.assertEqual(self.task.icon, 'scan')
         self.assertEqual(self.task.name, '自动重案回顾')
         self.assertEqual(self.task.config_type['重案回顾阶段']['options'],
                          ['最高已解锁', '一阶', '二阶', '三阶', '四阶', '五阶', '六阶'])
         self.assertNotIn('自动历练', defaults)
         self.assertNotIn('自动重案回顾', defaults)  # 单独入口本身就是开关
+
+    def test_manual_entry_fights_like_the_daily_one(self):
+        parry, dodge = combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']
+        fight = [combat.ATTACK, parry, dodge, combat.FINISH]
+        daily = type(self.task).__mro__[1]().default_config
+        self.assertEqual({key: self.task.default_config[key] for key in fight}, {key: daily[key] for key in fight})
+        self.assertEqual(self.task.advanced_keys[:4], tuple(fight))
+        options = weekly_review_runner.WeeklyPlayer.options(None, self.task)
+        self.assertTrue(options[parry] and options[dodge])  # 以前没有这两项，看到提示也不按
+
+    def test_saved_settings_are_not_read_as_an_old_training_file(self):
+        migrate = type(self.task).load_config.__globals__['migrate_config']
+        saved = {**self.task.default_config, cp.WEEK_MODE_KEY: cp.MODE_COUNT, self.D1 + '次数': 2}
+        config = dict(saved)
+        self.assertEqual(migrate(dict(saved), config), [])
+        self.assertEqual(config, saved)
+        old = {k: v for k, v in saved.items() if k != cp.WEEK_MODE_KEY} | {cp.LEGACY_WEEK_MODE_KEY: cp.MODE_ALL}
+        config = {**self.task.default_config, **old}
+        notes = migrate(old, config)        # 周本自己改过名的设置照常继承
+        self.assertEqual(config[cp.WEEK_MODE_KEY], cp.MODE_ALL)
+        self.assertNotIn('历练', ''.join(notes))
+        self.assertFalse({key for key in config if '历练' in key})
 
     def test_manual_entry_blocks_unselected_and_builds_valid_plan(self):
         self.assertEqual(self.task.build_modules(), [])

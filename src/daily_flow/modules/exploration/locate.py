@@ -1,7 +1,7 @@
 """用小地图裁图在灰度大地图上定位（只读）。不取画面、不发输入、不决定能否移动。
 
-真实小地图的比例、形状、是否旋转、箭头和图标都没有素材可核对，因此全部是 MinimapSpec 的必填参数，
-不提供默认值。Rules 的阈值只用合成图试过，接入录像前须重新校准。在用真实录像校准之前，
+小地图的比例、大小和是否旋转不写死，全部是 MinimapSpec 的必填参数，须由录像测得，不提供默认值。
+Rules 的阈值只用合成图试过，接入录像前须重新校准。在用真实录像校准之前，
 「已确认」（confirmed）只表示通过了这里的规则，不是移动许可。
 
 「未确认」时 position 一律为 None；candidate 只供排查，不能用来移动。
@@ -65,6 +65,7 @@ class Rules:
     sector_ratio: float = 0.85    # 有纹理的扇区中须吻合的比例
     sectors_needed: int = 6       # 至少有几个扇区有纹理
     texture_min: float = 6.0      # 灰度标准差下限
+    border_margin: float = 0.05   # 圆伸出地图的位置，同一块画面的相关系数至少低多少才不算相似
     angle_apart: float = 20.0     # 相差超过它才算另一个方向
     angle_margin: float = 0.08    # 与其他方向的最高相关系数至少相差多少
     confirm_frames: int = 3       # 连续多少个独立新帧才确认
@@ -119,6 +120,13 @@ class Fix:
     candidate: tuple | None = None         # 未确认的候选位置，仅供排查
 
 
+BORDER_SCOUTED = 12  # 地图四边合计最多细查几个
+BORDER_WORTH = 0.45  # 粗比较低于它的边缘位置不再细比
+BORDER_GAIN = 0.15  # 细比最多比粗比高多少
+BORDER_SEEN = 0.2   # 圆至少有多少在地图内才比较
+SCOUTED = 64  # 全图初筛保留的候选数；少了会漏掉相似街区，见 tasks/188-explore-locate
+
+
 def _disc_sum(window, mask):
     return cv2.matchTemplate(window, mask, cv2.TM_CCORR)
 
@@ -151,17 +159,36 @@ class Matcher:
             raise ValueError('小地图覆盖范围过小，或大于整张地图')
         self.coarse = self._factor(36)
         self.fine = self._factor(110)
+        # 全图初筛用更小的地图：小地图直径约 24 像素，只负责列出足够多的候选，不做判断。
+        self.scout = max(self.coarse, int(2 * self.radius / 24))
         self.levels = {f: self._shrink(ground, f) for f in {self.coarse, self.fine}}
+        self._strips = {}
+        self.whole = self._shrink(ground, self.scout)  # 初筛级别、不延长的地图，用来比较边缘处
+        self.margin = 0
+        if self.scout != self.coarse:
+            # 初筛的像素大，取整后四周各有一两格放不下模板，贴边的位置会看不到。先把地图四周延长再缩小，
+            # 使初筛范围大于后两级的可用范围。延长部分只影响初筛排序，细查和判断都用原来的地图。
+            self.margin, (h, w) = 2 * self.scout, ground.shape
+            self.levels[self.scout] = self._shrink(cv2.copyMakeBorder(
+                ground, self.margin, self.margin + -h % self.scout, self.margin, self.margin + -w % self.scout,
+                cv2.BORDER_REPLICATE), self.scout)
         self.masks = {f: self._mask(f) for f in self.levels}
-        reach = self.radius / self.coarse
-        self.step = 360 / ceil(360 / degrees(2 / reach)) if spec.rotates else 0.0
-        self.angles = np.arange(0, 360, self.step) if spec.rotates else np.zeros(1)
+        self.angles = self._turns(self.coarse)
+        self.step = 360 / len(self.angles) if spec.rotates else 0.0
+        self.scout_angles = self._turns(self.scout)
 
     def _factor(self, wanted):
         f = 1
         while 2 * self.radius / (2 * f) >= wanted:
             f *= 2
         return f
+
+    def _turns(self, f):
+        """第 f 级要试的方向：相邻两个方向在圆边缘相差约 2 像素。"""
+        if not self.spec.rotates:
+            return np.zeros(1)
+        n = ceil(360 / degrees(2 * f / self.radius))
+        return np.arange(n) * (360 / n)
 
     @staticmethod
     def _shrink(ground, f):
@@ -212,31 +239,64 @@ class Matcher:
     def _ncc(window, spread, template, mask):
         t = (template - float((template * mask).sum() / mask.sum())) * mask
         norm = float(np.sqrt((t * t).sum()))
-        if norm < 1e-3:
-            return np.zeros_like(spread)
-        return cv2.matchTemplate(window, t.astype(np.float32), cv2.TM_CCORR) / (norm * spread)
+        score = cv2.matchTemplate(window, t.astype(np.float32), cv2.TM_CCORR)
+        return score / (np.float32(norm) * spread) if norm >= 1e-3 else np.zeros_like(score)
 
     def _coarse(self, crop, near, radius):
         """返回按相关系数排序的候选 [(分数, 位置, 角度)]，彼此相距超过 exclusion。"""
-        f, mask = self.coarse, self.masks[self.coarse]
+        templates = {}
+        if near is not None or self.scout == self.coarse:
+            best = self._sweep(crop, self.coarse, self.angles, near, radius, templates)
+            return self._peaks(best, self.coarse, 8) if best else []
+        # 全图：先在更小的地图上列出 SCOUTED 个候选，再各自回到 coarse 级，只试相近的方向。
+        best = self._sweep(crop, self.scout, self.scout_angles, None, None, templates)
+        found = []
+        spread = 180 / len(self.scout_angles) + self.step
+        half, size = self.masks[self.coarse].shape[0] / 2 * self.coarse, self.levels[self.coarse].shape[::-1]
+        for _, position, angle in self._peaks(best, self.scout, SCOUTED, floor=0.0, drop=2.0) if best else []:
+            # 贴边的相似处，初筛的最高点可能落在延长部分里。移回粗级别的可用范围，否则细查够不到它。
+            position = tuple(min(max(p - self.margin, half), n * self.coarse - half) for p, n in zip(position, size))
+            angles = self.angles[angle_diff(self.angles, angle) <= spread] if self.spec.rotates else self.angles
+            local = self._sweep(crop, self.coarse, angles, position, self.scout + self.coarse, templates)
+            found += self._peaks(local, self.coarse, 1) if local else []
+        found.sort(key=lambda peak: -peak[0])
+        peaks = []
+        for peak in found:
+            if peak[0] < found[0][0] - 0.35 or len(peaks) == 8:
+                break
+            if all(hypot(peak[1][0] - p[1][0], peak[1][1] - p[1][1]) > self.rules.exclusion for p in peaks):
+                peaks.append(peak)
+        return peaks
+
+    def _sweep(self, crop, f, angles, near, radius, templates):
+        """第 f 级上每个位置在各方向中的最高分，返回 (分数, 方向, x0, y0)；没有可用位置时返回 None。"""
+        mask = self.masks[f]
         found = self._window(f, near, radius)
         if found is None:
-            return []
+            return None
         window, x0, y0 = found
         spread = self._spread(window, mask)
-        best = np.full(spread.shape, -1, np.float32)
-        turn = np.zeros(spread.shape, np.int16)
-        for i, angle in enumerate(self.angles):
-            score = self._ncc(window, spread, self._template(crop, f, angle), mask)
-            better = score > best
-            best[better] = score[better]
-            turn[better] = i
+        best, turn = None, np.full(spread.shape, angles[0], np.float32)
+        for angle in angles:
+            if (f, angle) not in templates:
+                templates[f, angle] = self._template(crop, f, angle)
+            score = self._ncc(window, 1.0, templates[f, angle], mask)
+            if best is None:
+                best = score
+            else:
+                np.copyto(turn, angle, where=score > best)
+                np.maximum(best, score, out=best)
+        # spread 与方向无关，最后统一除一次；没有纹理处为无穷大，相除后分数为 0。
+        return best / spread, turn, x0, y0
+
+    def _peaks(self, swept, f, count, floor=0.2, drop=0.35):
+        best, turn, x0, y0 = swept
         peaks, gap = [], max(2, ceil(self.rules.exclusion / f))
-        while len(peaks) < 8:
+        while len(peaks) < count:
             _, score, _, (x, y) = cv2.minMaxLoc(best)
-            if score < 0.2 or (peaks and score < peaks[0][0] - 0.35):
+            if score < floor or (peaks and score < peaks[0][0] - drop):
                 break
-            peaks.append((score, ((x + x0 + 0.5) * f, (y + y0 + 0.5) * f), float(self.angles[turn[y, x]])))
+            peaks.append((score, ((x + x0 + 0.5) * f, (y + y0 + 0.5) * f), float(turn[y, x])))
             best[max(0, y - gap):y + gap + 1, max(0, x - gap):x + gap + 1] = -1
         return peaks
 
@@ -315,6 +375,122 @@ class Matcher:
                 other = max(other, score)
         return own - other
 
+    def _border_rival(self, crop, position, angle, near, reach):
+        """玩家可能站在地图边缘、圆形区域伸出地图的地方。那里不能给出位置，但要参与比较：
+
+        只比圆仍在地图内的那部分画面。若边缘处与接受的位置差不多一样吻合，就分不清是哪一处。"""
+        turning, f = self.spec.rotates, self.fine
+        found = self._partial(crop, self.scout, self.scout_angles, near, reach, 6)
+        for score, at, turn in sorted(found, key=lambda peak: -peak[0])[:BORDER_SCOUTED]:
+            if score < BORDER_WORTH - 0.1:
+                break
+            wide = 180 / len(self.scout_angles) + self.step
+            angles = self.angles[angle_diff(self.angles, turn) <= wide] if turning else self.angles
+            for score, spot, close in self._partial(crop, self.coarse, angles, at, self.scout + self.coarse):
+                worth = self._same_part(crop, position, angle, spot, close) - self.rules.border_margin - BORDER_GAIN
+                if score < max(BORDER_WORTH, worth):
+                    continue
+                exact = close + np.linspace(-0.5, 0.5, 5) * self.step if turning else self.angles
+                for score, spot, close in self._partial(crop, f, exact, spot, 1.5 * self.coarse + f):
+                    if score >= self._same_part(crop, position, angle, spot, close) - self.rules.border_margin:
+                        return True
+        return False
+
+    def _same_part(self, crop, position, angle, spot, close):
+        """接受的位置上，只用「圆放在 spot 时仍在地图内」的那部分画面算出的相关系数。"""
+        f, mask = self.fine, self.masks[self.fine]
+        n, (h, w) = mask.shape[0], self.levels[f].shape
+        yy, xx = np.mgrid[:n, :n] - n // 2
+        turn = radians(angle - close)  # 同一块画面在两处的朝向不同，先转到 spot 的朝向再看是否在地图内
+        u = spot[0] / f - 0.5 + cos(turn) * xx + sin(turn) * yy
+        v = spot[1] / f - 0.5 - sin(turn) * xx + cos(turn) * yy
+        part = (mask > 0) & (u > -0.5) & (u < w - 0.5) & (v > -0.5) & (v < h - 0.5)
+        patch = cv2.getRectSubPix(self.levels[f], (n, n), (position[0] / f - 0.5, position[1] / f - 0.5),
+                                  patchType=cv2.CV_32F)
+        a, b = patch[part], self._template(crop, f, angle)[part]
+        a, b = a - a.mean(), b - b.mean()
+        return float((a * b).sum() / np.sqrt(max((a * a).sum() * (b * b).sum(), 1e-6)))
+
+    @staticmethod
+    def _strip(level, mask, area):
+        """地图边缘的一条：(图像, 地图内像素数, 灰度和, 离差平方和, 求模板在地图内部分之和的函数)。伸出地图处为 0。"""
+        (h, w), size = level.shape, mask.shape[0]
+        half, (left, top, right, bottom) = size // 2, area
+        xs, ys = np.arange(left, right + 1), np.arange(top, bottom + 1)
+        image = np.zeros((len(ys) + 2 * half, len(xs) + 2 * half), np.float32)
+        a, b = top - half, left - half
+        rows, cols = slice(max(0, a), min(h, bottom + half + 1)), slice(max(0, b), min(w, right + half + 1))
+        image[rows.start - a:rows.stop - a, cols.start - b:cols.stop - b] = level[rows, cols].astype(np.float32) - 128.0
+        # 地图是矩形，所以模板落在地图内的部分也是矩形，用积分图求和，不必再做一次相关运算。
+        i0, i1 = np.clip(half - xs, 0, size), np.clip(w + half - xs, 0, size)
+        j0, j1 = np.clip(half - ys, 0, size), np.clip(h + half - ys, 0, size)
+
+        def inside(values):
+            whole = cv2.integral(values, sdepth=cv2.CV_64F)
+            rows = (whole[j1] - whole[j0]).astype(np.float32)
+            return rows[:, i1] - rows[:, i0]
+        n = np.maximum(inside(mask), 1.0)
+        mean = _disc_sum(image, mask)
+        return image, n, mean, _disc_sum(image * image, mask) - mean * mean / n, inside
+
+    def _partial(self, crop, f, angles, near, reach, count=1):
+        """圆伸出地图（或取整后放不下）的中心，只算地图内部分的相关系数。
+
+        沿地图四边分别看，每边返回最高的 count 处 [(分数, 位置, 方向)]；中心可在地图外。"""
+        level, mask = self.whole if f == self.scout else self.levels[f], self.masks[f]
+        (h, w), half = level.shape, mask.shape[0] // 2
+        past = half // 2 + 1  # 再往外，圆在地图内的部分不到 BORDER_SEEN
+        x0, y0, x1, y1 = -past, -past, w - 1 + past, h - 1 + past
+        if near is not None:
+            cx, cy, r = near[0] / f - 0.5, near[1] / f - 0.5, reach / f
+            x0, y0 = max(x0, int(np.floor(cx - r))), max(y0, int(np.floor(cy - r)))
+            x1, y1 = min(x1, ceil(cx + r)), min(y1, ceil(cy + r))
+        top, bottom, left, right = half, h - 1 - half, half, w - 1 - half
+        areas = ((x0, y0, x1, min(y1, top - 1)), (x0, max(y0, bottom + 1), x1, y1),
+                 (x0, max(y0, top), min(x1, left - 1), min(y1, bottom)),
+                 (max(x0, right + 1), max(y0, top), x1, min(y1, bottom)))
+        need, floor, peaks = BORDER_SEEN * float(mask.sum()), self.rules.texture_min ** 2 / 4, []
+        turned = None
+        for side, area in enumerate(areas):
+            left, top, right, bottom = area
+            if right < left or bottom < top:
+                continue
+            # 与画面无关的量只算一次：地图条带、圆在地图内的像素数、灰度和、离差平方和。
+            strip = self._strips.get((f, side)) if near is None else None
+            if strip is None:
+                strip = self._strip(level, mask, area)
+                seen = (strip[1] >= need) & (strip[3] > strip[1] * floor)
+                if near is None and seen.any():  # 地图边缘常有大片水面，只留有纹理的一段
+                    ys, xs = np.flatnonzero(seen.any(axis=1)), np.flatnonzero(seen.any(axis=0))
+                    area = int(left + xs[0]), int(top + ys[0]), int(left + xs[-1]), int(top + ys[-1])
+                    strip = self._strip(level, mask, area)
+                    seen = (strip[1] >= need) & (strip[3] > strip[1] * floor)
+                strip = *strip, seen, area[0], area[1]
+                if near is None:
+                    self._strips[f, side] = strip
+            image, n, mean, spread, inside, seen, left, top = strip
+            if not seen.any():
+                continue
+            if turned is None:
+                turned = [self._template(crop, f, angle) - 128.0 for angle in angles]
+            best, turn = np.full(n.shape, -1, np.float32), np.zeros(n.shape, np.float32)
+            for angle, t in zip(angles, turned):
+                part = t * mask
+                total = inside(part)
+                own = inside(part * t) - total * total / n
+                score = np.where(seen & (own > n * floor), (_disc_sum(image, part) - mean * total / n)
+                                 / np.sqrt(np.maximum(spread * own, 1e-6)), -1.0)
+                np.copyto(turn, angle, where=score > best)
+                np.maximum(best, score, out=best, casting='same_kind')
+            gap = max(2, ceil(self.rules.exclusion / f))
+            for _ in range(count):
+                _, value, _, (x, y) = cv2.minMaxLoc(best)
+                if value <= 0:
+                    break
+                peaks.append((value, ((x + left + 0.5) * f, (y + top + 0.5) * f), float(turn[y, x])))
+                best[max(0, y - gap):y + gap + 1, max(0, x - gap):x + gap + 1] = -1
+        return peaks
+
     def _at_edge(self, position):
         """圆形区域须完整落在地图内。真实位置在界外时，最高点会停在边界上，位置不可信。"""
         h, w = self.levels[self.fine].shape
@@ -359,6 +535,8 @@ class Matcher:
         reason = 'edge' if self._at_edge(position) else verdict(rules, score, runner_up, used, agree)
         if reason == 'ok' and near is not None and hypot(position[0] - near[0], position[1] - near[1]) > radius:
             reason = 'jump'
+        if reason == 'ok' and self._border_rival(crop, position, rotation, near, reach):
+            reason = 'ambiguous'
         if not spec.rotates:
             rotation = 0.0
         elif reason != 'ok' or self._rotation_gap(crop, position, rotation) < rules.angle_margin:

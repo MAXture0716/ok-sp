@@ -16,7 +16,7 @@ class CoffeeTest(unittest.TestCase):
         self.frame[337:352, 1446:1471] = 220
 
     def step(self, *keys):
-        order_x = {'fruit': 204, 'wine': 204, 'wood': 204,
+        order_x = {'paid': 960, 'fruit': 204, 'wine': 204, 'wood': 204,
                    'small': 304, 'medium': 304, 'large': 304,
                    'milk': 404, 'water': 404, 'vanilla': 404,
                    'nut': 404, 'sugar': 404, 'cream': 504}

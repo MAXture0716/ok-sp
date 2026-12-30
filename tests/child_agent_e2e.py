@@ -74,7 +74,7 @@ class Mouse:
 class Keyboard:
     @staticmethod
     def vks(key):
-        return {'shift': {16, 160}, 'esc': {27}, 'space': {32}}.get(key) or {ord(key.upper())}
+        return {'shift': {16, 160}, 'esc': {27}, 'space': {32}, 'f2': {113}}.get(key) or {ord(key.upper())}
 
     def press(self, key):
         desk.down |= self.vks(key)
@@ -103,7 +103,7 @@ try:
 except ImportError:
     stub('winreg')
 stub('pynput', mouse=SimpleNamespace(Controller=Mouse, Button=SimpleNamespace(**{k: k for k in Mouse.BUTTONS})),
-     keyboard=SimpleNamespace(Controller=Keyboard, Key={k: k for k in ('shift', 'esc', 'space')}))
+     keyboard=SimpleNamespace(Controller=Keyboard, Key={k: k for k in ('shift', 'esc', 'space', 'f2')}))
 
 STATE = tempfile.TemporaryDirectory()
 os.environ['OK_SP_CHILD_STATE_DIR'] = STATE.name
@@ -245,6 +245,11 @@ ACTIONS = {
     'training_scroll': ('scroll', [('wheel', -1)], lambda s: s.driver.training_scroll((1160, 672), nothing)),
     'swipe': ('swipe', CLICK, lambda s: s.driver.swipe(600, 460, 700, 460, 60)),
     'turn': ('move_relative', [('turn', -500)], lambda s: s.driver.view_turn(-500, nothing)),
+    'hotel_turn': ('move_relative', [('turn', -100)], lambda s: s.driver.hotel_turn_step(-50, nothing)),
+    'f2': ('key_down', [('press', 'f2'), ('release', 'f2')], lambda s: s.driver.send_key('f2', down_time=.06)),
+    'qte': ('key_down', [('press', 'f'), ('release', 'f')],
+            lambda s: s.driver.activity_keys(('f',), 2.2, nothing, lambda: True)),
+    'card': ('key_down', [('press', '1'), ('release', '1')], lambda s: s.driver.activity_keys(('1',), .06, nothing)),
 }
 
 
@@ -284,6 +289,41 @@ class RealAgentTests(unittest.TestCase):
                 with self.assertRaisesRegex(rt.InputNotSent, '不再发送输入'):
                     session.driver.click_client('activity_hand', (10, 10), nothing)
                 self.assertEqual(desk.log, log)
+
+    def test_faults_while_a_key_is_held_release_it_once_and_send_nothing_more(self):
+        """真实 agent 自己核对：宿主核验之后才变化的，由它拒绝。"""
+        faults = {
+            'f10': lambda: desk.down.add(0x79), 'manual': lambda: desk.down.add(69), 'manual f2': lambda: desk.down.add(113),
+            'focus': lambda: setattr(desk, 'front', OTHER), 'resized': lambda: setattr(desk, 'size', (1280, 720)),
+        }
+        turning = lambda s: s.driver.activity_keys(('w',), 3., nothing, lambda: s.driver.hotel_turn_step(300, nothing) and False)
+        holding = lambda s: s.driver.activity_keys(('f',), 2.2, nothing, lambda: False)
+        for name, fault in faults.items():
+            for key, act, cmd, number in (('w', turning, 'move_relative', 3), ('w', turning, 'ok_probe', 6),
+                                          ('f', holding, 'ok_probe', 5)):
+                with self.subTest(fault=name, key=key, cmd=cmd):
+                    session = self.session()
+                    real, seen, marks = session.agent.handle, [], []
+
+                    def handle(command, req, cmd=cmd, number=number, real=real, fault=fault, seen=seen, marks=marks):
+                        seen.append(command)
+                        if command == cmd and seen.count(cmd) == number:
+                            marks.append(len(desk.log))
+                            fault()
+                        return real(command, req)
+                    session.agent.handle = handle
+                    with self.assertRaises(RuntimeError):
+                        act(session)
+                    self.assertEqual(desk.log[marks[0]:], [('release', key)])
+                    self.assertEqual(desk.log.count(('press', key)), 1)
+                    self.assertNotIn(ord(key.upper()), desk.down)
+
+    def test_manual_f2_stops_and_is_not_released_for_the_player(self):
+        session = self.session()
+        desk.down.add(113)
+        with self.assertRaisesRegex(RuntimeError, '手动按键'):
+            session.driver.send_key('e')
+        self.assertEqual((desk.down, desk.log), ({113}, []))
 
     def test_lost_move_reply_sends_no_click(self):
         session = self.session()
@@ -362,7 +402,7 @@ class RealAgentTests(unittest.TestCase):
         self.assertEqual(desk.down, set())
 
     def test_refused_press_leaves_the_users_input_alone(self):
-        for name, vk in (('click', 1), ('swipe', 1), ('mouse_down', 1), ('attack', 1), ('keys', 87)):
+        for name, vk in (('click', 1), ('swipe', 1), ('mouse_down', 1), ('attack', 1), ('keys', 87), ('f2', 113), ('qte', 70), ('card', 49)):
             with self.subTest(name=name):
                 session = self.session()
                 cmd, _, act = ACTIONS[name]
@@ -517,7 +557,7 @@ class RealAgentTests(unittest.TestCase):
                 compare(session, fake, 'ok_probe', x=7, y=8)
             for cmd, kwargs in (('move', {'x': 600, 'y': 460}), ('mouse_down', {'key': 'left', 'x': -1, 'y': -1}),
                                 ('click', {'x': 500, 'y': 400, 'key': 'left', 'down_time': .01}),
-                                ('key_down', {'key': 'shift'}),
+                                ('key_down', {'key': 'shift'}), ('key_down', {'key': 'f2'}),
                                 ('scroll', {'x': 500, 'y': 400, 'amount': -1})):
                 with self.subTest(change=getattr(change, '__name__', ''), cmd=cmd):
                     session, fake = both(change)

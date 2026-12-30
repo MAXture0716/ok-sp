@@ -5,11 +5,11 @@ Page 是合成结算页：按钮画真实样式的像素，文字按坐标交给
 """
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from src.daily_flow.modules import vine_skip
+from src.daily_flow.modules import vine, vine_skip
 
 
 def draw_button(frame, x, light):
@@ -346,6 +346,89 @@ class MultiItemExitTest(unittest.TestCase):
         self.assertIsNone(Page(('3/2', 962, 601), SENTENCE, ('消耗:15', 1217, 932), **PAID).action())
 
 
+class ThreeButtonRepeatTests(unittest.TestCase):
+    def setUp(self):
+        from tests.test_vine_reward_shares import replay_win
+
+        self.page = replay_win()
+        self.task = SimpleNamespace(config={'领取次数': 0, '当前关为末关': True, '末关额外次数': 30,
+                                            '通关后进入下一关': False})
+
+    def result(self, point=(960, 988), *, repeat=True, skipped=False):
+        def hit(key, *box, threshold):
+            if key == 'again':
+                self.assertEqual((box, threshold), ((848, 948, 1090, 1025), .84))
+                return point
+
+        def text(frame, task, box):
+            return ''.join(self.page.read(frame, task, *box))
+
+        with patch.object(vine, '_text', new=text), patch.object(vine_skip, '_read', new=self.page.read):
+            return vine._result(self.page.base, self.task, hit, repeat=repeat, skipped=skipped)
+
+    def test_repeat_requires_verified_middle_button(self):
+        for point in ((960, 988), (900, 955), (1020, 1020)):
+            with self.subTest(point=point):
+                expected = dict(page='result', won=True, again=point, next=None, last=True, repeat=True)
+                self.assertEqual(self.result(point), expected)
+        for point in (None, (735, 989), (1216, 989), (899, 988), (1021, 988), (960, 954), (960, 1021)):
+            with self.subTest(point=point):
+                self.assertEqual(self.result(point), {'page': 'transition'})
+        self.assertEqual(self.result(skipped=True), {'page': 'transition'})
+
+    def test_advance_takes_priority_and_paid_exit_never_repeats(self):
+        self.task.config.update({'当前关为末关': False, '通关后进入下一关': True})
+        for repeat in (False, True):
+            state = self.result(repeat=repeat)
+            self.assertEqual((state['page'], state['click']), ('exit_win', (735, 989)))
+        self.task.config.update({'领取次数': 1, vine.PAID_ADVANCE_OPTION: True})
+        self.task.vine_paid_receipt = True
+        self.assertTrue(vine.continue_paid(self.task))
+        self.assertEqual(self.result(), {'page': 'transition'})
+
+    def campaign(self):
+        from tests.test_vine_reward_shares import Settlement
+
+        journal = SimpleNamespace(assert_clear=Mock(), has_pending=lambda: False, vine_shop_record_id=lambda: 'old',
+                                  archive_vine_shop_after_new_game=Mock(return_value=True))
+        script = ['hand', 'win_summary', self.page, 'blank', 'round', 'hand', 'win_summary', self.page]
+        return Settlement(journal, script, **{**self.task.config, '末关额外次数': 1})
+
+    def test_campaign_repeats_once_then_stops_without_claiming(self):
+        game = self.campaign().play()
+        self.assertEqual([key for key in game.keys if key != 'hand'],
+                         ['win_summary', 'result', 'round', 'win_summary'], game.result)
+        (x, y), = [point for key, point in game.points if key == 'activity_result']
+        self.assertTrue(900 <= x <= 1020 and 955 <= y <= 1020)
+        self.assertEqual([v for k, v in game.infos if k == '剩余重复次数'], [0])
+        game.journal.archive_vine_shop_after_new_game.assert_called_once_with('old')
+        self.assertEqual(game.claims, [])
+        self.assertIn('未领取', game.result)
+
+    def test_campaign_rechecks_repeat_limit_and_button_before_click(self):
+        from tests.test_vine_reward_shares import replay_win
+
+        for change, reason in (('limit', '设置已变更'), ('button', '结算按钮变化')):
+            with self.subTest(change=change):
+                game = self.campaign()
+                click = game.native.click_client
+
+                def before_click(key, point, guard):
+                    if key == 'activity_result':
+                        if change == 'limit':
+                            game.config['末关额外次数'] = 0
+                        else:
+                            game.hover = replay_win(labels=('跳过并退出', '领取奖励', '重新挑战'))
+                    click(key, point, guard)
+
+                game.native.click_client = before_click
+                game.play()
+                self.assertIn(reason, game.result)
+                self.assertNotIn('result', game.keys)
+                self.assertEqual(game.claims, [])
+                game.journal.archive_vine_shop_after_new_game.assert_not_called()
+
+
 class VineSkipTest(unittest.TestCase):
     def setUp(self):
         self.frame = np.zeros((1080,1920,3),dtype=np.uint8)
@@ -427,3 +510,37 @@ class VineSkipTest(unittest.TestCase):
     def test_missing_button_border_does_not_return_an_action(self):
         self.frame[959:1019,547:866] = 30
         self.assertIsNone(vine_skip.result_action(self.frame,self.task))
+
+    def test_split_victory_title_and_heading_still_match_while_prefix_and_loss_fail(self):
+        self.words[(880,175,1048,225)] = ('竞秘', '成功')
+        self.words[(883,371,1040,456)] = ('获得', '道具')
+        self.assertEqual(vine_skip.result_action(self.frame, self.task), 'skip')
+        self.words[(880,175,1048,225)] = ('竞秘', '胜利')
+        self.assertEqual(vine_skip.result_action(self.frame, self.task), 'skip')
+        self.words[(880,175,1048,225)] = ('竞秘', '失败')
+        self.assertIsNone(vine_skip.result_action(self.frame, self.task))
+        self.words[(880,175,1048,225)] = ('D', '竞秘', '成功')
+        self.assertIsNone(vine_skip.result_action(self.frame, self.task))
+
+    def test_whitespace_none_ocr_and_edge_boxes_do_not_block_exit_or_crash(self):
+        # 空白或 None 识别框不能被 _paid('') 误判为付费文案，也不能崩溃。
+        page = Page(*row('30'))
+        orig_ocr = page.ocr
+
+        def noisy_ocr(frame=None, **kw):
+            return [*orig_ocr(frame, **kw),
+                    SimpleNamespace(name='   ', x=700, y=500, width=20, height=20),
+                    SimpleNamespace(name=None, x=730, y=500, width=20, height=20),
+                    None]
+
+        with patch.object(vine_skip, '_read', new=page.read):
+            self.assertEqual(vine_skip.result_action(page.base, SimpleNamespace(ocr=noisy_ocr)), 'exit')
+        self.assertEqual(vine_skip._page_words(None, SimpleNamespace(ocr=orig_ocr)), ())
+        self.assertEqual(vine_skip._page_words(np.zeros((1080, 1920), np.uint8), SimpleNamespace(ocr=orig_ocr)), ())
+        self.assertEqual(vine_skip._page_words(page.base, SimpleNamespace(ocr=None)), ())
+        self.assertFalse(vine_skip._paid(''))
+        # 靠边文字扩框不能越界出 (0, 0, 1920, 1080)。
+        box = vine_skip._whole((10, 10, 40, 40), [('30', (2, 3, 25, 25))])
+        self.assertEqual(box, (0, 0, 40, 40))
+        edge = vine_skip._whole((1880, 1050, 1915, 1075), [('5', (1910, 1070, 1919, 1079))])
+        self.assertEqual(edge, (1880, 1050, 1920, 1080))

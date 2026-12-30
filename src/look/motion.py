@@ -67,7 +67,8 @@ class Clock:
 
     def _beat(self):
         if self.manual:  # 切到手动前启动的定时器可能还在走
-            self.timer.stop()
+            if self.timer:
+                self.timer.stop()
             return
         now = perf_counter()
         self.step(min(now - self.last, .05))

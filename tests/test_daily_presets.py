@@ -51,6 +51,81 @@ class PresetTests(TestCase):
         self.assertIn('邮件', summary)
         self.assertNotIn('private-', summary)
 
+    def test_old_plan_keeps_its_own_dungeon_and_saved_choices_round_trip(self):
+        from src.daily_flow import consumption_plan as cp
+        config = settings()
+        old = presets.capture(config)
+        self.assertIn('实战锻炼', presets.preview(old))
+        # 旧方案没选副本的，按新默认值打培养目标
+        empty = dict(old, options={**old['options'], 'target': presets.training_options.CHOOSE})
+        self.assertIn('按培养目标（仅当前危情等级）', presets.preview(empty))
+        config.update({cp.GOAL: False, cp.ONLY: False})
+        self.assertEqual([presets.changes(config, empty, order.KEYS)[key] for key in (cp.GOAL, cp.ONLY)], [True, True])
+        for goal, only in ((False, False), (False, True), (True, False), (True, True)):
+            config.update({cp.GOAL: goal, cp.ONLY: only, cp.RATE: cp.RATE_AUTO, '自动历练': True})
+            saved = presets.capture(config)
+            self.assertEqual('实战锻炼' in presets.preview(saved), not goal)
+            self.assertEqual('全部材料' in presets.preview(saved), goal and not only)
+            config.update(presets.changes(config, old, order.KEYS))
+            self.assertEqual((config[cp.GOAL], config[cp.ONLY]), (False, True))
+            config.update(presets.changes(config, saved, order.KEYS))
+            self.assertEqual((config[cp.GOAL], config[cp.ONLY], config[cp.RATE]), (goal, only, cp.RATE_AUTO))
+            self.assertIs(config[cp.ALLOW], False)
+        for key in ('goal', 'only'):
+            with self.assertRaises(ValueError):
+                presets.validate(dict(saved, options={**saved['options'], key: 1}))
+
+    def test_old_plan_after_the_upgrade_keeps_the_list_of_this_machine(self):
+        """升级时因为列过清单而没开培养目标的，再套用旧方案也不能打开。"""
+        from src.daily_flow import consumption_plan as cp
+        from src.tasks.DailyUnifiedTask import migrate_config
+        target = next(iter(cp.TRAIN_TARGETS))
+        lists = {cp.MODE_COUNT: {cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config(((target, 60),))},
+                 cp.MODE_ALL: {cp.TRAIN_ALL_PLAN_KEY: json.dumps([{'target': target}])}}
+        for mode in (cp.MODE_COUNT, cp.MODE_ALL):
+            for filled in (True, False):
+                with self.subTest(mode=mode, filled=filled):
+                    raw = {**settings(), '自动历练': True, cp.TRAIN_MODE_KEY: mode, cp.ALLOW: True,
+                           presets.training.TARGET: '日常筹备', '日常筹备': presets.training_options.CHOOSE,
+                           **(lists[mode] if filled else {})}
+                    config = {**raw, cp.GOAL: True, cp.ONLY: True}
+                    old = presets.capture(raw)
+                    self.assertNotIn('goal', old['options'])
+                    migrate_config(dict(raw), config)
+                    keep = filled or mode == cp.MODE_COUNT
+                    self.assertIs(config[cp.GOAL], not keep)
+                    text = presets.target_text(old, config)
+                    self.assertEqual(text, f'按本机的{mode}清单' if keep else '按培养目标（仅当前危情等级）')
+                    config.update(presets.changes(config, old, order.KEYS))
+                    self.assertEqual((config[cp.GOAL], config[cp.ONLY], config[cp.ALLOW]), (not keep, True, True))
+                    self.assertEqual(config[cp.TRAIN_MODE_KEY], mode)
+                    # 方案里明确存了开关的，照方案来
+                    for goal, only in ((True, False), (False, True)):
+                        new = dict(old, options={**old['options'], 'goal': goal, 'only': only})
+                        config.update(presets.changes(config, new, order.KEYS))
+                        self.assertEqual((config[cp.GOAL], config[cp.ONLY], config[cp.ALLOW]), (goal, only, True))
+                        self.assertEqual(presets.target_text(new, config).startswith('按培养目标（全部材料）'), goal)
+
+    def test_goal_and_topup_round_trip_without_granting_resource_use(self):
+        from src.daily_flow import consumption_plan as cp, roam_topup as top
+        config = settings()
+        config.update({**top.DEFAULTS, top.ENABLED_KEY: True, top.IDLE: True, top.ENERGY: True,
+                       cp.AUTO: True, cp.GOAL: True, cp.ONLY: True, cp.RATE_KEY: cp.RATE_AUTO})
+        saved = presets.capture(config)
+        self.assertEqual(saved['options']['rate'], 3)
+        config.update({cp.GOAL: False, cp.ONLY: False, top.ENABLED_KEY: False,
+                       top.ENERGY: False, top.IDLE: False, cp.RATE_KEY: cp.SINGLE})
+        config.update(presets.changes(config, saved, order.KEYS))
+        self.assertEqual((config[cp.GOAL], config[cp.ONLY], config[top.ENABLED_KEY]), (True, True, True))
+        self.assertEqual(config[cp.RATE_KEY], cp.RATE_AUTO)
+        self.assertFalse(config[top.ENERGY] or config[top.IDLE] or config[cp.ALLOW])
+        for name in ('goal', 'only', 'energy', 'idle'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                presets.validate(dict(saved, options={**saved['options'], name: 1}))
+        del saved['options']['idle']
+        with self.assertRaises(ValueError):
+            presets.validate(saved)
+
     def test_existing_config_without_presets_is_not_rewritten(self):
         config = settings()
         del config[order.KEY]

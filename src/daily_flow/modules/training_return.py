@@ -1,9 +1,9 @@
 """历练开战前的有界返回。只取消图钉提示或退出已确认的页面。"""
-from time import monotonic
+from src.daily_flow.reconnect import monotonic
 from src.resolution import supported_size
 
 from src.daily_flow.key_runtime import check_key_runtime
-from src.daily_flow.frame_gate import FrameGate
+from src.daily_flow.frame_gate import FrameGate, read_frame
 from src.daily_flow.modules import training_nav, training_run, training_targets
 from src.daily_flow.template_match import Feature, unique_hit
 
@@ -11,6 +11,14 @@ NEEDS = ('training_return_cancel', 'training_return_enemy', 'training_return_pre
 _END = {'menu', 'world'}
 _AFTER = {'pin': _END | {'map', 'list'}, 'map': _END | {'list'},
           'detail': _END | {'map', 'list'}, 'list': _END, 'menu': {'world'}}
+
+
+_PAGES = {'pin': '图钉提示', 'map': '地图', 'detail': '副本详情', 'list': '待办事项列表',
+          'menu': '主菜单', 'world': '大世界'}
+
+
+class ReturnStopped(RuntimeError):
+    pass
 
 
 def _title_score(frame, template):
@@ -84,6 +92,11 @@ def back(task, native, lease, gateway, target, *, keep_menu=False, home_only=Fal
     """settings：独立队列传入自己的设置核对（变化时抛出），代替按一键日常下拉框核对目标。"""
     gate = FrameGate()
     deadline = monotonic() + 8
+    last = '未认出页面'
+
+    def timeout():
+        return ReturnStopped(f'历练返回超时，最后确认：{last}')
+
     features = task.executor.feature_set
 
     def guard():
@@ -93,7 +106,7 @@ def back(task, native, lease, gateway, target, *, keep_menu=False, home_only=Fal
         gateway.journal.assert_clear()
         native.check()  # 包括 F10、窗口身份、前台及 WGC 目标检查
         if monotonic() >= deadline or gateway.expired():
-            raise RuntimeError('历练返回超时')
+            raise timeout()
         if settings is not None:
             settings()
         elif training_run.training_options.selected(task.config,daily=True) != target or not training_run.authorized(task):
@@ -104,7 +117,7 @@ def back(task, native, lease, gateway, target, *, keep_menu=False, home_only=Fal
 
     def sample():
         guard()
-        frame = gate.accept(task.next_frame(), task.executor, client_size=native.size)
+        frame = read_frame(gate, task, native, guard)
         if frame.shape[:2] != (1080, 1920):
             raise RuntimeError('历练返回时画面尺寸变化')
 
@@ -120,19 +133,28 @@ def back(task, native, lease, gateway, target, *, keep_menu=False, home_only=Fal
     previous = None
     for _ in range(48):
         current = sample()
-        if current and current == previous and current[0] in allowed:
+        stable = not gate.resumed and current and current == previous
+        if stable:
+            last = _PAGES[current[0]]
+        if stable and current[0] in allowed:
             page, point = current
             if page == 'world' or (page == 'menu' and keep_menu):
                 return page
-            if sample() != current:
-                return None
+            fresh = sample()
+            if gate.resumed:
+                previous = fresh
+                continue
+            if fresh != current:
+                raise ReturnStopped(f'历练返回前画面变化，最后确认：{last}，没有按键')
             if page == 'pin':
                 native.click_client('training_cancel', point, guard)
             else:
                 native.send_reward_esc(guard)
+            # 每次确认并操作后单独留 8 秒验下一页。最长为详情→地图→列表→菜单，最多 4 次 Esc。
+            deadline = monotonic() + 8
             allowed = _AFTER[page]  # 同一页面只发一次，未切页不补按。
             previous = None
         else:
             previous = current
         task.sleep(.12)
-    return None
+    raise timeout()

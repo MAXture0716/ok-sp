@@ -161,6 +161,7 @@ class FocusReclaimTests(unittest.TestCase):
         self.assertIsInstance(defaults, dict)
         self.assertIs(defaults.get('F10 快捷开关常驻战斗'), False)
         self.assertIs(defaults.get('失焦自动抢回焦点'), False)
+        self.assertIs(defaults.get('前台点击使用 PostMessage（实验）'), False)
 
     def test_held_key_releases_before_reclaim_and_two_second_wait(self):
         from src.daily_flow.key_runtime import hold_keys

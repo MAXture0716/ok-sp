@@ -4,6 +4,7 @@
 不另写识别。未配置队列（键缺失或空列表）时独立入口沿用原单目标流程。
 """
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from types import SimpleNamespace
 
 from src.daily_flow.modules import training_return, training_run
@@ -225,12 +226,17 @@ def _carried(sample, balance, receipt):
         return sample
     last = [None]
 
-    def checked(reward=False, *, leaving=False):
-        view = sample(reward, leaving=leaving)
+    # execute 按原取帧函数签名判断是否能优先识别结算页，旧取帧函数不收 prefer_result。
+    @wraps(sample)
+    def checked(reward=False, **options):
+        view = sample(reward, **options)
         if (not reward and not any(r.entered for r in receipt.rounds) and view.page in _PRE_ENTRY
-                and training_run._same_view(last[0], view) and view.energy != balance):
-            raise TrainingSkip(f'精力读数 {view.energy if view.energy is not None else "未读到"} '
-                               f'与上次核验后推算的 {balance} 不符（期间另有消耗或恢复），未继续')
+                and training_run._same_view(last[0], view)):
+            if view.energy_cap != receipt.energy_cap:
+                raise TrainingSkip('精力上限前后不一致，已停止历练')
+            if view.energy != balance:
+                raise TrainingSkip(f'精力读数 {view.energy if view.energy is not None else "未读到"} '
+                                   f'与上次核验后推算的 {balance} 不符（期间另有消耗或恢复），未继续')
         last[0] = view
         return view
     return checked
@@ -261,6 +267,7 @@ def run_queue(task, native, lease, journal, plan, report, *, prepare):
 
     gateway = SimpleNamespace(journal=journal, expired=lambda: False)  # 返回自带 8 秒上限
     previous = None  # 上一项已完成时的 ItemResult；跳过或未执行时为 None
+    cap = None
     balance = None   # 最近一场核验后的预计余额（入场前余额减本场费用）；跳过不改变
     skipped = None   # 刚确认不能直达并已安全返回的 (目标, 原因)；只给紧邻的同目标项沿用
     for index, entry in enumerate(report.items):
@@ -291,6 +298,7 @@ def run_queue(task, native, lease, journal, plan, report, *, prepare):
         session = training_run.open_session(task, native, lease, target=item.target,
                                             settings=settings, navigable=True)
         entry.status = 'stopped'
+        entry.receipt.energy_cap = cap
         # 同一副本接续由 run_rounds 的 expected_energy 在入口核对；换副本（含跳过之后）在列表或入场前核对。
         sample = session.sample if same else _carried(session.sample, balance, entry.receipt)
         try:
@@ -303,7 +311,7 @@ def run_queue(task, native, lease, journal, plan, report, *, prepare):
                     raise TrainingSkip(str(error)) from error
             message = training_run.run_rounds(
                 current, task, native, lease, journal, sample, session.guard, target=item.target,
-                receipt=entry.receipt, direct_only=True, turn_probe=session.turn_probe,
+                receipt=entry.receipt, direct_only=True, prepare=prepare, turn_probe=session.turn_probe,
                 measure_turn=session.measure_turn, expected_energy=expected)
         except TrainingSkip as error:
             entered = any(r.entered or r.submitted for r in entry.receipt.rounds)
@@ -340,7 +348,8 @@ def run_queue(task, native, lease, journal, plan, report, *, prepare):
         if _done(entry, journal):
             entry.status = 'done'
             previous = entry
-            balance = entry.receipt.rounds[-1].energy_before - base.cost
+            last = entry.receipt.rounds[-1]
+            balance, cap = last.energy_before - base.cost, last.energy_cap
             continue
         entry.note = str(message).splitlines()[-1] if message else '未确认本项结算'
         report.stop = f'第 {index+1} 项未打满：{entry.note}'

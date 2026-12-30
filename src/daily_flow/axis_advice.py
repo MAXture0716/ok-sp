@@ -3,7 +3,7 @@
 按游戏内的技能说明和玩家公开的打法归纳，秒数是玩家实测，会随版本变。拿来当起点，再照自己的练度改。"""
 from dataclasses import dataclass, replace
 
-from src.daily_flow.axis import EMPTY, KINDS, AxisError, make, parse
+from src.daily_flow.axis import EMPTY, KINDS, AxisError, make, official, parse
 from src.daily_flow.char_catalog import resolve_character
 
 ORDER = {'support': 0, 'healer': 1, 'breaker': 2, 'striker': 3}  # 加增益的先上，输出最后上、待得最久
@@ -19,27 +19,27 @@ class Use:
 
 
 USES = {
-    '灰姑娘': Use('技能?, 普攻 2.5秒, 绝技?, 技能?, 普攻 4秒, 长按普攻 1秒, 普攻 4.5秒, 技能?, 普攻 2秒',
+    '灰姑娘': Use('技能?, 普攻 2.5秒, 绝技?, 技能?, 普攻 4秒, 蓄力 1秒, 普攻 4.5秒, 技能?, 普攻 2秒',
                stay=('ultimate', 11, '绝技后的爆发约 12 秒'), once=('skill', 'ultimate')),
-    '汀思黎': Use('长按普攻 1.2秒, 技能?, 普攻 5秒, 绝技?', stay=('skill', 4.5, '技能后开枪约 5 秒'), once=('skill',)),
-    '馨西亚二世': Use('绝技?, 长按普攻 1秒, 技能?', quick=True, once=('skill',)),
+    '汀思黎': Use('蓄力 1.2秒, 技能?, 普攻 5秒, 绝技?', stay=('skill', 4.5, '技能后开枪约 5 秒'), once=('skill',)),
+    '馨西亚二世': Use('绝技?, 蓄力 1秒, 技能?', quick=True, once=('skill',)),
     '库拉蒂': Use('绝技?, 技能?', quick=True),
     '考狄莱': Use('绝技?, 技能?', quick=True, once=('skill',)),
-    '侦探': Use('绝技?, 技能?, 等待 1秒, 技能?, 等待 1秒, 技能?, 普攻 3秒, 长按技能? 1秒, 普攻 1秒', once=('skill',)),
-    '法索': Use('长按技能? 1.8秒, 等待 0.4秒, 绝技?', hold=True, once=('skill',)),
-    '阿芙': Use('技能?, 普攻 4.5秒, 长按普攻 1秒, 绝技?, 长按普攻 1秒', stay=('skill', 4.4, '技能后的架枪约 4.4 秒')),
+    '侦探': Use('绝技?, 技能?, 等待 1秒, 技能?, 等待 1秒, 技能?, 普攻 3秒, 技能长按? 1秒, 普攻 1秒', once=('skill',)),
+    '法索': Use('技能长按? 1.8秒, 等待 0.4秒, 绝技?', hold=True, once=('skill',)),
+    '阿芙': Use('技能?, 普攻 4.5秒, 蓄力 1秒, 绝技?, 蓄力 1秒', stay=('skill', 4.4, '技能后的架枪约 4.4 秒')),
     '格林': Use('绝技?, 技能?, 等待 1秒, 技能?, 等待 1.4秒', once=('skill',)),
-    '劳伦': Use('技能?, 绝技?, 普攻 2.5秒, 技能?, 长按技能? 1秒, 普攻 2秒'),
+    '劳伦': Use('技能?, 绝技?, 普攻 2.5秒, 技能?, 技能长按? 1秒, 普攻 2秒'),
     '尔阁': Use('绝技?, 普攻 1.5秒, 技能?, 等待 1.3秒', once=('skill',)),
-    '边沁': Use('绝技?, 技能?, 等待 1秒, 技能?, 长按普攻 2.5秒', once=('skill',)),
-    '咯噔队长': Use('技能?, 长按普攻 1秒, 绝技?'),
-    '蓝舌': Use('绝技?, 普攻 2.5秒, 长按技能? 1秒', hold=True, once=('skill',)),
-    '梭闪': Use('技能?, 长按技能? 1秒, 绝技?, 长按普攻 0.5秒'),
-    '菲斯': Use('绝技?, 普攻 1.5秒, 技能?, 长按普攻 1.2秒, 等待 1秒', once=('skill',)),
-    '古科': Use('绝技?, 长按普攻 1秒, 长按技能? 1秒', hold=True),
+    '边沁': Use('绝技?, 技能?, 等待 1秒, 技能?, 蓄力 2.5秒', once=('skill',)),
+    '咯噔队长': Use('技能?, 蓄力 1秒, 绝技?'),
+    '蓝舌': Use('绝技?, 普攻 2.5秒, 技能长按? 1秒', hold=True, once=('skill',)),
+    '梭闪': Use('技能?, 技能长按? 1秒, 绝技?, 蓄力 0.5秒'),
+    '菲斯': Use('绝技?, 普攻 1.5秒, 技能?, 蓄力 1.2秒, 等待 1秒', once=('skill',)),
+    '古科': Use('绝技?, 蓄力 1秒, 技能长按? 1秒', hold=True),
     '雷可司': Use('技能?, 等待 1秒, 技能?, 等待 1秒, 技能?, 等待 1秒, 绝技?, 技能?, 等待 1秒, 技能?, 普攻 3秒', once=('skill',)),
-    '红蔷薇': Use('绝技?, 普攻 2.5秒, 技能?, 长按普攻 1秒, 等待 1秒'),
-    '摩戈': Use('技能?, 长按普攻 0.7秒, 绝技?', once=('ultimate',)),
+    '红蔷薇': Use('绝技?, 普攻 2.5秒, 技能?, 蓄力 1秒, 等待 1秒'),
+    '摩戈': Use('技能?, 蓄力 0.7秒, 绝技?', once=('ultimate',)),
 }
 OTHER = Use('绝技?, 技能?, 普攻 2秒')  # 名录里还没有的新角色
 
@@ -50,7 +50,7 @@ SAMPLE = """名称: 灰姑娘队（示例）
 +馨西亚二世 绝技?, 技能
 +汀思黎 技能, 普攻 5秒, 绝技?
 [循环]
-灰姑娘 技能?, 普攻 2.5秒, 绝技?, 技能?, 普攻 4秒, 长按普攻 1秒, 普攻 4.5秒, 技能?, 普攻 2秒
+灰姑娘 技能?, 普攻 2.5秒, 绝技?, 技能?, 普攻 4秒, 蓄力 1秒, 普攻 4.5秒, 技能?, 普攻 2秒
 库拉蒂 绝技?, 技能?
 +馨西亚二世 绝技?, 技能?
 +汀思黎 技能?, 普攻 5秒, 绝技?
@@ -67,7 +67,7 @@ def suggest(team):
         raise AxisError(['还没选队伍'])
     lines, joined = [], False
     for slot in slots:
-        use = USES.get(team[slot-1], OTHER)
+        use = USES.get(official(team[slot-1]), OTHER)
         lines.append(f'{"+"*joined}{slot} {use.line}')
         joined = use.quick
     loop = parse('\n'.join([f'队伍: {", ".join(team)}', '[循环]', *lines]), draft=True).loop
@@ -86,7 +86,7 @@ def tips(axis):
     for steps in (axis.opening, axis.loop):
         stays, name = [], None  # 按每次上场分段：(谁, 这次上场的步骤)
         for step in steps:
-            if step.kind == 'switch':
+            if step.switches:
                 name = axis.team[step.slot-1] if 0 < step.slot <= len(axis.team) else None
                 stays.append((name, []))
             elif stays:
@@ -97,7 +97,7 @@ def tips(axis):
             if use is None:
                 continue
             if use.hold and 'skill' in kinds:
-                say(f'{name}的技能要按住才有用，把「技能」换成「长按技能」')
+                say(f'{name}的技能要按住才有用，把「技能」换成「技能长按」')
             if name == '库拉蒂' and ('skill', 'ultimate') in zip(kinds, kinds[1:]):
                 say('库拉蒂要先绝技后技能，反过来技能会被吞掉')
             if name == '灰姑娘' and kinds.count('ultimate') > 1:

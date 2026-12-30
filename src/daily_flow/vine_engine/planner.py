@@ -3,7 +3,6 @@
 """Balance round survival, unused plays and growth with paired simulated draws."""
 from collections import Counter
 import random
-from functools import lru_cache
 
 from . import advise
 from . import strategy
@@ -50,7 +49,7 @@ def plan(cards, st, need, stats, tol=TOL):
     if '苦修' in owned or '辐射' in owned:          # 苦修 pays for unused discards; 辐射 is outside the rollout model
         return reference()
     pool = mc.unseen(cards, st)
-    if len(pool) < 5 * (plays + disc - 1):
+    if strategy.available(pool, st) < 5 * (plays + disc - 1):
         return reference()
     ref = reference()
     actions = [ref]
@@ -66,18 +65,7 @@ def plan(cards, st, need, stats, tol=TOL):
     grow = {'双射之冠', '饱和集'} & owned
     rng = random.Random('|'.join(cards) + f'/{need}/{disc}/{plays}/thrift')
 
-    @lru_cache(None)
-    def state(last, pairs, fives):
-        ks = [dict(k) for k in st['knowers']]
-        for k in ks:
-            if k['name'] in ('双射之冠', '饱和集'):
-                k['red'] = k.get('red', 0) + (8 * pairs if k['name'] == '双射之冠' else 4 * fives)
-        return dict(st, knowers=ks, last_play=last)
-
-    @lru_cache(16384)
-    def score(combo, last, d, pairs, fives):
-        res = advise.evaluate(combo, state(last, pairs, fives), discards=d)
-        return res['分数'], tuple(res['计分牌']), mc.gain(res)
+    score = mc.scorer(st)
 
     def rollout(action, deck):
         kind, idx, b0 = action

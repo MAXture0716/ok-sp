@@ -42,15 +42,17 @@ class Roads(unittest.TestCase):
             city = Block(distance)
             with self.subTest(travel=travel, distance=distance), self.visit(city, travel) as run:
                 arrived = run.approach(12)
+                self.assertEqual(arrived, 0)
+                self.assertLess(dist(city.positions[-1], (0, distance)), 6)
                 if travel and distance == 160:
-                    self.assertEqual(arrived, 0)
                     self.assertLess(city.now, 85)
                     self.assertGreater(max(x for x, y in city.positions), 80)
                     self.assertIn('照走过的路去'+self.name, self.notes)
                 else:
-                    self.assertIsNone(arrived)
+                    self.assertGreater(max(abs(x) for x, _ in city.positions), 80)
                     self.assertNotIn('照走过的路去'+self.name, self.notes)
-            self.assertFalse(self.file.exists())
+            # 没传送不记路，起点不同另记一条，原路没被替换。
+            self.assertEqual([road['start'] for road in routes._load(self.file)], [172] if travel else [])
 
     def test_only_a_completed_transfer_can_start_a_route(self):
         self.learn(80, 20)
@@ -197,6 +199,17 @@ class Roads(unittest.TestCase):
             self.assertEqual(self.file.exists(), travel)
         self.assertEqual(self.notes.count('记住了这条路'), 1)
         self.assertEqual(self.notes.count('照走过的路去'+self.name), 1)
+
+    def test_keep_the_turn_two_metres_from_a_pillar(self):
+        self.learn(16, 10)
+        route = self.route(16)
+        for x, y in [(0, 4), (0, 7), (0, 8), (2, 8), (2, 12), (0, 16)]:
+            route.locate((x, y, 0), None)
+        route.remember(11, 12, [(0, 8)])
+        path = self.route(16).path
+        self.assertNotIn([0, 7], path)
+        self.assertNotIn([0, 8], path)
+        self.assertIn([2, 8], path)
 
     def test_start_after_turn_and_ignore_an_unrelated_marker(self):
         with patch.object(routes, 'ROADS', self.roads):

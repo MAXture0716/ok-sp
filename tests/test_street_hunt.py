@@ -15,12 +15,14 @@ from unittest.mock import patch
 
 try:
     import numpy as np
-    from src.daily_flow import stop_outcome
+    from src.daily_flow import page_run, stop_outcome
     from src.daily_flow.failure import Kind
+    from src.daily_flow.idle_balance import Balance
     from src.daily_flow.journal import ActionJournal
     from src.daily_flow.modules import (bounty, bounty_ui as ui, marker_walk, pc_ui, people, street_aim, street_hunt as hunt,
                                         street_map, street_ui)
     from src.daily_flow import turn_rate
+    from src.daily_flow.camera_turn import check_run
     from src.daily_flow.modules.marker_vision import PATROL
     from src.daily_flow.modules.reward_ui import HOME, MENU
     from src.daily_flow.modules.street_ui import SPOTS
@@ -76,6 +78,12 @@ class ReadingTests(unittest.TestCase):
                 self.words = [(word, 1794, 911), ('翻越', 1794, 870)]
                 self.assertEqual(street_ui.can_climb(frame, self.task), expected)
 
+    def test_dismount_prompt_on_ground_and_in_the_air(self):
+        for y, text, expected in ((869, '下马', True), (911, '下马', True), (953, '下马', False),
+                                  (869, '上马', False), (911, '翻越', False)):
+            self.words = [(text, 1800, y)]
+            self.assertEqual(street_ui.mounted(self.frame, self.task), expected)
+
     def test_pages_on_the_way_and_where_to_click(self):
         self.assertIsNone(self.page())
         self.assertEqual(self.page(('城中动向', 180, 60)), street_ui.CITY)
@@ -86,6 +94,12 @@ class ReadingTests(unittest.TestCase):
             self.assertEqual(street_ui.onward(self.frame, self.task, here), point)
         self.words = []
         self.assertIsNone(street_ui.onward(self.frame, self.task, MENU))
+
+    def test_affairs_title_can_be_read_even_when_dimmed(self):
+        for light, ready in ((212, True), (106, False)):
+            self.frame[50:70, 360:400] = light
+            self.assertEqual(self.page(('城中动向', 180, 60), ('万能事务', 380, 60)), street_ui.AFFAIRS)
+            self.assertEqual(street_ui.affairs_ready(self.frame, self.task), ready)
 
     def test_the_map_must_be_seen_before_it_is_touched(self):
         spot, area, percent = SPOTS[0], ('福荣区', 162, 50), ('探索度30.25%', 216, 90)
@@ -105,11 +119,16 @@ class ReadingTests(unittest.TestCase):
                                  [shown is None, shown is spot, False])
 
     def test_spare_trips_are_read_only_from_their_own_line(self):
-        for text, left in (('262/300', 262), ('300/300+', 300), ('5/300', 5), ('262', None), ('1262/300', None), ('66/240', None)):
+        for text, left in (('262/300', (262, 300)), ('300/300+', (300, 300)), ('117/350十', (117, 350)), ('117/35O', None), ('5/300', (5, 300)),
+                           ('262', None), ('1262/300', None), ('66/240', (66, 240)), ('117/350', (117, 350))):
             self.words = [(text, 1650, 60)]
             self.assertEqual(street_ui.balance(self.frame, self.task), left)
             self.words = [(text, 1788, 60)]
             self.assertEqual(street_ui.balance(self.frame, self.task, street_ui.PURSE_AREA), left)
+
+        for extra in ('1', '117/300', '117/35O'):
+            self.words = [('117/350', 1788, 60), (extra, 1750, 60)]
+            self.assertIsNone(street_ui.balance(self.frame, self.task, street_ui.PURSE_AREA))
 
     def test_the_panel_names_one_of_sixteen_spots(self):
         self.assertEqual(len({(spot.kind, spot.area) for spot in SPOTS}), 16)
@@ -128,6 +147,45 @@ class ReadingTests(unittest.TestCase):
                        {1: ('领取奖励', 777, 776)}, {2: ('领取奖励', 1164, 500)}):
             self.words = [word for i, old in enumerate(window) if (word := change.get(i, old))]
             self.assertIsNone(street_ui.offer(self.frame, self.task), self.words)
+
+    def test_offer_binds_price_to_claim_button_and_ignores_reward_item_counts(self):
+        base = [('可消耗空闲行程领取对应的奖励，是否确认领取？', 960, 420), ('放弃领取', 777, 776), ('领取奖励', 1164, 776)]
+        # 奖励物品预览带的 x5 / x10 / x20000 不干扰按钮旁的有效标价。
+        for preview, price_word, expected in (
+            (('x5', 972, 612), ('x20', 1041, 776), 20),
+            (('x20000', 972, 612), ('×10', 1041, 776), 10),
+            (('x10', 972, 612), ('ｘ２０', 1041, 776), 20),
+            (('x5', 972, 612), ('X20', 1041, 776), 20),
+            (('x5', 972, 612), ('X10', 1041, 776), 10),
+        ):
+            self.words = [*base, price_word, preview]
+            self.assertEqual(street_ui.offer(self.frame, self.task), (expected, (1164, 776)), (preview, price_word))
+        self.words = [*base, ('X20', 1041, 776)]
+        self.assertEqual(street_ui.give_up(self.frame, self.task), (777, 776))
+        # 合并框「x20领取奖励」合法，但「x40领取奖励」或同时出现其他标价（含 ASCII 大写 X40）一律拒绝。
+        self.words = [base[0], base[1], ('x20领取奖励', 1100, 776), ('x5', 972, 612)]
+        self.assertEqual(street_ui.offer(self.frame, self.task), (20, (1100, 776)))
+        # 消费红线：按钮标价漏读时，绝不拿物品数量（y=612/650）或左侧按钮旁的 x10/x20 顶替，防止超额扣费！
+        for bad in (
+            [*base, ('x20', 972, 612)],
+            [*base, ('x20', 1041, 650)],
+            [*base, ('x10', 680, 776)],
+            [*base, ('x10', 945, 776)],
+            [*base, ('x10', 1010, 776), ('x20', 1050, 776)],
+            [*base, ('x40', 1041, 776), ('x20', 972, 612)],
+            [*base, ('X40', 1041, 776), ('x20', 972, 612)],
+            [*base, ('x200', 1041, 776)],
+            [*base, ('x0', 1041, 776)],
+            [*base, ('x020', 1041, 776)],
+            [base[0], base[1], ('x40领取奖励', 1100, 776)],
+            [base[0], base[1], ('X40领取奖励', 1100, 776)],
+            [base[0], base[1], ('x20领取奖励', 1100, 776), ('x40', 1041, 776)],
+            [base[0], base[1], ('x20领取奖励', 1100, 776), ('X40', 1041, 776)],
+            [base[0], base[1], ('x20领取奖励', 1100, 650), ('x40', 1041, 776)],
+            [base[0], base[1], ('领取奖励', 1131, 776), ('x10', 945, 776)],
+        ):
+            self.words = bad
+            self.assertIsNone(street_ui.offer(self.frame, self.task), bad)
 
     def test_the_receipt_must_show_the_full_amount(self):
         for name, amount, paid in (('古董币', 'x20000', True), ('古董币', '×20,000', True), ('古董币', 'x10000', False),
@@ -173,10 +231,12 @@ class Street:
         self.centre = self.panel = None
         self.shift = 0., 0.
         self.held, self.legs = None, False      # 按着什么；按着右键时是不是同时按着 W
+        self.strafe = 0                     # 斜走只改变脚下的方向，镜头不动
         self.raised = self.locked_at = 0.
         self.torn = None                    # 对着人时转开了一大下，什么时候松开他
         self.outed = set()                  # 已经亮出职业的普通人，再对上马上又亮
         self.locked = self.freed = self.caught = None
+        self.cap = 300
         self.trips, self.visited, self.log = 262, [], []
         self.lag, self.flicker, self.luck = .1, 0., Random(1)   # 认一张画面多久；多大比例的画面认不出外圈
         self.swings = 0
@@ -184,6 +244,7 @@ class Street:
         self.pinned = False                 # 地图拖不动
         self.fights = self.rounds = 1
         self.beaten = False
+        self.slow = .6                      # 按 F 后过多久才弹出领奖窗口
         self.price, self.odd, self.silent, self.unpaid = 20, False, False, False    # 领奖要花多少；窗口和预想不一样；没显示到账；没扣
         self.told = -9.                     # 什么时候显示的到账，两秒就没了
         self.near_already = False           # 人比思维图钉离巡逻点近，游戏会再问一次
@@ -258,12 +319,14 @@ class Street:
             if self.page == 'stance' and self.now-self.exposed > 8:
                 self.page = 'world'
             if self.page == 'world':
-                self.go(({'w': SPEED, 's': -SPEED}.get(self.held, 0)+CREEP*(self.legs and not self.locked))*dt)
+                speed = SPEED if self.strafe else {'w': SPEED, 's': -SPEED}.get(self.held, 0)
+                self.go((speed+CREEP*(self.legs and not self.locked))*dt)
                 self.observe()
 
     def go(self, far):
         """往前走一步；碰到墙就贴着墙滑，人也挡路。"""
-        x, y = self.x+sin(radians(self.yaw))*far, self.y-cos(radians(self.yaw))*far
+        angle = radians(self.yaw+self.strafe)
+        x, y = self.x+sin(angle)*far, self.y-cos(angle)*far
         for x, y in ((x, y), (x, self.y), (self.x, y)):
             if (not any(left < x < right and top < y < bottom for left, top, right, bottom in self.walls)
                     and not any(hypot(one.x-x, one.y-y) < min(.7, hypot(one.x-self.x, one.y-self.y)) for one in self.people+self.crowd)):
@@ -445,6 +508,11 @@ class Street:
         self.log.append('esc')
         self.page, self.panel = {'world': 'menu', 'map': 'affairs', 'affairs': 'city', 'city': 'menu'}.get(self.page, 'world'), None
 
+    def run(self, keys, seconds, guard, release_when):
+        check_run(keys, seconds, release_when)
+        assert keys in (('w', 'a'), ('w', 'd'))
+        self.keys(keys, seconds, guard, release_when)
+
     def keys(self, keys, seconds, guard, release_when=None):
         if keys == ('space',):
             assert self.held == 'w' and self.page == 'world' and seconds == .07
@@ -458,12 +526,16 @@ class Street:
             self.log.append('f')
             return self.take()
         self.held, end = keys[0], self.now+seconds
+        if keys[-1] in ('a', 'd'):
+            angle = 45 if self.held == 'w' else 90
+            self.strafe = angle if keys[-1] == 'd' else -angle
         try:
             while self.now < end and not (release_when and release_when()):
                 guard()
                 self.pass_time(.02)
         finally:
             self.held = None
+            self.strafe = 0
         self.go(self.slide if keys == ('w',) else 0)
 
     def near(self, goal):
@@ -475,7 +547,8 @@ class Street:
         if found in self.things:
             self.gold.remove(found)
         elif found:
-            self.due = self.now+.6, 'odd' if self.odd else 'offer'
+            self.due = self.now+self.slow, 'odd' if self.odd else 'offer'
+            self.page = 'odd' if self.slow > 1 else self.page   # 等窗口时大世界的界面先收起来
 
     def hold(self, controller, buttons, seconds, guard, release_when=None):
         assert self.page in ('world', 'stance')
@@ -612,7 +685,7 @@ class Street:
             (people, dict(find=find, load=lambda: None)),
             (street_aim, dict(moved=moved, clues=lambda frame: frame.clues, cleared=lambda frame: frame.card)),
             (pc_ui, dict(read_pc=lambda frame, *_: NS(page={'world': HOME, 'menu': MENU}.get(frame.page)))),
-            (bounty, dict(monotonic=clock)),
+            (bounty, dict(monotonic=clock)), (page_run, dict(monotonic=clock)),
             (bounty.street_vision, dict(watching=lambda frame: frame.watch)),
             (marker_walk, dict(find_marker=find_marker, Stillness=Stillness)),
             (street_map, dict(read=lambda frame: None)),
@@ -621,9 +694,11 @@ class Street:
                         can_expose=lambda frame: frame.ready, targeted=lambda frame: frame.marked)),
             (hunt.combat, dict(run_combat=self.combat, _controller=lambda native, guard: None)),
             (hunt.fight_icon, dict(visible=lambda frame: frame.page == 'fight')),
-            (street_ui, dict(page=lambda frame, task: pages.get(frame.page), onward=lambda frame, task, here: (1000, 500),
+            (street_ui, dict(mounted=lambda frame, task: False,
+                             page=lambda frame, task: pages.get(frame.page), onward=lambda frame, task, here: (1000, 500),
                              ready=lambda frame, task, shown: frame.page == 'map' and self.panel == shown and self.now >= self.hazy,
-                             balance=lambda frame, task, area=None: self.trips if frame.page == ('offer' if area else 'city') else None,
+                             affairs_ready=lambda frame, task: frame.page == 'affairs' and self.now >= self.hazy,
+                             balance=lambda frame, task, area=None: Balance(self.trips, self.cap) if frame.page == ('offer' if area else 'city') else None,
                              spot=lambda frame, task: self.panel if frame.page == 'map' else None,
                              tracked=lambda frame, task: self.panel == self.tracked if frame.page == 'map' and self.panel else None,
                              kind=lambda frame, task: frame.kind, loot=lambda frame, task: frame.loot,
@@ -633,6 +708,9 @@ class Street:
             (ui, dict(confirm=shown('asked', (1131, 640)), nearer=shown('nearer', ((788, 642), (1130, 645))),
                       outcome=shown('beaten', (ui.BEATEN, (960, 985))), remaining=shown('fight', 1),
                       button=lambda frame, task, name: (1491, 989) if frame.page == 'map' and self.panel and name == ui.GOTO else None)))
+
+
+HINT = '。如果打过希尔伯特旅馆，返回登录界面再进来试试'
 
 
 def end(reason, walked, seen, caught, claimed=0, chosen=16, skipped=''):
@@ -664,7 +742,7 @@ def stage(street):
             for name, stub in names.items():
                 patches.enter_context(patch.object(owner, name, stub))
         street.native = NS(size=SIZE, point=None, click_client=street.click, swipe=street.drag, send_reward_esc=street.esc,
-                           activity_keys=street.keys, hotel_turn_step=street.steer, hotel_steer=street.steer, view_turn=street.turn,
+                           run=street.run, activity_keys=street.keys, hotel_turn_step=street.steer, hotel_steer=street.steer, view_turn=street.turn,
                            _check_binding=lambda: None)
         yield street.native
 
@@ -705,7 +783,11 @@ class FlowTests(Records):
 
     def test_an_empty_city_is_walked_once_around(self):
         street = Street(tracked=SPOTS[5])
-        self.assertEqual(self.play(street), end('选的巡逻点走完一圈了', 16, 0, 0))
+        text = self.play(street)
+        self.assertEqual(text, end('选的巡逻点走完一圈了', 16, 0, 0)+HINT)
+        result = stop_outcome.hunt_result('自动刷狼人', text, self.info, stop_outcome.Run())
+        self.assertEqual(result.kind, Kind.FINISHED)
+        self.assertIn(HINT, result.brief())
         self.assertEqual(street.visited, list(SPOTS[5:]+SPOTS[:5]))
         self.assertLess(street.now, 45*60)
 
@@ -920,6 +1002,58 @@ class FlowTests(Records):
                 self.assertIsNotNone(run.approach(SPOTS[0].reach))
                 self.assertEqual(ready.call_count, walks)
 
+    def test_get_off_before_walking_and_after_a_late_jump(self):
+        street = Street()
+        street.x, street.y = street.tracked.x, street.tracked.y+60
+        riding, events = True, []
+
+        def keys(keys, seconds, guard, release_when=None):
+            nonlocal riding
+            if keys == ('v',):
+                self.assertEqual((street.held, seconds, release_when), (None, .06, None))
+                guard()
+                self.assertTrue(riding)
+                events.append('下马')
+                riding = False
+                return
+            self.assertFalse(riding)
+            if keys == ('space',):
+                self.assertGreater(street.now, 3)
+                events.append('跳')
+                riding = True
+                street.walls.clear()
+            street.keys(keys, seconds, guard, release_when)
+
+        x, y = street.x, street.y       # 四面有墙，只能跳出去
+        street.walls = [(x-6, y-21, x+6, y-20), (x-6, y-20, x-4, y+4), (x+4, y-20, x+6, y+4), (x-6, y+3, x+6, y+4)]
+        with stage(street) as native, patch.object(street_ui, 'mounted', lambda *_: riding):
+            native.activity_keys = keys
+            self.assertEqual(self.hunter(street, native).approach(12), 0)
+        self.assertEqual(events, ['下马', '跳', '下马'])
+        self.assertIsNone(street.held)
+
+    def test_get_off_stops_if_both_presses_fail(self):
+        street = Street()
+        pressed = []
+        with stage(street) as native, patch.object(street_ui, 'mounted', lambda *_: True):
+            native.activity_keys = lambda keys, seconds, guard: pressed.append((keys, seconds))
+            with self.assertRaisesRegex(RuntimeError, '骑着马下不来，已停下'):
+                self.hunter(street, native).approach(12)
+        self.assertEqual(set(pressed), {(('v',), .06)})
+        self.assertIn(len(pressed), range(5, 10))       # 约十二秒，每一秒半按一次
+
+    def test_get_off_does_not_press_again_on_an_unknown_page(self):
+        street = Street()
+        pressed = []
+        def press(keys, seconds, guard):
+            pressed.append(keys)
+            street.page = 'menu'
+        with stage(street) as native, patch.object(street_ui, 'mounted', lambda *_: True):
+            native.activity_keys = press
+            with self.assertRaisesRegex(RuntimeError, '骑着马下不来，已停下'):
+                self.hunter(street, native).approach(12)
+        self.assertEqual(pressed, [('v',)])
+
     def test_a_moved_mouse_is_noticed_and_made_good(self):
         """玩家动过鼠标，下一次转会转过头：看得出真的转了多少，大转补回来；再下一次转之前先让游戏恢复、重新量。"""
         for degrees in (5, -12, 20, 25, 26, -80, 180):
@@ -1007,8 +1141,18 @@ class FlowTests(Records):
 
     def test_only_the_chosen_spots_are_visited(self):
         street = Street(tracked=SPOTS[5])
-        self.assertEqual(self.play(street, **{hunt.WHERE: [str(SPOTS[2]), str(SPOTS[9])]}), end('选的巡逻点走完一圈了', 2, 0, 0, chosen=2))
+        self.assertEqual(self.play(street, **{hunt.WHERE: [str(SPOTS[2]), str(SPOTS[9])]}), end('选的巡逻点走完一圈了', 2, 0, 0, chosen=2)+HINT)
         self.assertEqual(street.visited, [SPOTS[9], SPOTS[2]])
+
+    def test_no_login_hint_for_one_visit_or_someone_seen_but_not_caught(self):
+        chosen = {hunt.WHERE: list(map(str, SPOTS[:2]))}
+        street = Street()
+        street.deaf = {SPOTS[1]}
+        self.assertNotIn('返回登录界面', self.play(street, **chosen))
+        street = Street(wolf(SPOTS[0], hidden=True))
+        text = self.play(street, **chosen)
+        self.assertIn('走到 2 个，看到 1 个可疑的人，抓到 0 个', text)
+        self.assertNotIn('返回登录界面', text)
 
     def test_settings_that_make_no_sense_fall_back_to_the_defaults(self):
         for config in ({}, {hunt.LIMIT: None, hunt.CLAIMS: '3', hunt.WHERE: None}, {hunt.LIMIT: True, hunt.WHERE: ['海边的狼人']}):
@@ -1139,8 +1283,14 @@ class FlowTests(Records):
                 run.alarmed = lambda frame: street.now > 9
                 run.approach(78)
             self.assertEqual(len(jumps), 2)
-            self.assertLess(jumps[0], 3)
-            self.assertEqual(reads, jumps[:1])
+            self.assertEqual(len(reads), 1)
+            self.assertLess(reads[0], 3)
+            if hint:
+                self.assertEqual(reads, jumps[:1])
+            else:
+                # 没有翻越提示，左右都试过、后退也走不动，才照原来的办法跳。
+                self.assertGreaterEqual(jumps[0]-reads[0], 1.1)
+                self.assertLess(jumps[0]-reads[0], 2)
             self.assertTrue(blocked)
             self.assertIsNone(street.held)
 
@@ -1222,12 +1372,12 @@ class FlowTests(Records):
                 self.assertEqual(street.log.count('space'), count)
                 self.assertIsNone(street.held)
 
-    def test_the_minimap_route_jumps_before_walking_around(self):
+    def test_the_minimap_route_jumps_before_walking_around_with_a_climb_prompt(self):
         spot = SPOTS[0]
         street = Street(tracked=spot)
         street.x, street.y = spot.x, spot.y-90
         street.walls = [(spot.x-6, spot.y-60, spot.x+6, spot.y-50)]
-        with stage(street) as native:
+        with stage(street) as native, patch.object(street_ui, 'can_climb', lambda *_: True):
             run = self.hunter(street, native)
             notes = []
             run.task.log_info = notes.append
@@ -1407,7 +1557,7 @@ class FlowTests(Records):
         street = Street()
         street.deaf = {SPOTS[1], SPOTS[4]}
         skipped = f'。{SPOTS[1]}在地图上点不开、{SPOTS[4]}在地图上点不开'
-        self.assertEqual(self.play(street), end('选的巡逻点走完一圈了', 14, 0, 0, skipped=skipped))
+        self.assertEqual(self.play(street), end('选的巡逻点走完一圈了', 14, 0, 0)+HINT+skipped)
         self.assertEqual(street.visited, [spot for spot in SPOTS if spot not in street.deaf])
 
     def test_a_map_that_closes_by_itself_gets_no_click(self):
@@ -1482,6 +1632,77 @@ class FlowTests(Records):
             self.play(street)
         self.assertEqual(street.log, [])
 
+    def test_open_map_recovers_missing_panel_once_and_bounds_loops(self):
+        from src.daily_flow.failure import known_cause
+        # 1. 刚落在地图页但右侧没有选中巡逻点：按一次 Esc 退回万能事务再重进，恢复选中。
+        street = Street(tracked=SPOTS[0], page='map')
+        street.panel = None
+        with stage(street) as native:
+            self.assertEqual(self.hunter(street, native).open_map(), SPOTS[0])
+        self.assertEqual(street.log, ['esc', 'next'])
+
+        # 2. 重进后仍然没有选中巡逻点：有界停止并抛已登记原因。
+        street = Street(tracked=SPOTS[0], page='map')
+        street.panel = None
+        street.on_next = lambda _: setattr(street, 'page', 'map')
+        with stage(street) as native, self.assertRaisesRegex(RuntimeError, '高危人员地图上没有选中的巡逻点') as caught:
+            self.hunter(street, native).open_map()
+        self.assertEqual(known_cause(str(caught.exception)).kind, Kind.UNRECOGNIZED)
+        self.assertEqual(street.log, ['esc', 'next'])
+
+        # 3. 菜单与城中动向来回抖动：有界停止并抛已登记原因，不死循环。
+        street = Street(page='menu')
+        street.on_next = lambda _: setattr(street, 'page', 'city' if street.page == 'menu' else 'menu')
+        with stage(street) as native, self.assertRaisesRegex(RuntimeError, '没有打开高危人员地图') as caught:
+            self.hunter(street, native).open_map()
+        self.assertEqual(known_cause(str(caught.exception)).kind, Kind.TIMEOUT)
+        self.assertEqual(len(street.log), 6)
+
+        # 4. open_city 从地图/万能事务按 Esc 退回城中动向，不报 KeyError 也不死循环。
+        street = Street(page='map')
+        with stage(street) as native:
+            self.hunter(street, native).open_city()
+        self.assertEqual((street.page, street.log), ('city', ['esc', 'esc']))
+
+    def test_open_map_never_sends_esc_if_page_changes_or_dims_during_wait(self):
+        for case, setup in (
+            ('unknown', lambda s: setattr(s, 'due', (1.0, 'unknown'))),
+            ('world', lambda s: setattr(s, 'due', (1.0, 'world'))),
+            ('menu', lambda s: setattr(s, 'due', (1.0, 'menu'))),
+            ('dimmed', lambda s: setattr(s, 'hazy', 999.0)),
+        ):
+            with self.subTest(case=case):
+                street = Street(tracked=SPOTS[0], page='map')
+                street.panel = None
+                setup(street)
+                with stage(street) as native, self.assertRaisesRegex(RuntimeError, '高危人员地图上没有选中的巡逻点'):
+                    self.hunter(street, native).open_map()
+                self.assertEqual(street.log, [])
+
+        # 首次 Esc 发出后若地图变暗/被遮挡，重试门禁收紧，绝不再补按第二次 Esc。
+        street = Street(tracked=SPOTS[0], page='map')
+        street.panel = None
+        street.esc = lambda guard: (street.log.append('esc'), setattr(street, 'hazy', 999.0))
+        with stage(street) as native, self.assertRaisesRegex(RuntimeError, '高危人员地图上没有选中的巡逻点'):
+            self.hunter(street, native).open_map()
+        self.assertEqual(street.log, ['esc'])
+
+    def test_open_city_requires_a_lit_page_before_first_escape_and_retry(self):
+        for start in ('map', 'affairs'):
+            for after_first in (False, True):
+                with self.subTest(page=start, after_first=after_first):
+                    street = Street(page=start)
+                    if after_first:
+                        def obscure(guard):
+                            street.log.append('esc')
+                            street.hazy = 999.
+                        street.esc = obscure
+                    else:
+                        street.hazy = 999.
+                    with stage(street) as native, self.assertRaisesRegex(RuntimeError, '没有打开高危人员地图'):
+                        self.hunter(street, native).open_city()
+                    self.assertEqual(street.log, ['esc'] if after_first else [])
+
     def test_a_fight_that_is_not_over_goes_on(self):
         street = Street(wolf(SPOTS[0]))
         street.fights = street.rounds = 3
@@ -1530,6 +1751,14 @@ class FlowTests(Records):
         self.assertEqual(street.visited, [])
         self.assertEqual(self.play(Street(wolf(SPOTS[0])), **{hunt.LIMIT: 1}), end('已抓到设定的个数', 1, 1, 1))
 
+    def test_a_window_that_opens_late_is_still_claimed_without_another_press(self):
+        for slow in (7., 11.):
+            street = Street(wolf(SPOTS[0]))
+            street.slow = slow
+            with self.subTest(slow):
+                self.assertEqual(self.play(street, **{hunt.CLAIMS: 1}), end('已领到设定的次数', 1, 1, 1, 1))
+                self.assertEqual((street.log.count('f'), street.log.count('claim'), street.trips), (1, 1, 242))
+
     def test_a_window_that_looks_different_is_left_alone(self):
         street = Street(wolf(SPOTS[0]))
         street.odd = True
@@ -1571,6 +1800,28 @@ class FlowTests(Records):
             self.play(street, **{hunt.CLAIMS: 1})
         self.assertEqual(street.log.count('claim'), 1)
 
+    def test_cap_is_checked_again_before_click_and_after_payment(self):
+        for when in ('before', 'unchanged', 'after'):
+            with self.subTest(when):
+                street = Street(wolf(SPOTS[0]))
+                street.trips, street.cap, street.silent = 117, 350, True
+                if when == 'before':
+                    street.sudden = dict(cap=300)
+                    with self.assertRaisesRegex(RuntimeError, '窗口变了'):
+                        self.play(street, **{hunt.CLAIMS: 1})
+                    self.assertNotIn('claim', street.log)
+                elif when == 'after':
+                    def claim(point):
+                        Street.on_claim(street, point)
+                        street.cap = 300
+                    street.on_claim = claim
+                    with self.assertRaisesRegex(RuntimeError, '结果不明'):
+                        self.play(street, **{hunt.CLAIMS: 1})
+                    self.assertTrue(self.journal.for_module('street').has_pending())
+                else:
+                    self.play(street, **{hunt.CLAIMS: 1})
+                    self.assertEqual((street.trips, street.log.count('claim')), (97, 1))
+
     def test_a_receipt_that_was_missed_is_replaced_by_the_balance(self):
         street = Street(wolf(SPOTS[0]))
         street.silent = True
@@ -1605,8 +1856,10 @@ class TaskTests(Records):
             self.checked = []
             with (patch.object(CombatTask, 'ActionJournal', lambda: self.journal),
                   patch.object(entry, 'PlayerInput', lambda: nullcontext(street)),
-                  patch.object(entry.battle_mode, 'available', lambda: True),
-                  patch.object(entry.battle_mode, 'ensure_simple', lambda *args: self.checked.append(street.page))):
+                  patch.object(entry.minimap_lock.battle_mode, 'available', lambda: True),
+                  patch.object(entry.minimap_lock, 'rotating', lambda frame: False),
+                  patch.object(entry.minimap_lock.battle_mode, 'ensure_simple',
+                               lambda *args, **kwargs: self.checked.append(street.page))):
                 try:
                     task.run()
                 except RuntimeError as error:

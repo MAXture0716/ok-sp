@@ -1,6 +1,7 @@
 """按识别画面确定点击范围与节奏。不取帧、不发输入，不代替驱动的窗口和悬停核验。"""
 from typing import NamedTuple
 
+from src.daily_flow.menu import TODO_AREAS
 from src.resolution import BASE, scale_point
 
 
@@ -14,12 +15,16 @@ _REWARD_AREAS = {
     'achievement_entry': (1420, 398, 1514, 510),
     'training_tab': (547, 200, 775, 276),
     'settings_menu': (1519, 281, 1600, 359),
-    'settings_settings': (1194, 31, 1256, 96),
+    'settings_settings': (544, 51, 1237, 76),  # Q 和 E 之间的页签中心
     'settings_classic': (1544, 510, 1715, 587),
     'settings_fold': (1544, 510, 1715, 587),
+    'settings_open_simple': (1544, 510, 1715, 587),
+    'settings_pick_classic': (1550, 607, 1715, 662),
+    'settings_close_classic': (1793, 15, 1896, 111),
     'settings_pick_simple': (1550, 680, 1715, 737),
+    'settings_fixed': (1790, 181, 1860, 255),
+    'settings_pick_view': (1544, 270, 1715, 340),
     'settings_simple': (1793, 15, 1896, 111),
-    'roam_entry': (501, 445, 619, 515),
     'roam_tab': (279, 201, 484, 277),
     'roam_claim': (1470, 342, 1601, 781),
     'footprint_claim': (291, 308, 365, 722),
@@ -28,9 +33,11 @@ _REWARD_AREAS = {
     'pass_track_tab': (760, 25, 836, 102),
     'pass_track_claim': (1314, 950, 1498, 1025),
     'pass_tasks_claim': (1314, 950, 1498, 1025),
+    'pass_reward_confirm': (1040, 960, 1215, 995),  # 只在「确认」内侧，左边 942 以内是购买按钮
 }
 # 成就总览只在右半屏和左下区域查找领取按钮。
-_MULTI_AREAS = {'achievement_claim': ((960, 0, 1920, 1080), (0, 540, 960, 1080))}
+_MULTI_AREAS = {'roam_entry': TODO_AREAS,
+                'achievement_claim': ((960, 0, 1920, 1080), (0, 540, 960, 1080))}
 # 这些动作的位置由调用方用当帧目标确认，只在这里限制到整幅识别画面。
 _FULL_FRAME = frozenset({'events_entry', 'sign_entry', 'calendar_entry', 'mail_entry',
                          'signin_claim', 'mail_claim', 'reward_close_overlay', 'calendar_claim', 'mail_all'})
@@ -41,6 +48,11 @@ def check_point(point):
     if not (0 <= x < BASE[0] and 0 <= y < BASE[1]):
         raise RuntimeError('目标超出客户区')
     return x, y
+
+
+def fixed_area(action):
+    """动作是否只能落在一块固定的小范围里。"""
+    return action in _REWARD_AREAS
 
 
 def check_reward(action, point, *, full_frame_as_area=False):
@@ -69,14 +81,21 @@ def to_client(point, size):
     return x, y
 
 
+# 非同步后台模式只对这些入口额外通知应用状态。
+ENTRY_ACTIONS = frozenset(('activity_city', 'activity_hub', 'activity_coffee', 'activity_travel', 'activity_list'))
+
+
 class Timing(NamedTuple):
     hover: float = .09
     hold: float = .06
     retry: float = .35  # 仅限悬停偏移后的重新落位，不能用于重发点击。
+    app_settle: float = 0
 
 
-def timing(action, y, *, fast_ui=False):
+def timing(action, y, *, fast_ui=False, background=False, sync_cursor=False, protect_mouse=False, window_pos=False):
     """按识别坐标判断手牌行。只有普通桌面为剧情和地图缩短等待。"""
+    if background and (window_pos or sync_cursor or action in ENTRY_ACTIONS):
+        return Timing(hover=.10, hold=.04 if window_pos or (sync_cursor and protect_mouse) else .096, app_settle=.18)
     if fast_ui and action.startswith(('story_', 'map_')):
         return Timing(.02, .04, .1)
     if action == 'activity_hand' and y in (780, 938, 965):

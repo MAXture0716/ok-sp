@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from dataclasses import replace
 import importlib.util
 from pathlib import Path
@@ -28,8 +29,9 @@ class Exiting(Exception):
     pass
 
 
-def load_task():
+def _load_task_module():
     import src
+    from src import tasks
 
     class Base:
         def __init__(self):
@@ -47,15 +49,29 @@ def load_task():
     ok.og = SimpleNamespace(my_app=SimpleNamespace(ready=SimpleNamespace(emit=Mock())))
     errors.FinishedException, errors.TaskDisabledException = Exiting, Stopped
     kit.icon = lambda name: name
-    with patch.dict(sys.modules, {'ok': ok, 'ok.ui.qt.kit': kit, 'ok.task.exceptions': errors}):
+    stubs = {'ok': ok, 'ok.ui.qt.kit': kit, 'ok.task.exceptions': errors}
+    with ExitStack() as cleanup:
+        # 只还原替身涉及的键。整表回滚会留下陈旧的父包属性，产生两份 SharedBudget 类。
+        for key in (*stubs, 'src.tasks.BaseSPTask'):
+            if key in sys.modules:
+                cleanup.callback(sys.modules.__setitem__, key, sys.modules[key])
+            else:
+                cleanup.callback(sys.modules.pop, key, None)
+        cleanup.enter_context(patch.object(tasks, 'BaseSPTask', None, create=True))
+        sys.modules.update(stubs)
         sys.modules.pop('src.tasks.BaseSPTask', None)
         file = Path(src.__file__).parent / 'tasks' / 'DailyUnifiedTask.py'
         spec = importlib.util.spec_from_file_location('test_daily_unified_entry', file)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+    return module, ok.og.my_app.ready.emit
+
+
+def load_task():
+    module, emit = _load_task_module()
     obj = module.DailyUnifiedTask()
     obj.config = dict(obj.default_config)
-    return obj, ok.og.my_app.ready.emit
+    return obj, emit
 
 
 class FakeWindow:
@@ -104,7 +120,8 @@ class FakeExecutor:
 class FakeEstateRun:
     last_income_status_only = None
 
-    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *, income_status_only=False):
+    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *, income_status_only=False, cooldown_only=False):
+        FakeEstateRun.last_cooldown_only = cooldown_only
         FakeEstateRun.last_income_status_only = income_status_only
         self.finished = False
         self.home = False
@@ -115,7 +132,7 @@ class FakeEstateRun:
         self.skipped_cooldown = False
         self.step = 0
 
-    def tick(self, view, now):
+    def tick(self, view, now, *, real_now=None):
         if self.step == 0:
             self.step = 1
             self.pending = INCOME
@@ -272,6 +289,7 @@ class DailyUnifiedEstateTests(unittest.TestCase):
         self.assertEqual(driver.sent, [INCOME])
         self.assertEqual(driver.confirmations, [INCOME])
         self.assertIs(FakeEstateRun.last_income_status_only, True)
+        self.assertIs(FakeEstateRun.last_cooldown_only, True)
         observation = emit.call_args.args[1]
         self.assertEqual(len(observation.items), 1)
         self.assertEqual(observation.items[0].name, '城市地产')
@@ -504,6 +522,199 @@ class DailyUnifiedEstateTests(unittest.TestCase):
         )
         self.assertEqual(res.status, ModuleStatus.UNCERTAIN)
         self.assertNotIn('入页确认最后拒绝', res.note)
+
+    def test_bonus_fresh_read_allows_natural_amount_growth_and_rejects_anomalies(self):
+        boxes_with_bonus = income_boxes() + [SimpleNamespace(name=BONUS, center=lambda: (120, 400))]
+        bonus_ready = View('城市地产', (10339, 394), (211, 8), (44160, 801894), True, None,
+                           (20000, 10000), 6, False, True)
+        bonus_fresh_ok = replace(bonus_ready, amount=(10346, 394))
+        bonus_paid = replace(bonus_fresh_ok, amount=(10352, 394), balance=(64160, 811894),
+                             milestone=(50000, 30000), milestone_ready=False)
+        income_zero = replace(bonus_paid, amount=(0, 0), available=False, cooldown=299)
+        income_zero2 = replace(income_zero, cooldown=298)
+
+        def run_with_step(seq, step=1.8):
+            now = [100.0]
+            clock = lambda: now[0]
+            views = iter(seq)
+
+            def read():
+                now[0] += step
+                return next(views), boxes_with_bonus, []
+
+            driver = FakeDriver()
+            with patch('src.daily_flow.estate_runner.monotonic', clock), \
+                    patch('src.daily_flow.reconnect.wall_time', clock):
+                cycle, _ = shared_cycle(
+                    read,
+                    EstateRun(clock(), stop_uncertain=True, income_status_only=True),
+                    driver, live=True, allowed_actions=ESTATE_ALLOWED_ACTIONS | {BONUS},
+                )
+            return cycle, driver
+
+        # 1) 可领态领取里程碑：点击前复读收益自然涨 7 点应放行，随后继续领完普通收益
+        seq = [
+            View(HOME), View(HOME), View(HOME),
+            View(MENU), View(MENU), View(MENU),
+            View(CITY), View(CITY), View(CITY),
+            bonus_ready, bonus_ready, bonus_fresh_ok,
+            bonus_paid, bonus_paid, bonus_paid,
+            income_zero, income_zero2, replace(income_zero2, cooldown=296),
+            View(CITY), View(CITY), View(CITY),
+            View(MENU), View(MENU), View(MENU),
+            View(HOME), View(HOME),
+        ]
+        cycle, driver = run_with_step(seq)
+        self.assertEqual(cycle.error, '')
+        self.assertTrue(cycle.home)
+        self.assertEqual(driver.sent, [ESC, CITY, '地产', BONUS, INCOME, ESC, ESC, ESC])
+        self.assertEqual(driver.confirmations, [BONUS, INCOME])
+
+        # 2) 冷却中领取里程碑：冷却递减且收益自然增长也放行
+        cool_bonus = replace(bonus_ready, amount=(214, 12), available=False, cooldown=240)
+        cool_fresh = replace(cool_bonus, amount=(221, 12), cooldown=239)
+        cool_paid = replace(cool_fresh, amount=(228, 12), balance=(64160, 811894),
+                            milestone=(50000, 30000), milestone_ready=False, cooldown=238)
+        cool_paid2 = replace(cool_paid, amount=(235, 12), cooldown=237)
+        seq_cd = [
+            View(HOME), View(HOME), View(HOME),
+            View(MENU), View(MENU), View(MENU),
+            View(CITY), View(CITY), View(CITY),
+            cool_bonus, cool_bonus, cool_fresh,
+            cool_paid, cool_paid2, replace(cool_paid2, amount=(242, 12), cooldown=236),
+            View(CITY), View(CITY), View(CITY),
+            View(MENU), View(MENU), View(MENU),
+            View(HOME), View(HOME),
+        ]
+        cycle_cd, driver_cd = run_with_step(seq_cd)
+        self.assertEqual(cycle_cd.error, '')
+        self.assertTrue(cycle_cd.home)
+        self.assertEqual(driver_cd.sent, [ESC, CITY, '地产', BONUS, ESC, ESC, ESC])
+
+        # 3) 异常变化（余额变动、收益回退、超速率跳涨、里程碑失亮）均阻止点击
+        for label, bad_fresh in (
+            ('余额变化', replace(bonus_ready, balance=(44161, 801894))),
+            ('收益回退', replace(bonus_ready, amount=(10330, 394))),
+            ('超速率跳涨', replace(bonus_ready, amount=(10900, 394))),
+            ('里程碑状态变化', replace(bonus_ready, milestone_ready=False)),
+        ):
+            with self.subTest(label=label):
+                seq_bad = [
+                    View(HOME), View(HOME), View(HOME),
+                    View(MENU), View(MENU), View(MENU),
+                    View(CITY), View(CITY), View(CITY),
+                    bonus_ready, bonus_ready, bad_fresh,
+                ]
+                cycle_bad, driver_bad = run_with_step(seq_bad)
+                self.assertEqual(driver_bad.sent, [ESC, CITY, '地产'])
+                self.assertIn('点击前页面或目标变化', cycle_bad.error)
+
+    def test_live_income_without_stage_completes_and_still_rejects_stage_conflict(self):
+        from src.daily_flow.modules.estate import income_effect
+        no_stage = View('城市地产', (33, 0), (1, 0), (90, 40), True, None, (None, None), None, False, False)
+        paid = replace(no_stage, amount=(0, 0), balance=(123, 40), available=False, cooldown=299)
+        seq = [
+            View(HOME), View(HOME), View(HOME),
+            View(MENU), View(MENU), View(MENU),
+            View(CITY), View(CITY), View(CITY),
+            no_stage, no_stage, no_stage,
+            paid, replace(paid, cooldown=298), replace(paid, cooldown=297),
+            View(CITY), View(CITY), View(CITY),
+            View(MENU), View(MENU), View(MENU),
+            View(HOME), View(HOME),
+        ]
+        driver = FakeDriver()
+        cycle, _ = shared_cycle(
+            seq,
+            EstateRun(monotonic(), stop_uncertain=True, income_status_only=True, cooldown_only=True),
+            driver, live=True, allowed_actions=ESTATE_ALLOWED_ACTIONS,
+        )
+        self.assertEqual(cycle.error, '')
+        self.assertTrue(cycle.home)
+        self.assertEqual(driver.sent, [ESC, CITY, '地产', INCOME, ESC, ESC, ESC])
+        self.assertEqual(driver.confirmations, [INCOME])
+
+        # 点击前复读出现阶段冲突（1 -> 2）仍必须阻止点击
+        staged = replace(no_stage, stage=1)
+        seq_conflict = [
+            View(HOME), View(HOME), View(HOME),
+            View(MENU), View(MENU), View(MENU),
+            View(CITY), View(CITY), View(CITY),
+            staged, staged, replace(staged, stage=2),
+        ]
+        driver2 = FakeDriver()
+        cycle2, _ = shared_cycle(
+            seq_conflict,
+            EstateRun(monotonic(), stop_uncertain=True, income_status_only=True, cooldown_only=True),
+            driver2, live=True, allowed_actions=ESTATE_ALLOWED_ACTIONS,
+        )
+        self.assertEqual(driver2.sent, [ESC, CITY, '地产'])
+        self.assertIn('点击前地产状态已变化', cycle2.error)
+
+        # income_effect 在 view.stage=None 时不崩溃、输出可读中文，且不会被 can_review 误自动归档
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        journal = ActionJournal(tmp / 'daily.json', tmp / 'estate.txt')
+        with patch('src.daily_flow.free_claim.account', return_value='0' * 24):
+            effect = income_effect(SimpleNamespace(), journal, object(), no_stage)
+        self.assertIn('地产阶段 未知，收益 33/0', effect)
+        scope = journal.for_module('estate')
+        scope.begin(ActionPlan('estate', 'income', '城市地产', INCOME, effect))
+        self.assertFalse(EstateModule().can_review(journal, journal.orchestration_locks()['estate']))
+
+    def test_pre_click_stage_backfills_baseline_and_rejects_post_click_conflict(self):
+        no_stage = View('城市地产', (33, 0), (1, 0), (90, 40), True, None, (None, None), None, False, False)
+        pre_click_s1 = replace(no_stage, stage=1)
+        post_s2 = replace(no_stage, amount=(0, 0), balance=(123, 40), available=False, cooldown=299, stage=2)
+
+        def run_seq(frames):
+            now = [100.0]
+            clock = lambda: now[0]
+            views = iter(frames)
+
+            def read():
+                now[0] += 0.5
+                return next(views), income_boxes(), []
+
+            driver = FakeDriver()
+            flow = EstateRun(clock(), stop_uncertain=True, income_status_only=True, cooldown_only=True)
+            with patch('src.daily_flow.estate_runner.monotonic', clock), \
+                    patch('src.daily_flow.reconnect.wall_time', clock):
+                cycle, _ = shared_cycle(read, flow, driver, live=True, allowed_actions=ESTATE_ALLOWED_ACTIONS)
+            return cycle, driver, flow
+
+        # 1) 两帧 stage=None -> 点击前复读 stage=1 -> 领后两帧 stage=2：必须补入基线 stage=1 并拒绝确认
+        conflict_seq = [
+            View(HOME), View(HOME), View(HOME),
+            View(MENU), View(MENU), View(MENU),
+            View(CITY), View(CITY), View(CITY),
+            no_stage, no_stage, pre_click_s1,
+            *(replace(post_s2, cooldown=299 - i) for i in range(25)),
+        ]
+        cycle, driver, flow = run_seq(conflict_seq)
+        self.assertEqual(flow.before, pre_click_s1)
+        self.assertEqual(driver.sent, [ESC, CITY, '地产', INCOME])
+        self.assertEqual(driver.confirmations, [])
+        self.assertEqual(cycle.pending, INCOME)
+        self.assertFalse(cycle.home)
+
+        # 2) 两帧 stage=None -> 点击前复读 stage=1 -> 领后两帧 stage=1：正常确认并保留基线其余字段
+        post_s1 = replace(post_s2, stage=1)
+        ok_seq = [
+            View(HOME), View(HOME), View(HOME),
+            View(MENU), View(MENU), View(MENU),
+            View(CITY), View(CITY), View(CITY),
+            no_stage, no_stage, pre_click_s1,
+            post_s1, replace(post_s1, cooldown=298), replace(post_s1, cooldown=297),
+            View(CITY), View(CITY), View(CITY),
+            View(MENU), View(MENU), View(MENU),
+            View(HOME), View(HOME),
+        ]
+        cycle_ok, driver_ok, flow_ok = run_seq(ok_seq)
+        self.assertEqual(flow_ok.before, pre_click_s1)
+        self.assertEqual(cycle_ok.error, '')
+        self.assertIsNone(cycle_ok.pending)
+        self.assertTrue(cycle_ok.home)
+        self.assertEqual(driver_ok.confirmations, [INCOME])
 
 
 if __name__ == '__main__':

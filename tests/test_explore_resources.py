@@ -1137,5 +1137,266 @@ class PortableResourceLifecycleTests(unittest.TestCase):
         self.assertTrue(tr4.is_current(fix4, 1.45))
 
 
+class ResourceSplitBoundaryTests(unittest.TestCase):
+    """验证 resources.py 拆分后的门面兼容性、共享校验器等价性、无多余私有再导出与冷启动隔离。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+
+    def test_facade_public_api_tools_compat_and_zero_unused_private_reexports(self):
+        from src.daily_flow.modules.exploration import (
+            resource_compat,
+            resource_export,
+            resource_schema,
+            resources,
+        )
+
+        expected_public = {
+            'COORD_SYSTEM_MAP_PX',
+            'DEFAULT_COORD_VERSION',
+            'GROUND_FLOOR',
+            'INDEX_NAME',
+            'MANIFEST_NAME',
+            'MAX_MANIFEST_BYTES',
+            'MAX_MAP_PIXELS',
+            'MAX_TILE_PNG_BYTES',
+            'MAX_TILES',
+            'PACKS_DIR',
+            'RESOURCE_MANIFEST_VERSION',
+            'RESOURCE_REF_FIELDS',
+            'SUPPORTED_MANIFEST_VERSIONS',
+            'CompatibilityReport',
+            'LoadedMapResource',
+            'MapResourceManager',
+            'MapResourceManifest',
+            'RegionSpec',
+            'ResourceError',
+            'ResourceReference',
+            'ResourceStatus',
+            'TileEntry',
+            'check_resource_compatibility',
+            'check_route_compatibility',
+            'export_pack_from_dev_pack',
+            'load_manifest',
+            'load_resource_ground',
+            'verify_reference_points',
+            'verify_resource_dir',
+            'write_synthetic_resource_pack',
+        }
+        self.assertEqual(set(resources.__all__), expected_public)
+        for name in expected_public:
+            self.assertTrue(hasattr(resources, name), f'门面缺少公共符号 {name}')
+
+        # 确认门面符号直接指向拆分模块中的同一定义对象
+        self.assertIs(resources.ResourceError, resource_schema.ResourceError)
+        self.assertIs(resources.MapResourceManifest, resource_schema.MapResourceManifest)
+        self.assertIs(resources.verify_resource_dir, resource_schema.verify_resource_dir)
+        self.assertIs(resources.CompatibilityReport, resource_compat.CompatibilityReport)
+        self.assertIs(resources.check_route_compatibility, resource_compat.check_route_compatibility)
+        self.assertIs(resources.write_synthetic_resource_pack, resource_export.write_synthetic_resource_pack)
+        self.assertIs(resources.export_pack_from_dev_pack, resource_export.export_pack_from_dev_pack)
+
+        # tools/map_resource.py 兼容：_unique_keys 及公共入口保持可用
+        self.assertIs(cli.res, resources)
+        self.assertTrue(callable(resources._unique_keys))
+
+        # 禁止将子模块内部专用私有符号重新暴露到 resources 门面
+        forbidden_privates = (
+            '_SHA256_RE',
+            '_LOCAL_PATH_PATTERNS',
+            '_finite_number',
+            '_positive_int',
+            '_non_negative_int',
+            '_clean_text',
+            '_clean_identifier',
+            '_clean_rel_file',
+            '_png_size',
+            '_route_diag_hint',
+            '_evaluate_route_structure',
+            '_check_route_points_in_region',
+            '_inspect_route_payload',
+            '_check_reference_against_loaded',
+            '_encode_gray_png_pure',
+        )
+        for priv in forbidden_privates:
+            self.assertFalse(hasattr(resources, priv), f'resources.py 不应再导出未使用的私有符号 {priv}')
+
+        # 默认本地库目录保持 <repo_root>/configs/map_resources
+        repo_root = Path(__file__).resolve().parents[1]
+        self.assertEqual(MapResourceManager().root, repo_root / 'configs' / 'map_resources')
+
+    def test_shared_validators_preserve_error_classes_codes_hints_and_tracker_invalidation(self):
+        from src.daily_flow.modules.exploration.route import RouteError, loads_route
+
+        pack_dir = write_synthetic_resource_pack(
+            self.tmp / 'val_pack',
+            resource_id='synth:val_v1',
+            region_id='linhe',
+            supported=True,
+        )
+        loaded = verify_resource_dir(pack_dir)
+
+        # 嵌套校验（clean_identifier -> clean_text、finite_number）必须抛出 ResourceError 而非 RouteError，
+        # 从而可靠触发 except ResourceError 中的 tracker 作废逻辑
+        bad_payloads = (
+            ({'resource_id': r'C:\dev\pack', 'coord_version': DEFAULT_COORD_VERSION, 'region_id': 'linhe'}, 'unsafe'),
+            ({'resource_id': '', 'coord_version': DEFAULT_COORD_VERSION, 'region_id': 'linhe'}, 'invalid'),
+            ({'resource_id': 123, 'coord_version': DEFAULT_COORD_VERSION, 'region_id': 'linhe'}, 'invalid'),
+            ({'resource_id': 'a\x00b', 'coord_version': DEFAULT_COORD_VERSION, 'region_id': 'linhe'}, 'invalid'),
+            ({'resource_id': 'synth:val_v1', 'coord_version': DEFAULT_COORD_VERSION, 'region_id': 'linhe', 'units_per_px': True}, 'invalid'),
+            ({'resource_id': 'synth:val_v1', 'coord_version': DEFAULT_COORD_VERSION, 'region_id': 'linhe', 'units_per_px': float('nan')}, 'invalid'),
+            ({'resource_id': 'synth:val_v1', 'coord_version': DEFAULT_COORD_VERSION, 'region_id': 'linhe', 'units_per_px': float('inf')}, 'invalid'),
+        )
+        for payload, expected_code in bad_payloads:
+            with self.subTest(payload=payload):
+                tr = _DummyTracker()
+                with self.assertRaises(ResourceError) as ctx:
+                    check_route_compatibility(payload, loaded, tracker=tr)
+                self.assertNotIsInstance(ctx.exception, RouteError)
+                self.assertEqual(ctx.exception.code, expected_code)
+                self.assertFalse(tr.locked)
+
+        # 重复 JSON 键：route 抛 2 参 RouteError('invalid')，resources 抛带 fix_hint 的 ResourceError('corrupt')
+        with self.assertRaises(RouteError) as route_ctx:
+            loads_route('{"schema_version": 1, "schema_version": 1}')
+        self.assertEqual(route_ctx.exception.code, 'invalid')
+
+        dup_dir = self.tmp / 'dup_manifest'
+        dup_dir.mkdir()
+        (dup_dir / MANIFEST_NAME).write_text('{"manifest_version": 1, "manifest_version": 1}', encoding='utf-8')
+        with self.assertRaises(ResourceError) as res_ctx:
+            load_manifest(dup_dir)
+        self.assertEqual(res_ctx.exception.code, 'corrupt')
+        self.assertTrue(res_ctx.exception.fix_hint)
+
+        # 重复键 index.json：status() 应捕获 ResourceError 并返回 corrupt，不得因 RouteError 泄露崩溃
+        dup_store = self.tmp / 'dup_index_store'
+        dup_store.mkdir()
+        (dup_store / 'index.json').write_text('{"active": null, "active": null}', encoding='utf-8')
+        st = MapResourceManager(dup_store).status()
+        self.assertFalse(st.ready)
+        self.assertEqual(st.code, 'corrupt')
+
+        # _io_guard 捕获 RuntimeError（如符号链接循环）并用 from None 抑制路径泄露
+        with patch.object(Path, 'resolve', side_effect=RuntimeError(f'Symlink loop from {self.tmp}')):
+            with self.assertRaises(ResourceError) as io_ctx:
+                load_manifest(pack_dir)
+        self.assertEqual(io_ctx.exception.code, 'unreadable')
+        self.assertTrue(io_ctx.exception.__suppress_context__)
+        self.assertNotIn(self.tmp.name, str(io_ctx.exception))
+
+    def test_headless_and_cold_start_import_isolation(self):
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[1]
+
+        # 1. 导入 route / route_recorder 不得拉入定位模块、资源拆分模块或 cv2/numpy
+        route_code = """
+import sys
+from src.daily_flow.modules.exploration import route, route_recorder
+forbidden = {
+    'cv2', 'numpy',
+    'src.daily_flow.modules.exploration.geo',
+    'src.daily_flow.modules.exploration.locate',
+    'src.daily_flow.modules.exploration.pack',
+    'src.daily_flow.modules.exploration.replay',
+    'src.daily_flow.modules.exploration.resource_schema',
+    'src.daily_flow.modules.exploration.resource_compat',
+    'src.daily_flow.modules.exploration.resource_export',
+    'src.daily_flow.modules.exploration.resources',
+}
+leaked = sorted(forbidden & set(sys.modules))
+assert not leaked, f'leaked modules: {leaked}'
+"""
+        proc1 = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', route_code],
+            cwd=repo_root,
+            capture_output=True,
+            encoding='utf-8',
+            timeout=30,
+        )
+        self.assertEqual(proc1.returncode, 0, proc1.stderr)
+
+        # 2. 无 cv2/numpy/PySide6/ok 环境下可导入全部资源模块与 CLI，且合成测试包可走纯 Python PNG 编码兜底
+        headless_code = """
+import sys, tempfile
+from pathlib import Path
+
+blocked = ('cv2', 'numpy', 'PySide6', 'ok')
+class Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == b or fullname.startswith(b + '.') for b in blocked):
+            raise ImportError(f'blocked {fullname}')
+
+sys.meta_path.insert(0, Blocker())
+from src.daily_flow.modules.exploration import resource_schema, resource_compat, resource_export, resources
+from tools import map_resource
+
+with tempfile.TemporaryDirectory() as tmp:
+    out = resources.write_synthetic_resource_pack(Path(tmp) / 'headless_pack', tile_size=(32, 32), rows=1, cols=2)
+    loaded = resources.verify_resource_dir(out)
+    assert loaded.grid.size == (64, 32)
+    assert map_resource.res is resources
+"""
+        proc2 = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', headless_code],
+            cwd=repo_root,
+            capture_output=True,
+            encoding='utf-8',
+            timeout=30,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+
+    def test_multi_fault_precedence_forbidden_ref_only_and_inactive_remove(self):
+        mgr = MapResourceManager(self.tmp / 'prec_store')
+        pack_a = write_synthetic_resource_pack(
+            self.tmp / 'pack_a',
+            resource_id='synth:pack_a',
+            region_id='linhe',
+            supported=True,
+            seed=1,
+        )
+        pack_b = write_synthetic_resource_pack(
+            self.tmp / 'pack_b',
+            resource_id='synth:pack_b',
+            region_id='linhe',
+            supported=True,
+            seed=2,
+        )
+        loaded_a = mgr.import_pack(pack_a, activate=True)
+        mgr.import_pack(pack_b, activate=False)
+
+        # 多重不兼容时按楼层 -> 坐标系 -> 资源标识顺序优先报 floor
+        multi_fault_route = _build_valid_route(resource_id='synth:other_id', floor='upper_1')
+        rep_floor = check_route_compatibility(multi_fault_route, loaded_a)
+        self.assertEqual(rep_floor.code, 'floor')
+        self.assertFalse(rep_floor.can_move)
+        self.assertTrue(rep_floor.can_view_route)
+
+        # 无 segments/start 但夹带禁止字段 raw_inputs 的引用包装应报 route_invalid（非 missing_route）
+        forbidden_ref_only = {
+            'schema_version': 1,
+            'resource': _build_valid_route(resource_id='synth:pack_a').resource.to_dict(),
+            'raw_inputs': ['W'],
+        }
+        tr_forb = _DummyTracker()
+        rep_forb = check_route_compatibility(forbidden_ref_only, loaded_a, tracker=tr_forb)
+        self.assertEqual(rep_forb.code, 'route_invalid')
+        self.assertFalse(rep_forb.can_move)
+        self.assertFalse(tr_forb.locked)
+
+        # 移除非激活资源不作废当前 tracker；移除激活资源必须作废 tracker
+        tr_inactive = _DummyTracker()
+        self.assertTrue(mgr.remove('synth:pack_b', tracker=tr_inactive))
+        self.assertTrue(tr_inactive.locked)
+
+        tr_active = _DummyTracker()
+        self.assertTrue(mgr.remove('synth:pack_a', tracker=tr_active))
+        self.assertFalse(tr_active.locked)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -195,12 +195,40 @@ class CoffeePendingIsolationTests(unittest.TestCase):
         self.assertIn('咖啡工坊领奖', str(err.exception))
         paid_native.click_client.assert_not_called()
         # 直接调用 claim_once 同样被锁定，绝不点击
-        ready = coffee_reward.Reward('ready', 260, 20, (1298, 988), 0)
+        ready = coffee_reward.Reward('ready', 260, 300, 20, (1298, 988), 0)
         with self.assertRaises(PendingOperationError):
             coffee_reward.claim_once(paid_task, paid_native, NS(assert_valid=Mock()),
                                      journal, lambda: ready, Mock(), 20)
         paid_native.click_client.assert_not_called()
         self.assertTrue(coffee_scope.has_pending())
+
+    def test_focus_loss_after_foam_detection_does_not_retry_an_unissued_key(self):
+        # 奶泡识别会先把 foam_armed 置为 False，此时还没按空格，不能按红藤的方式续跑。
+        player = coffee.Player()
+        win = NS(hwnd=8)
+        executor = NS(method=NS(hwnd_window=win), feature_set=Mock(),
+                      _last_frame_time=0, check_enabled=Mock())
+
+        def capture():
+            executor._last_frame_time += 1
+            return np.zeros((1080, 1920, 3), np.uint8)
+
+        def check():
+            if not player.foam_armed:
+                raise WindowTemporarilyBlocked('打发前失焦')
+
+        native = NS(hwnd_window=win, target=8, size=(1920, 1080), check=check, activity_keys=Mock())
+        task = NS(executor=executor, next_frame=capture, ocr=Mock(return_value=[]), sleep=Mock(), info_set=Mock(),
+                  config={'总超时（秒）': 60, '末关额外次数': 0, '当前关为末关': False,
+                          '通关后进入下一关': False, '领取次数': 0})
+        with (acquire_window_lease() as lease, patch.object(coffee, '_foam_offset', return_value=0),
+              patch('src.daily_flow.activities.unique_hit',
+                    lambda frame, fs, spec, threshold: (1700, 880) if spec.name == 'sp_auto_coffee_foam' else None),
+              self.assertRaisesRegex(WindowTemporarilyBlocked, '打发前失焦')):
+            run_activity(task, native, lease, ActionJournal(self.root_path, self.legacy_estate),
+                         'coffee', lambda: player, ())
+        native.activity_keys.assert_not_called()
+        task.sleep.assert_not_called()
 
     def test_coffee_key_hold_obstruction_releases_key_retries_every_2s_and_resumes(self):
         """遮挡/失焦时先松键，每 2 秒用新帧复核（最多 3 次），恢复后从原步骤继续。"""
@@ -261,8 +289,8 @@ class CoffeePendingIsolationTests(unittest.TestCase):
     def test_coffee_claim_post_submit_obstruction_only_rereads_and_never_reclicks(self):
         """咖啡领奖点击后遇到短暂遮挡，只读新帧核验到账（2 秒×最多 3 次），绝不重发点击。"""
         journal = ActionJournal(self.root_path, self.legacy_estate)
-        ready = coffee_reward.Reward('ready', 260, 20, (1298, 988), 0)
-        paid = coffee_reward.Reward('paid', 240, 0, None, 20000)
+        ready = coffee_reward.Reward('ready', 260, 300, 20, (1298, 988), 0)
+        paid = coffee_reward.Reward('paid', 240, 300, 0, None, 20000)
         sleeps = []
         task = NS(config={'领取次数': 1}, sleep=lambda s: sleeps.append(s), info_set=Mock())
         native = Mock()

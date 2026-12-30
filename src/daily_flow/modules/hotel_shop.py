@@ -3,11 +3,11 @@
 只认当前这一页：标题「商店」、右上角余额、各行的牌名和价格。名字不在旅馆资料里、已售罄或买不起的都不碰。
 任何一步认不准就离开，由旅馆流程直接去下一扇门。右上角余额旁的「+」不在任何点击位置里。"""
 from dataclasses import dataclass
-from time import monotonic
-from unicodedata import normalize
 
+from src.daily_flow.reconnect import monotonic
 from src.daily_flow.modules import hotel_policy, hotel_strategy
 from src.daily_flow.modules.hotel_catalog import exact_item
+from src.daily_flow.ocr import crop_region, norm
 
 KINDS = ('催化剂', '礼宾卡', '纪念品')
 TITLE, BALANCE = (100, 40, 270, 94), (1640, 38, 1722, 84)
@@ -32,14 +32,10 @@ class Item:
 
 def _words(frame, task, box, zoom=1):
     """(文字, 中心 x, 中心 y)。zoom 为放大倍数，小字才需要。"""
-    import cv2
     x, y, r, b = box
-    crop = frame[y:b, x:r, :3]
-    if zoom != 1:
-        crop = cv2.resize(crop, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
     out = []
-    for w in task.ocr(frame=crop, threshold=.75, log=False, screenshot=False) or ():
-        text = ''.join(normalize('NFKC', w.name).split())
+    for w in task.ocr(frame=crop_region(frame, (x, y, r, b), scale=zoom), threshold=.75, log=False, screenshot=False) or ():
+        text = norm(w.name)
         if text:
             out.append((text, x+(w.x+w.width/2)/zoom, y+(w.y+w.height/2)/zoom))
     return out
@@ -103,22 +99,47 @@ def _score(item, profile):
             '纪念品': hotel_strategy.score_curio}[item.kind](info, profile)
 
 
-def ranked(items, task):
-    """按选牌设置排先后：优先牌名、选牌策略里的牌，再按流派和队伍打分。得分为负的纪念品不买。"""
+def ranked(items, task, *, extra_owned=()):
+    """按三档策略与商店采购偏好排序：优先牌名置顶；其余优先买纪念品与礼宾卡；
+    主控催化剂已满 3 槽且既非重塑也非熔铸的新主控催化剂跳过不买，把招待券留给礼宾卡和纪念品。"""
+    from src.daily_flow.modules.hotel_catalog import CATALYSTS_BY_NAME, catalyst_t2_form, melt_partners
     config = getattr(task, 'config', None) or {}
-    mode, track = config.get(hotel_policy.MODE, hotel_policy.OPTIONS[0]), config.get(hotel_policy.TRACK, '通用')
+    mode = config.get(hotel_policy.MODE, hotel_policy.OPTIONS[0])
+    track = config.get(hotel_policy.TRACK, '通用')
+    owned = (*getattr(task, '_hotel_owned', ()), *extra_owned)
     profile = hotel_strategy.build_profile(
-        getattr(task, '_hotel_team', None), preferred_tags=getattr(task, '_hotel_preferred_tags', ()),
-        picked_tags=getattr(task, '_hotel_picked_tags', ()))
-    wish = [name for kind in KINDS for name in hotel_policy.priorities(task, kind)]
-    groups = [wish, *hotel_policy.groups(mode, track)]
+        getattr(task, '_hotel_team', None),
+        preferred_tags=getattr(task, '_hotel_preferred_tags', ()),
+        picked_tags=getattr(task, '_hotel_picked_tags', ()),
+        mode=mode,
+        owned=owned,
+        preferred_track=track,
+    )
+    wish = set(name for kind in KINDS for name in hotel_policy.priorities(task, kind))
+    lead_full = len(profile.owned_lead_families) >= hotel_strategy.LEAD_CATALYST_SLOTS
     keyed = []
     for item in items:
         score = _score(item, profile)
-        rank = next((n for n, group in enumerate(groups) if item.name in group), len(groups))
+        rank = 0 if item.name in wish else 1
+        if rank != 0 and item.kind == '催化剂':
+            info = CATALYSTS_BY_NAME.get(item.name)
+            family = catalyst_t2_form(item.name)
+            is_reshape = bool(info and info.tier == 1 and item.name in profile.owned)
+            is_melt = any(p in profile.owned_t2 for p, _ in melt_partners(item.name))
+            is_assist = bool(info and '协战' in info.tags)
+            if lead_full and not is_assist and not is_reshape and not is_melt and family not in profile.owned_lead_families:
+                continue  # 主控 3 槽已满，不花券买无关第 4 张新主控催化剂
+            shop_bonus = 12.0 if (is_reshape or is_melt) else 0.0
+        elif item.kind == '纪念品':
+            shop_bonus = 32.0
+        elif item.kind == '礼宾卡':
+            shop_bonus = 26.0
+        else:
+            shop_bonus = 0.0
         if score > 0 or rank == 0:
-            keyed.append((rank, -score, item.price, item))
-    return [entry[-1] for entry in sorted(keyed, key=lambda e: e[:3])]
+            survival_rank = 0 if rank == 0 or hotel_strategy.prefers_survival(profile, item.kind, item.name) else 1
+            keyed.append((rank, survival_rank, -(score + shop_bonus), item.price, item))
+    return [entry[-1] for entry in sorted(keyed, key=lambda e: e[:4])]
 
 
 def visit(task, look, click, note, *, kinds=KINDS, sleep=None, clock=monotonic):
@@ -183,7 +204,7 @@ def visit(task, look, click, note, *, kinds=KINDS, sleep=None, clock=monotonic):
         items, coins = seen
         if coins is None:
             return bought, '没读到余额，按没有招待券处理'
-        choice = next((i for i in ranked(items, task) if i.kind in kinds and not i.sold
+        choice = next((i for i in ranked(items, task, extra_owned=bought) if i.kind in kinds and not i.sold
                        and i.price <= coins and i.name not in tried), None)
         if choice is None:
             return bought, '剩下的买不起或不需要'

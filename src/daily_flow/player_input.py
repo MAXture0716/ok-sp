@@ -11,6 +11,37 @@ def f10_down():
     return bool(win32api.GetAsyncKeyState(0x79) & 0x8000)
 
 
+def remember_f10(task, started):
+    """任务运行中按下过 F10：记下是哪一轮，短按也不漏，记下了返回 True。Ctrl、Alt、Win 组合键是别的软件的，不记。
+    Shift 不排除：助手冲刺、闪避时自己就按着它。"""
+    import win32api
+    import win32con
+    if not any(win32api.GetAsyncKeyState(k) & 0x8000 for k in
+               (win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_LWIN, win32con.VK_RWIN)):
+        task._f10_run = started
+        return True
+
+
+def stopped_by_f10(task):
+    """这一轮有没有按过 F10。OK 每轮重新赋值 start_time，用它分清是不是同一轮。
+    一直记到这一轮结束：停止的错误要是被中间哪一步接住了，下一次输入之前还会再停。"""
+    if task is None:
+        return False
+    try:
+        pressed = vars(task).get('_f10_run')
+    except TypeError:
+        return False
+    return pressed is not None and pressed is task.start_time
+
+
+def check_f10(task):
+    """这一轮按过 F10 就停止。追加任务记在外层那一轮上，松手以后也要停。"""
+    owner = getattr(task, 'within', None) or task
+    if stopped_by_f10(owner):
+        from src.daily_flow.window_retry import hard_stop
+        raise hard_stop('按下 F10，停止本次前台操作')
+
+
 class _LastInput(ctypes.Structure):
     _fields_ = [('cbSize', ctypes.c_uint), ('dwTime', ctypes.c_uint)]
 
@@ -64,10 +95,12 @@ class PlayerInput:
     IGNORED = (0x77, 0x79)  # F8、F10 另有用途
     BUTTONS = (1, 4, 0x10, 0x40, 0x100)  # 各鼠标键按下的标志，松开为其两倍
 
-    def __init__(self):
+    def __init__(self, *, foreground_target=None):
+        self.foreground_target = foreground_target
         self._touched = False
         self.any_input = False  # 设置页连一次轻触也要让开，战斗仍按持续操作判断
         self.clicked = False
+        self.movement_pressed = False  # 即便方向键在两次取帧之间已松开，也保留本次接管信号。
         self.held = {}
         self.taps = deque(maxlen=self.TAPS)
         self.moved = 0
@@ -79,9 +112,23 @@ class PlayerInput:
         """处理一条原始输入。"""
         if not item.header.device:
             return
+        # 在收到事件时过滤，避免切回游戏后把其他窗口的操作当成接管。F10 始终放行。
+        if self.foreground_target is not None and not (item.header.type == 1 and item.data.keyboard.key == 0x79):
+            import win32gui
+            if win32gui.GetForegroundWindow() != self.foreground_target:
+                # 在游戏里按下、切出后松开：只消除按住记录，不把后台操作记为接管或点击。
+                if item.header.type == 1 and item.data.keyboard.flags & 1:
+                    self.held.pop(('key', item.data.keyboard.key), None)
+                elif item.header.type == 0:
+                    for button in self.BUTTONS:
+                        if item.data.mouse.buttons & (button * 2):
+                            self.held.pop(('mouse', button), None)
+                return
         if item.header.type == 1:
             self.any_input = True
             key = item.data.keyboard
+            if key.key in (65, 68, 83, 87) and not key.flags & 1:
+                self.movement_pressed = True
             if key.key not in self.IGNORED:
                 self._press(('key', key.key), not key.flags & 1, now)
         elif item.header.type == 0:

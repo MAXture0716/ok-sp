@@ -292,6 +292,21 @@ class RedealLoopTests(unittest.TestCase):
         self.assertIn('已重新识别 3 次', result)
         self.assertIn('等待中复核 3 次', result)
 
+    def test_stale_picture_breaks_hand_receipt_pair(self):
+        h = Harness(self, timeline(0, Scene(H1, (), dict(AFTER, d3=.9, size=.9))))
+        reads = []
+
+        def stall(game):
+            if game.submitted_at is not None and len(game.inputs) == 1:
+                reads.append(game.player.receipts)
+                if len(reads) == 2:
+                    game.executor._last_frame_time -= 1
+
+        h.on_capture = stall
+        h.run()
+        self.assertEqual(h.inputs, [DISCARD_CLICK, SELECT_FIRST])
+        self.assertEqual(reads[:4], [0, 0, 0, 0])
+
     def test_same_cached_frame_stops_reading(self):
         h = Harness(self, timeline(0, Scene(H1, (), AFTER)), same_object=True)
         with self.assertRaisesRegex(RuntimeError, '重复画面'):

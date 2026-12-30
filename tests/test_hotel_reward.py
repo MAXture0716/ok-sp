@@ -1,4 +1,5 @@
 """旅馆住宿激励的单次领奖和按局计数。只替换画面文字和输入，不连接游戏。"""
+from itertools import cycle
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
@@ -7,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from src.daily_flow import failure
 from src.daily_flow.journal import ActionJournal, PendingOperationError
 from src.daily_flow.modules import hotel, hotel_fight, hotel_reward as reward, hotel_special as special, hotel_walk
 from src.daily_flow.modules.hotel_progress import HotelRound
@@ -80,6 +82,19 @@ class ClaimOnceTests(TestCase):
                 self.assertEqual(self.pressed, [('hotel_'+name, (x, 760))])
                 self.assertFalse(self.journal.has_pending())
 
+    def test_changed_cap_is_not_a_deduction(self):
+        with self.assertRaisesRegex(RuntimeError, '结果不明'):
+            self.claim(*[offer()]*4, {'energy': '119/350'}, GOT, GOT)
+        self.assertEqual(len(self.pressed), 1)
+        self.assertTrue(self.journal.has_pending())
+
+    def test_settlement_during_claim_keeps_the_reason_and_record(self):
+        reason = special.MODALS['客房寻珍']
+        self.native.click_client.side_effect = RuntimeError(reason)
+        with self.assertRaisesRegex(RuntimeError, reason):
+            self.claim(*[offer()]*4)
+        self.assertTrue(self.journal.has_pending())
+
     def test_receipt_confirms_even_if_the_deduction_was_missed(self):
         """奖励页盖住了余额，读不到；或者只读错过一次、几次读到的都不一样，后来又读对了。"""
         for after in ([GOT, GOT], [energy(59), GOT, GOT], [energy(59), energy(58), energy(59), GOT, GOT],
@@ -151,7 +166,7 @@ class ClaimOnceTests(TestCase):
                     frame = np.zeros((1080, 1920, 3), np.uint8)
                     frame[46:72, icon:icon+31] = frame[46:72, 1844:1862] = light
                     frame[46:72, text:1830:8] = frame[46:72, text+1:1830:8] = light
-                    self.assertEqual(reward.energy(frame, task), 150)
+                    self.assertEqual(reward.energy(frame, task), (150, 240))
                     strip = seen.pop()
                     self.assertEqual(strip.shape[1], 1841-text+6)
                     self.assertFalse(strip[:, :6].any())
@@ -338,7 +353,7 @@ class RoundTests(TestCase):
              patch.object(special, 'reward_interact_action', side_effect=chest), \
              patch.object(special, 'reward_hud_visible', side_effect=lambda f, *a: f[0] in ('chest', 'seen')), \
              patch.object(special, 'pause_quit_action', side_effect=lambda f, *a: f[0] == 'pause' and ('退出战斗', (210, 987))), \
-             patch.object(special, 'quit_confirm_action', side_effect=lambda f, *a: f[0] == 'confirm' and ('确认', (1130, 760))), \
+             patch.object(special, 'quit_confirm_action', new=self.confirm), \
              patch.object(special, 'abort_summary_exit', side_effect=lambda f, *a: f[0] == 'ended' and special.ABORT_EXIT), \
              patch.object(hotel.hotel_reward, 'popup', side_effect=lambda f, *a: f[0] == 'popup'), \
              patch.object(hotel.hotel_reward, 'claim_once', self.claims), \
@@ -346,6 +361,29 @@ class RoundTests(TestCase):
             result = case.simulate(scenes, config=config, battle_result=battle)
             self.info = case.info
             return result
+
+    def confirm(self, frame, task):
+        if frame[0] == 'confirm':
+            return '确认', (1130, 760)
+
+    def test_quit_confirmation_disappears_during_hover(self):
+        shown = iter((True,))
+        self.confirm = lambda f, t: ('确认', (1130, 760)) if f[0] == 'confirm' and next(shown, False) else None
+        message, actions = self.play([('battle', None), ('chest', 1), ('popup', None), ('seen', 1),
+                                      *self.QUIT])
+        self.assertIn('四层速刷完成', message)
+        self.assertNotIn('hotel_确认退出战斗', actions)
+
+    def test_quit_confirmation_wobbles_during_hover(self):
+        """光标停上去后文字框会差几个像素，仍在同一个按钮上就照点，挪远了不点。"""
+        for shift, clicked in (((1, 0), True), ((-8, 8), True), ((9, 0), False), ((0, 40), False)):
+            with self.subTest(shift=shift):
+                spots = cycle(((1130, 760), (1130+shift[0], 760+shift[1])))
+                self.confirm = lambda f, t: ('确认退出战斗', next(spots)) if f[0] == 'confirm' else None
+                message, actions = self.play([('battle', None), ('chest', 1), ('popup', None), ('seen', 1),
+                                              *self.QUIT])
+                self.assertIn('四层速刷完成', message)
+                self.assertEqual('hotel_确认退出战斗' in actions, clicked)
 
     def test_elite_claim_and_confirmed_exit_is_one_round(self):
         message, actions = self.play([('battle', None), ('chest', 1), ('popup', None), ('seen', 1), *self.QUIT])
@@ -355,6 +393,52 @@ class RoundTests(TestCase):
         self.assertTrue(self.receipt.complete)
         self.claims.assert_called_once()
         self.info.assert_any_call('旅馆奖励', '5/12 住宿激励已领取，费用为 60 精力')
+
+    def after_claim(self, pages):
+        with (patch.object(special, 'blank_overlay_action', new=lambda f, *a:
+                           special.BLANK_CONTINUE if f[0] == 'gift' else None),
+              patch.object(special, 'pause_texts', new=lambda f, *a: (f[0] == 'partial',)),
+              patch.object(special, 'pause_cover', new=lambda f, *a:
+                           {'tutorial': '教学提示', 'unlock': '解锁提示', 'got': '奖励展示'}.get(f[0], ''))):
+            message, actions = self.play([('battle', None), ('chest', 1), ('popup', None)] + pages)
+        self.claims.assert_called_once()
+        self.assertEqual(self.receipt.claimed, {(5, 12): 60})
+        self.assertEqual(actions[:4], ['w', 'f', 'combat', 'f'])
+        return message, actions[4:]
+
+    def test_wait_for_room_or_pause_after_claim(self):
+        room, gift, dim = ('seen', 1), ('gift', None), ('dim', None)
+        close = 'hotel_点击空白处关闭'
+        for name, pages, sent in (
+                ('奖励窗先出现', [gift, room], [close, 'esc']),
+                ('先读到已获得，稍后才有关闭提示', [('got', 1), gift, room], [close, 'esc']),
+                ('按键后才弹出奖励', [room, gift, room], ['esc', close, 'esc']),
+                ('弹窗接连出现', [room, gift, room, gift, room], ['esc', close, 'esc', close, 'esc']),
+                ('Esc 只关掉奖励', [room, ('got', 1), room], ['esc', 'esc']),
+                ('教学和解锁盖住房号', [('tutorial', 1), ('unlock', 1), room], ['esc']),
+                ('按键后弹出教学', [room, ('tutorial', 1), room], ['esc', 'esc']),
+                ('过场和漏读', [dim]*6 + [room] + [dim]*5, ['esc']),
+                ('暂停菜单已打开', [('partial', 1), dim, room], []),
+                ('菜单淡入时透出房号', [room, ('partial', None), dim, room]*3, ['esc']),
+                ('完整菜单已打开', [('pause', None)], [])):
+            with self.subTest(name):
+                message, actions = self.after_claim(pages + self.QUIT)
+                self.assertIn('四层速刷完成', message)
+                self.assertEqual(actions, sent + ['hotel_退出战斗', 'hotel_确认退出战斗', 'hotel_四层速刷退出'])
+                self.assertTrue(self.receipt.complete)
+
+    def test_pause_timeout_keeps_claim_and_describes_last_page(self):
+        for kind, room, last in (('partial', 1, '暂停菜单文字不全'), ('unknown', None, '画面读不清'),
+                                 ('tutorial', 1, '教学提示'), ('unlock', 1, '解锁提示'),
+                                 ('got', 1, '奖励展示'), ('seen', 1, '房间 5/12'), ('popup', 1, '其他弹窗')):
+            with self.subTest(kind):
+                message, actions = self.after_claim([('seen', 1)] + [(kind, room)]*24)
+                # 房号一直清楚、暂停页始终没露面，说明按键没被收下，隔 3.5 秒再按。
+                self.assertEqual(actions, ['esc']*(5 if kind == 'seen' else 1))
+                self.assertFalse(self.receipt.complete)
+                cause = failure.known_cause(message)
+                self.assertEqual(cause.kind, failure.Kind.UNRECOGNIZED)
+                self.assertIn('最后画面：'+last, cause.reason)
 
     def test_walks_to_the_chest_before_claiming(self):
         message, actions = self.play([('battle', None), ('seen', 1), ('chest', 1), ('popup', None), ('seen', 1), *self.QUIT])
@@ -459,4 +543,6 @@ class RoundTests(TestCase):
         message, _ = self.play([('battle', None), ('chest', 1), ('popup', None), ('seen', 1), ('pause', None),
                                 ('confirm', None), ('ended', None)] + [('unknown', None)]*90)
         self.assertIn('未确认回到旅馆或大世界，本局不计入完成', message)
+        self.info.assert_any_call('旅馆速刷', '已确认退出战斗，等待结算或返回大厅')
+        self.info.assert_any_call('旅馆复核', '等待返回旅馆或大世界')
         self.assertFalse(self.receipt.complete)

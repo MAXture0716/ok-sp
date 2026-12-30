@@ -6,6 +6,24 @@ import unittest
 
 
 class GameplayImportTests(unittest.TestCase):
+    def test_readers_do_not_load_bounty_ui(self):
+        code = """
+import sys
+from importlib import import_module
+import_module(sys.argv[1])
+print(*sys.modules)
+"""
+        for module in ('src.daily_flow.mode_prompt', 'src.gacha.record_ui', 'src.daily_flow.modules.street_ui'):
+            with self.subTest(module=module):
+                result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', code, module],
+                                        cwd=Path(__file__).resolve().parents[1],
+                                        capture_output=True, encoding='utf-8', timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                loaded = result.stdout.split()
+                self.assertNotIn('src.daily_flow.modules.bounty_ui', loaded)
+                if module == 'src.daily_flow.mode_prompt':
+                    self.assertNotIn('numpy', loaded)
+
     def test_rules_do_not_load_the_estate_task_or_inputs(self):
         # 父进程可能已运行过地产测试，不能用它的模块缓存判断首次导入。
         code = """

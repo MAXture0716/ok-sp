@@ -212,14 +212,16 @@ class LineupRuleTests(unittest.TestCase):
 
 
 class PickingTests(unittest.TestCase):
-    def play(self, page, *, order=None, config=None, looks=200):
+    def play(self, page, *, order=None, config=None, looks=200, heads='cinderella', grid=()):
         """照旅馆流程的做法：连着两眼给出同一步才点。返回每一步的名称。"""
-        task = SimpleNamespace(config={roster.CFG_AUTO_ROSTER: True, **(config or {})}, ocr=Mock(), _hotel_picks=None)
+        task = SimpleNamespace(config={roster.CFG_AUTO_ROSTER: True, **(config or {})}, ocr=Mock(), log_info=Mock())
+        self.task = task
         recognizer = SimpleNamespace(
             rank_cards=lambda img, slug, corners: list(order or range(len(corners))),
-            recognize_heads=lambda *a: TeamState('cinderella', ('cinderella', 'tinsley', None, None), 'hotel_slots', .9, False))
+            recognize_roster_grid=lambda img: grid() if callable(grid) else grid,
+            recognize_heads=lambda *a: TeamState(heads, (heads, 'tinsley', None, None), 'hotel_slots', .9, False))
         steps, last = [], None
-        with patch.object(roster, '_read', side_effect=page.text):
+        with patch.object(roster, '_read', page.text):
             roster.start_picking(page.frame(), task)
             for _ in range(looks):
                 self.decision = roster.roster_action(page.frame(), task, recognizer=recognizer)
@@ -230,6 +232,77 @@ class PickingTests(unittest.TestCase):
                     if page.registered:
                         break
         return steps
+
+    def test_follow_keeps_the_original_clicks(self):
+        for team, order, expected in (
+            ((), None, OWN_TEAM),
+            ((), [1, 0, *range(2, 10)], ['考狄莱', '考狄莱', *OWN_TEAM]),
+            (OWN_TEAM, None, []),
+        ):
+            old, new = Page(team=team), Page(team=team)
+            steps = self.play(old, order=order)
+            self.assertEqual(self.play(new, order=order, config={'主 C': '跟随队伍'}), steps)
+            self.assertEqual(old.clicks, expected)
+            self.assertEqual(new.clicks, expected)
+
+    def test_each_lead_takes_their_trained_partners(self):
+        others = ['汀思黎', '库拉蒂', '馨西亚二世', '法索', '考狄莱', '古科', '梭闪', '劳伦', '格林', '咯噔队长', '尔阁']
+        for name, partners in (
+            ('灰姑娘', ['汀思黎', '库拉蒂', '馨西亚二世']),
+            ('海基', ['汀思黎', '法索', '梭闪']),
+            ('阿芙', ['考狄莱', '法索', '古科']),
+            ('雷可司', ['劳伦', '法索', '格林']),
+            ('边沁', ['咯噔队长', '法索', '尔阁']),
+        ):
+            with self.subTest(name=name):
+                page = Page([(n, 40 if n in partners else 50, ()) for n in [*others[:1], name, *others[1:]]])
+                self.play(page, config={'主 C': '侦探' if name == '海基' else name})
+                self.assertTrue(page.registered)
+                self.assertEqual(page.team()[0], name)
+                self.assertCountEqual(page.team()[1:], partners)
+
+    def test_training_first_and_other_dealers_only_as_a_last_resort(self):
+        page = Page([('阿芙', 50, ()), ('考狄莱', 1, ()), ('汀思黎', 40, ()), ('古科', 40, ()), ('法索', 40, ())])
+        self.play(page, config={'主 C': '阿芙'})
+        self.assertCountEqual(page.team(), ['阿芙', '汀思黎', '古科', '法索'])
+        page = Page([('雾宁', 50, ()), ('灰姑娘', 60, ()), ('阿芙', 60, ()), ('库拉蒂', 1, ()),
+                     ('汀思黎', 40, ()), ('法索', 40, ())])
+        self.play(page, config={'主 C': '侦探'})
+        self.assertCountEqual(page.team(), ['雾宁', '库拉蒂', '汀思黎', '法索'])
+
+    def test_rebuild_only_if_both_leads_were_identified(self):
+        card = SimpleNamespace(row=1, col=2, slug='detective-muninn', margin=.3)
+        for heads, grid in ((None, [card]), ('detective-muninn', [card]), ('cinderella', [])):
+            page = Page(team=OWN_TEAM)
+            self.assertEqual(self.play(page, config={'主 C': '侦探'}, heads=heads, grid=grid), ['选人登记入住'])
+            self.assertEqual(page.team(), OWN_TEAM)
+            if not grid:
+                self.task.log_info.assert_called_once()
+                self.assertIn('侦探', self.task.log_info.call_args.args[0])
+            else:
+                self.task.log_info.assert_not_called()
+        page = Page(team=OWN_TEAM)
+        steps = self.play(page, config={'主 C': '侦探'}, grid=[card])
+        self.assertEqual((steps[0], steps[-1]), ('清空编队', '选人登记入住'))
+        self.assertEqual(page.team()[0], '雾宁')
+        self.assertEqual(self.decision.team.active, 'detective-muninn')
+
+    def test_do_not_clear_on_a_conflicting_or_moving_card(self):
+        first = SimpleNamespace(row=1, col=2, slug='detective-muninn', margin=.3)
+        second = SimpleNamespace(row=1, col=3, slug='detective-muninn', margin=.3)
+        tied = SimpleNamespace(row=1, col=2, slug='detective-muninn', margin=0)
+        for grid in ([tied], cycle(([first], [second])).__next__):
+            page = Page(team=OWN_TEAM)
+            steps = self.play(page, config={'主 C': '侦探'}, grid=grid, looks=10)
+            self.assertNotIn('清空编队', steps)
+            self.assertEqual(page.team(), OWN_TEAM)
+
+    def test_unreadable_levels_keep_the_configured_team(self):
+        page = Page(team=OWN_TEAM)
+        read = page.text
+        page.text = lambda *args: tuple(w for w in read(*args) if not w.startswith('Lv.'))
+        self.assertEqual(self.play(page, config={'主 C': '侦探'}), ['选人登记入住'])
+        self.task.log_info.assert_called_once()
 
     def test_picks_the_expected_team_with_one_click_each(self):
         page = Page()
@@ -310,7 +383,8 @@ class PickingTests(unittest.TestCase):
 
 
 class FlowTests(unittest.TestCase):
-    def run_flow(self, page, config, *, lag=0., after=lambda page, where: None):
+    def run_flow(self, page, config, *, lag=0., after=lambda page, where: None, registered=None, edit='配置阵容', lose_card=False,
+                 button=None):
         """从登记页开始：没配队 → 选人页 → 登记 → 进第一间。
 
         lag 是点击多少秒后页面才有反应；after 在选人页每次点击后调用，用来让页面自己变样。"""
@@ -327,7 +401,7 @@ class FlowTests(unittest.TestCase):
             if where[0] == 'tier':
                 n, page.count = page.count, page.count + 1
                 if n not in page.lost:
-                    where[0] = 'roster'
+                    where[0] = 'room' if registered and point == (1518, 988) else 'roster'
             elif where[0] == 'roster':
                 page.click(point)
                 if page.registered:
@@ -335,11 +409,14 @@ class FlowTests(unittest.TestCase):
                 after(page, where)
         window = SimpleNamespace(hwnd=21)
         task = SimpleNamespace(
-            config={'旅馆难度': '难度 III', **config}, ocr=lambda **k: [], info_set=Mock(), check_exit_policy=lambda: None,
+            config={'旅馆难度': '难度 III', **config}, ocr=lambda **k: [], info_set=Mock(), log_info=Mock(),
+            check_exit_policy=lambda: None,
             executor=SimpleNamespace(feature_set=object(), method=SimpleNamespace(hwnd_window=window)),
             next_frame=look, sleep=lambda n: now.__setitem__(0, now[0] + n))
 
         def click(label, point, guard):
+            if lose_card and point == HOTEL_CLEAR_BUTTON:
+                recognizer.recognize_roster_grid.return_value = []
             guard()
             clicks.append(label.removeprefix('hotel_').split('（')[0])
             waiting.append((now[0] + lag, point))
@@ -348,17 +425,22 @@ class FlowTests(unittest.TestCase):
                                  activity_keys=lambda *a, **k: None)
         recognizer = Mock()
         recognizer.rank_cards.side_effect = lambda img, slug, corners: list(range(len(corners)))
-        recognizer.recognize_heads.return_value = None
+        recognizer.recognize_heads.return_value = registered
+        recognizer.recognize_roster_grid.return_value = [SimpleNamespace(row=1, col=2, slug='detective-muninn', margin=.3)]
+        button = button or ('登记入住难度' if registered else hotel_entry.NO_TEAM)
         with (patch.object(hotel, 'FrameGate', return_value=SimpleNamespace(accept=lambda f, *a, **kw: f)),
               patch.object(hotel, 'monotonic', side_effect=lambda: now[0]),
               patch.object(roster, 'monotonic', side_effect=lambda: now[0]),
               patch.object(hotel, 'check_key_runtime'),
-              patch.object(hotel.hotel_fight, 'RoomPlayer', return_value=SimpleNamespace(step=lambda *a: {'page': 'unknown'})),
+              patch.object(hotel.hotel_fight, 'RoomPlayer', return_value=SimpleNamespace(clock=False, step=lambda *a: {'page': 'unknown'})),
+              patch.object(hotel.go_home.HomeRun, 'run'),
+              patch.object(hotel.battle_mode, 'ensure_simple'),
               patch.object(hotel, 'CharacterRecognizer', return_value=recognizer),
               patch.object(roster, '_read', side_effect=lambda *a: page.text(*a) if where[0] != 'room' else ()),
               patch.object(roster, 'is_roster_page', side_effect=lambda *a: where[0] == 'roster'),
+              patch.object(hotel_entry, '_text', lambda frame, task, box: edit if box == hotel_entry.LINEUP_TITLE else ''),
               patch.object(hotel_entry, 'entry_action', side_effect=lambda *a:
-                           (hotel_entry.NO_TEAM + 'III', (1518, 988)) if where[0] == 'tier' else None),
+                           (button + 'III', (1518, 988)) if where[0] == 'tier' else None),
               patch.object(hotel.hotel_door, 'room_evidence', side_effect=lambda *a:
                            ((1, 12), 'III') if where[0] == 'room' else (None, None)),
               patch.object(hotel.hotel_special, 'stop_reason', side_effect=lambda *a: '停止' if where[0] == 'room' else None)):
@@ -369,6 +451,36 @@ class FlowTests(unittest.TestCase):
 
     AUTO = {roster.CFG_AUTO_ROSTER: True}
     STEPS = ['配置阵容·难度III', '上阵1号位', '上阵2号位', '上阵3号位', '上阵4号位', '选人登记入住']
+
+    def test_configured_team_is_rearranged_only_for_a_different_lead(self):
+        current = TeamState('cinderella', ('cinderella', 'tinsley', 'gratia', 'cynthia-ii'), 'hotel_tier', .94)
+        pick = {**self.AUTO, '主 C': '侦探'}
+        page = Page(team=OWN_TEAM)
+        said, clicks = self.run_flow(page, pick, registered=current)
+        self.assertEqual(said, '停止')
+        self.assertEqual(clicks[:2], ['配置阵容·难度III', '清空编队'])
+        self.assertEqual((page.team()[0], self.task._hotel_team.active), ('雾宁', 'detective-muninn'))
+        page = Page(team=OWN_TEAM)
+        said, clicks = self.run_flow(page, pick, registered=current, lose_card=True)
+        self.assertEqual((said, clicks), ('停止', ['配置阵容·难度III', '选人登记入住']))
+        self.assertEqual(page.team(), OWN_TEAM)
+        self.task.log_info.assert_called_once()
+        for cfg, title in ((self.AUTO, '配置阵容'), ({**self.AUTO, '主 C': '灰姑娘'}, '配置阵容'),
+                           ({'主 C': '侦探'}, '配置阵容'), (pick, '')):
+            page = Page(team=OWN_TEAM)
+            said, clicks = self.run_flow(page, cfg, registered=current, edit=title)
+            self.assertEqual((said, clicks), ('停止', ['登记入住难度III']))
+            self.assertEqual(self.task._hotel_team, current)
+            self.assertEqual(self.task.log_info.call_count, int(cfg.get('主 C') == '侦探'))
+
+    def test_lead_picture_opens_the_lineup_page(self):
+        """换队从主控的头像进去，不能点到「登记入住」。"""
+        with patch.object(hotel_entry, '_text', lambda frame, task, box: '配置阵容' if box == hotel_entry.LINEUP_TITLE else ''):
+            x, y = hotel_entry.lineup_point(None, None)
+        self.assertEqual((x, y), HOTEL_TIER_CENTERS[0])
+        self.assertFalse(1510 <= x <= 1765 and 953 <= y <= 1026)
+        with patch.object(hotel_entry, '_text', lambda *a: '登记入住'):
+            self.assertIsNone(hotel_entry.lineup_point(None, None))
 
     def test_tier_without_a_team_is_set_up_and_registered(self):
         for page in (Page(), Page(late=3), Page(opening=3)):
@@ -436,6 +548,13 @@ class FlowTests(unittest.TestCase):
         self.assertIn('难度 III 还没有配队，「旅馆自动选人」又是关着的', said)
         self.assertEqual(clicks, [])
 
+    def test_reward_not_picked_names_the_reason_and_clicks_nothing(self):
+        """住宿激励里有两样要玩家自己挑，没挑过时进不去：不替玩家选，也不当成没配队。"""
+        for auto in (True, False):
+            said, clicks = self.run_flow(Page(), {roster.CFG_AUTO_ROSTER: auto}, button=hotel_entry.NO_REWARD)
+            self.assertEqual((said, clicks), ('难度 III 的「自选奖励」还没挑。请先在游戏里挑好，再启动。', []))
+            self.assertLess(self.seconds, 5)
+
 
 class TeamMemoryTests(unittest.TestCase):
     full = TeamState('cinderella', ('cinderella', 'tinsley', 'gratia', 'cynthia-ii'), 'hotel_tier', .9)
@@ -446,6 +565,79 @@ class TeamMemoryTests(unittest.TestCase):
         self.recog.recognize_heads.return_value = self.recog.recognize_wheel.return_value = None
         self.team = hotel_team.Team(self.task, lambda: self.recog)
         self.frame = np.zeros((1080, 1920, 3), np.uint8)
+
+    def configured(self, **config):
+        self.task.config = config
+        self.task.log_info = Mock()
+        return hotel_team.Team(self.task, lambda: self.recog)
+
+    def test_no_auto_uses_actual_lead_and_logs_once(self):
+        team = self.configured(**{'主 C': '侦探', '旅馆自动选人': False})
+        self.assertIsNone(roster.roster_action(self.frame, self.task))
+        team.update(TeamState('cinderella', ('cinderella', None, None, None), 'hotel_tier', .9, False))
+        team.update(self.full)
+        self.assertEqual(self.task._hotel_team, self.full)
+        self.task.log_info.assert_called_once_with('登记的主控是灰姑娘，和设置的主 C 不一样，这局按灰姑娘选牌')
+
+    def test_fallback_does_not_mask_a_later_lead_or_teach_the_wheel(self):
+        team = self.configured(**{'主 C': '雷可司'})
+        self.assertEqual(self.task._hotel_team.active, 'rex')
+        team.fresh = True
+        team.entered_room(self.frame)
+        self.recog.recognize_wheel.assert_called_once()
+        self.recog.learn_wheel_from_frame.assert_not_called()
+        team.update(TeamState(None, (None, 'tinsley', 'gratia', None), 'hotel_tier', .9, False))
+        self.assertEqual(self.task._hotel_team.active, 'rex')
+        self.task.log_info.assert_not_called()
+        team.update(TeamState('alf', ('alf', None, None, None), 'hotel_bar', .9, False))
+        self.assertEqual(self.task._hotel_team.active, 'alf')
+        team.update(TeamState(None, (None, 'tinsley', 'gratia', 'firtho'), 'hotel_bar', .9, False))
+        self.assertEqual(self.task._hotel_team.active, 'alf')
+
+    def test_lineup_first_name_wins_even_when_the_lead_setting_differs(self):
+        team = self.configured(**{'主 C': '边沁', '旅馆目标阵容': '海基，汀思黎，法索，梭闪'})
+        self.assertEqual(self.task._hotel_team.active, 'detective-muninn')
+        team.update(self.full)
+        self.assertEqual(self.task._hotel_team.active, 'detective-muninn')
+        self.task.log_info.assert_not_called()
+
+    def test_follow_does_not_turn_an_old_lineup_into_a_lead_override(self):
+        for config in ({}, {'主 C': '跟随队伍'}):
+            team = self.configured(**config, 旅馆目标阵容='海基，汀思黎，法索，梭闪')
+            team.update(self.full)
+            self.assertEqual(self.task._hotel_team, self.full)
+            self.task.log_info.assert_not_called()
+
+    def test_new_score_key_is_used_for_cards_shop_and_free_souvenirs(self):
+        from src.daily_flow.modules import hotel_lead, hotel_shop, hotel_special
+        # 借侦探的表核对接线，角色自己的分数另测。
+        self.configured(**{'主 C': '阿芙', '旅馆选牌策略': '输出优先'})
+        # 三档与真实标签还会加分；使用显著差异专门验证阿芙评分表接线，而非两种角色最后分相同。
+        sample_scores = dict(hotel_lead.SCORES['detective-muninn'], 藏匿的尖刺=100.)
+        self.enterContext(patch.dict(hotel_lead.SCORES, alf=sample_scores))
+        names = ('火彩晶', '寒水方', '火欧珀')
+        choice = hotel.hotel_strategy.choose_card_index('催化剂', names, self.task._hotel_team)
+        self.assertEqual(choice.matched_name, '寒水方')
+        items = [hotel_shop.Item('催化剂', name, 120, ()) for name in names]
+        self.assertEqual(hotel_shop.ranked(items, self.task), [items[1], items[0]])
+        for x, _ in hotel_special.SOUVENIR_CENTERS:
+            self.frame[780:800, x - 4:x + 4] = 230
+            self.frame[530:630, x - 100:x + 100] = 200
+        self.task.ocr = lambda: None
+        with (patch.object(hotel_special, '_read', lambda *_: ('查看纪念品',)),
+              patch.object(hotel_special, 'choice_button', lambda *_: '选择'),
+              patch.object(hotel_special, 'souvenir_names', lambda *_: ('强运纸牌', '藏匿的尖刺', '损坏的时间'))):
+            self.assertEqual(hotel_special.free_souvenir(self.frame, self.task),
+                             ('选择纪念品', hotel_special.SOUVENIR_CENTERS[1]))
+
+    def test_random_event_uses_the_lead_tags(self):
+        from src.daily_flow.modules.hotel_event_strategy import choose_event_option
+        # 前一个选项偏高频，后一个偏低频和破韧，和主控的标签对上的加 1.5 分。
+        for lead, scores in (('侦探', (-15., -14.5)), ('阿芙', (-15., -14.5)), ('雷可司', (-13.5, -16.))):
+            with self.subTest(lead=lead):
+                self.configured(**{'主 C': lead})
+                choice = choose_event_option(('多多益善', '有把握的最好'), speaker='狂热的赌徒', team=self.task._hotel_team)
+                self.assertEqual(choice.scores, scores)
 
     def test_unknown_team_counts_as_a_cinderella_team_and_is_looked_for_only_a_few_times(self):
         for _ in range(9):

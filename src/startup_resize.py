@@ -1,18 +1,22 @@
 """启动阶段的调窗判断（#144）。不导入 Windows 或 OK，调窗与取帧由 src.windows 执行。
 
-顺序：确认不是启动初期的临时窗口 → 核实身份 → 调窗 → 句柄、客户区和连续新帧尺寸一致 → 才允许开始任务。
-尺寸不受支持（如 1920×1200）时直接改成屏幕放得下的标准尺寸，并在游戏画面上方用大白话说明；「高级」里关掉后只说明。受支持的尺寸从不改动。
+顺序：核实身份 → 等窗口和游戏画面稳定 → 调窗 → 句柄、客户区和连续新帧尺寸一致 → 才允许开始任务。
+尺寸不受支持（如 1920×1200）时改成屏幕放得下的标准尺寸。「高级」里关掉后只说明。
 游戏接受后又改回时，重新核实并只再调一次；游戏拒绝时不重复调整，只告诉玩家怎么改并等尺寸变好。
 """
 from typing import NamedTuple
 
-from src.daily_flow.frame_gate import FrameGate
+from src import log_overlay
+from src.daily_flow.frame_gate import FrameGate, _same_capture
 from src.log_overlay import BAD, GOOD, INFO, WARN
-from src.resolution import MIN_SIZE, RESIZE_TO, size_problem, supported_size, unsupported_reason
+from src.resolution import BASE, MIN_SIZE, RESIZE_TO, size_problem, supported_size, unsupported_reason
+from src.title_readonly import global_title_target, title_screen
 
 CONFIRM_FRAMES = 2      # 调窗后须连续取得的新帧数
 CONFIRM_SECONDS = 10.0  # 等待客户区与截图一致的时限，另加窗口稳定时间
 STARTUP_SECONDS = 30.0  # 进程启动不足此时长时，窗口可能仍是会被替换的临时窗口
+LOAD_SECONDS = 300.0
+LOADING = '游戏还在加载，等加载完再改分辨率'
 MAX_RESIZES = 2         # 首次调整，加改回后的一次；实时辅助等待时沿用同一个计数
 
 READY, RESIZE, BLOCKED = 'ready', 'resize', 'blocked'
@@ -90,6 +94,41 @@ def fixed(size):
     return ((GOOD, f'已改成 {_text(size)}，继续'),)
 
 
+def resize_page(frame, task):
+    """只读整幅客户区。编译进度条在底部居中，尚未填满的部分也比上下两侧亮。"""
+    import cv2
+    import numpy as np
+    h, w = frame.shape[:2]
+    if h < 32 or w < 32:
+        return 'other'
+    band = frame[int(.78*h):int(.98*h), int(.41*w):int(.59*w), :3]
+    gap = max(2, round(.009*h))
+    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+    line = cv2.subtract(gray[gap:-gap], np.maximum(gray[:-2*gap], gray[2*gap:]))
+    if ((line > 30).mean(axis=1) > .9).any():
+        return 'loading'
+    if frame[::8, ::8, :3].mean() < 12:
+        return 'dark'
+    if task is None:
+        return 'other'
+    # 这里只看画面，不通过输入用的尺寸检查，也不改变坐标映射。
+    state, boxes = title_screen(cv2.resize(frame, BASE), task)
+    prompt = False
+    for box in boxes:
+        text = ''.join(box.name.split()).upper()
+        if any(word in text for word in ('编译着色器', '检查资源', '更新')):
+            return 'loading'
+        if ('%' in text or '％' in text) and box.y > .75 * BASE[1] and .3 * BASE[0] < box.x < .7 * BASE[0]:
+            return 'loading'
+        if text in ('点击进入', '点击进入游戏', 'CLICKTOSTART', '登录'):
+            prompt = True
+    # 国际服的 CLICK TO START 会隐去。完整侧栏、标题和唯一区服条同样能确认加载已结束。
+    # 这里只放行调窗，进游仍由 launcher 在新画面上独立核验。
+    if not prompt and state == 'other' and global_title_target(boxes)[0] == 'wake':
+        return 'title'
+    return 'title' if prompt else state
+
+
 class StartupResize:
     """一次开始点击中的调窗状态。requested 为 --resize 尺寸；没有时只调不受支持的尺寸，目标见 fit。
 
@@ -113,6 +152,12 @@ class StartupResize:
         self._deadline = None
         # 连续新帧数，只对 _counted 这一个窗口和客户区有效。_gate 始终保留上一帧，拒绝重复画面。
         self._gate, self._fresh, self._counted = FrameGate(), 0, None
+        self._announced = False
+        self.reset_load()
+
+    def reset_load(self):
+        self.load_until = self._page = self._picture = None
+        self._since = 0.
 
     def _not_confirmed(self, reason):
         self._fresh = 0
@@ -121,8 +166,36 @@ class StartupResize:
 
     def interrupted(self, reason='窗口或客户区仍在变化'):
         """窗口、客户区或截图状态有变化，或取帧中断：已计的帧作废，须重新连续取得。"""
+        self._page = None
         if self.resizes or self.launched:
             self._not_confirmed(reason)
+
+    def wait_for_load(self, target, frame, task, now):
+        """新启动或见过加载页，须在同一窗口连续看到同一可用页面至少三秒。"""
+        page = 'other'
+        if frame is not None and frame.shape[:2][::-1] == target.size:
+            page = resize_page(frame, task)
+            if page in ('title', 'game') and _same_capture(frame, self._picture):
+                page = 'other'
+            self._picture = frame
+        if self.load_until is None:
+            if not self.launched and page not in ('loading', 'dark'):
+                self._picture = None
+                return False
+            self.load_until = now + LOAD_SECONDS
+            self._deadline = None
+            if not self._announced:
+                log_overlay.push(LOADING)
+                self._announced = True
+        if page in ('title', 'game'):
+            if self._page == (target, page):
+                return now - self._since < 3.
+            self._page, self._since = (target, page), now
+            return True
+        self._page = None
+        if page == 'loading' and now >= self.load_until:
+            raise RuntimeError('游戏还在加载，未改分辨率。等加载完再点开始')
+        return now < self.load_until
 
     def accepts(self, size):
         """--resize 只接受指定尺寸；其余情况接受任何受支持的尺寸。"""
@@ -183,6 +256,7 @@ class StartupResize:
 
     def resized(self, size, now, stable_for):
         """记录一次调窗后重新核实的客户区。不采用原生返回值：它只比较外框，不看客户区。"""
+        self.reset_load()
         self.resizes += 1
         self._reached = self.accepts(size)
         self._fresh = 0

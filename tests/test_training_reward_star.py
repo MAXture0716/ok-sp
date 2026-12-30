@@ -1,4 +1,5 @@
 """训练战后星芒观察的边界回归；真实帧只读、不入库。"""
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -42,6 +43,24 @@ def _synthetic_night_glow(shaft=True, center=(1000, 350)):
 
 
 class TrainingRewardStarTests(unittest.TestCase):
+    def test_glare_with_neighbouring_white_line_cannot_steal_direction(self):
+        for thickness, width in ((17, 0), (25, 1), (31, 5), (35, 13), (61, 0)):
+            with self.subTest(height=thickness, shaft=width):
+                hsv = cv2.cvtColor(_synthetic_day_star(), cv2.COLOR_BGR2HSV)
+                top, end = 500 - thickness // 2, 501 + thickness // 2
+                hsv[460:541, 1470:1470+width] = (0, 0, 246)
+                hsv[top:end, 1320:1621] = (105, 10, 242)
+                hsv[top:end, 1440:1511] = (105, 8, 252)
+                point = daily_star_point(cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR))
+                self.assertAlmostEqual(point[0], 1082, delta=1)
+                hsv[315:405, 1015:1150] = (105, 15, 180)
+                self.assertIsNone(daily_star_point(cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)))
+
+    def test_two_plausible_stars_are_ambiguous(self):
+        image = _synthetic_day_star()
+        image[315:405, 715:850] = image[315:405, 1015:1150]
+        self.assertIsNone(daily_star_point(image))
+
     def test_synthetic_daytime_star_is_positive_in_ci_without_local_photo(self):
         frame = _synthetic_day_star()
         self.assertGreater(float(frame.mean()), 115.0)
@@ -115,17 +134,20 @@ class TrainingRewardStarTests(unittest.TestCase):
         cv2.ellipse(frame, (1082, 361), (48, 29), 0, 0, 360, (20, 30, 255), -1)
         self.assertIsNone(daily_star_point(frame))
 
-    @unittest.skipUnless(Path(r'F:\ok-sp-c\reports\evidence\daily-v035-live-search.png').exists(),
-                         '本机只读实拍证据未随源码分发')
     def test_real_photograph_true_star_and_cloud_negative_stay_separated(self):
-        root = Path(r'F:\ok-sp-c\reports\evidence')
+        folder = os.environ.get('OK_SP_TRAINING_STAR_DIR')
+        if not folder:
+            self.skipTest('本地实拍帧未随源码分发，可用 OK_SP_TRAINING_STAR_DIR 指定')
+        root = Path(folder)
+
         def imread(name):
             return cv2.imdecode(np.fromfile(str(root / name), np.uint8), cv2.IMREAD_COLOR)
         truth = daylight_star_point(imread('daily-v035-live-search.png'))
         self.assertIsNotNone(truth)
         self.assertLess(abs(truth[0] - 1082), 12)
         self.assertLess(abs(truth[1] - 361), 12)
-        trace = root / 'daily-star-trace'
-        for path in sorted(trace.glob('star-*-False.png')):
+        negatives = sorted((root / 'daily-star-trace').glob('star-*-False.png'))
+        self.assertTrue(negatives, '缺少白天天空/云的反例帧')
+        for path in negatives:
             # 这些是实机白天天空/云（取名 False 表示未发现领奖点），不许再把云亮斑当成奖励方向。
             self.assertIsNone(daily_star_point(imread('daily-star-trace/' + path.name)))

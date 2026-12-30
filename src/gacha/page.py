@@ -20,7 +20,7 @@ from src.look.controls import Menu, Pill, Segments, Select
 from src.look.icons import icon
 from src.look.motion import OUT, PAGE, Spring, animations, clock, cut
 
-SIDE, EDGE = 264, 30  # 左边卡池列表的宽度，页边
+SIDE, EDGE = 264, 26  # 左边卡池列表的宽度，页边
 CRYSTALS = 160  # 一抽的水晶
 
 

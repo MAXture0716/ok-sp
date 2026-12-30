@@ -31,13 +31,16 @@ class HotelCombatTests(unittest.TestCase):
 
         def capture():
             self.now, self.scene = next(steps)
-            self.task.executor._last_frame_time += 1
+            if self.scene != 'stale':
+                self.task.executor._last_frame_time += 1
             if self.scene == 'pause':
                 self.task.executor.paused = True
             if self.scene == 'focus':
                 self.native.check.side_effect = RuntimeError('失焦')
             if self.scene == 'repeat':
                 return self.image
+            if self.scene == 'settlement':
+                self.image[731:796, 630:950] = 0
             return self.image.copy()  # 真实后端每次采集都分配新缓冲区（#69）
 
         def hit(frame, features, feature, threshold, *, scale=1.0):
@@ -84,6 +87,21 @@ class HotelCombatTests(unittest.TestCase):
                       SimpleNamespace(name='闪避', y=124, center=lambda: (160, 144))]
         self.task.ocr.side_effect = lambda **kw: self.words if self.scene == 'dodge' else ()
 
+    def test_settlement_releases_attack_and_stops_at_once(self):
+        from src.daily_flow.window_retry import INTERRUPTIONS
+        self.addCleanup(INTERRUPTIONS.clear)
+        self.task.ocr = lambda **kw: [SimpleNamespace(name='客房寻珍')]
+        with self.assertRaisesRegex(RuntimeError, '这是终止结算确认，未提交，请手动处理'):
+            self.play([(0, 'combat'), (.04, 'combat'), (.08, 'settlement'), (.6, 'win')])
+        self.assertEqual(self.now, .08)
+        self.assertEqual([e[1:] for e in self.events], [('down', 'left'), ('up', 'left')])
+
+    def test_timed_combat_remembers_a_late_simple_mark(self):
+        self.native.identity = 7
+        with patch.object(combat.fight_icon, 'simple_mode', new=lambda frame: self.now == .04):
+            self.play([(0, 'combat'), (.04, 'combat'), (.08, 'win')])
+        self.assertTrue(hotel.battle_mode.simple_seen(self.task, self.native))
+
     def test_hotel_auto_defense_releases_attack_and_sends_once_per_prompt(self):
         self.prepare_defense()
         self.play([(0,'combat'), (.04,'combat'), (.08,'dodge'), (.14,'dodge'), (.20,'dodge'),
@@ -95,6 +113,20 @@ class HotelCombatTests(unittest.TestCase):
         self.task.info_set.assert_any_call('Shift 派发次数', 2)
         self.task.info_set.assert_any_call('右键派发次数', 1)
         self.assertAlmostEqual(self.events[3][0] - self.events[2][0], .045)
+
+    def test_stale_frame_releases_then_restarts_attack(self):
+        self.play([(0, 'combat'), (.05, 'combat'), (.10, 'stale'),
+                   (.15, 'combat'), (.20, 'combat'), (.25, 'win')])
+        self.assertEqual(self.events, [(.05, 'down', 'left'), (.10, 'up', 'left'),
+                                       (.20, 'down', 'left'), (.25, 'up', 'left')])
+
+    def test_stale_frame_breaks_defence_pair(self):
+        for scene, key in (('dodge', 'shift'), ('parry', 'right')):
+            with self.subTest(scene=scene):
+                self.events.clear()
+                self.prepare_defense()
+                self.play([(0, scene), (.03, 'stale'), (.06, scene), (.11, scene), (.21, 'win')])
+                self.assertEqual([event for event in self.events if event[1] == 'down'], [(.11, 'down', key)])
 
     def test_brief_prompt_dropout_does_not_restart_attack_or_count_twice(self):
         self.prepare_defense()
@@ -212,8 +244,9 @@ class HotelCombatTests(unittest.TestCase):
         self.assertEqual(self.events, [])
         self.image = self.image[:720, :1280]
         self.native.size = (1280, 720)
-        with self.assertRaisesRegex(RuntimeError, '重复'):
-            self.play([(0, 'repeat'), (.05, 'repeat')])
+        with (patch('src.daily_flow.frame_gate.monotonic', new=lambda: self.now),
+              self.assertRaisesRegex(RuntimeError, '重复的画面对象，停止输入')):
+            self.play([(0, 'repeat'), (.05, 'repeat'), (2.1, 'repeat')])
         self.assertEqual(self.events, [])
 
     def test_hotel_reads_center_without_dodge_template_but_non_hotel_stays_strict(self):

@@ -4,7 +4,7 @@ from typing import NamedTuple
 MANUAL, PAGE, ASSIST = '手动', '专页', '常驻'
 TOOL, BACKGROUND, LAUNCH = '诊断', '后台', '启动'
 DAILY, GROW, COINS, REST, LIVE = '日常', '角色培养', '古董币获取', '其他任务', '实时辅助'
-STOP_TIP = '按住 F10 停止'
+STOP_TIP = '按 F10 停止'
 ADVANCED = '高级设置'  # 任务共用的折叠开关，配置读写时忽略。
 
 
@@ -55,20 +55,23 @@ def index(tasks):
 
 TASKS = index((
     Task('DailyUnifiedTask', MANUAL, DAILY, 'check', f'勾上的按顺序做完 · {STOP_TIP}'),
-    Task('CombatTask', MANUAL, icon='bolt', mode='combat', number=6, old_name='自动战斗（单场测试）', advanced_for='CombatAssist'),
-    Task('WeeklyReviewTask', MANUAL, GROW, 'star', f'检查并挑战重案回顾 · {STOP_TIP}'),
+    Task('CombatTask', MANUAL, icon='bolt', summary=f'打完这一场就停 · {STOP_TIP}', mode='combat', number=6, old_name='自动战斗（单场测试）', advanced_for='CombatAssist'),
+    Task('WeeklyReviewTask', MANUAL, GROW, 'case', f'检查并挑战重案回顾 · {STOP_TIP}'),
     Task('TrainingTask', MANUAL, GROW, 'sword', f'按目标刷材料 · {STOP_TIP}', number=7, old_name='自动历练（最高已解锁）'),
     Task('CoffeeTask', MANUAL, COINS, 'cup', f'自动制作咖啡 · {STOP_TIP}', 'ActivityTask', 'activities', number=3, activity_number=1),
-    Task('CoffeeIdleTask', MANUAL, COINS, 'fast', f'每次消耗 20 点，领取 20000 古董币 · {STOP_TIP}', 'ActivityTask', 'activities'),
+    Task('CoffeeIdleTask', MANUAL, COINS, 'fast', f'20 点行程换 20000 古董币 · {STOP_TIP}', 'ActivityTask', 'activities'),
     Task('VineTask', MANUAL, COINS, 'cards', f'自动出牌和购物 · {STOP_TIP}', 'ActivityTask', 'activities', number=4, activity_number=2),
     Task('HotelTask', MANUAL, GROW, 'key', f'自动登记、选卡、战斗和退房 · {STOP_TIP}', number=8),
     Task('BountyTask', MANUAL, COINS, 'poster', f'接取并完成告示板悬赏 · {STOP_TIP}', rank=1),
     Task('StreetHuntTask', MANUAL, COINS, 'wolf', f'在街上寻找伪装者 · {STOP_TIP}'),
+    Task('GatherTask', MANUAL, GROW, 'pin', '材料路线 F7 保存 · 巡逻点录制 F10 保存'),
+    Task('HerdTask', MANUAL, GROW, 'claw', f'按培养目标逐处打怪，统计掉落 · {STOP_TIP}'),
     Task('GachaTask', PAGE),
-    Task('CombatAssist', ASSIST, LIVE, 'bolt', '进入战斗自动接管，手动操作时暂停', 'AssistTask'),
-    Task('AxisTask', ASSIST, LIVE, 'bars', '按已选的轴提示或执行，开启后关闭自动战斗', 'AssistTask'),
-    Task('StoryAssist', ASSIST, LIVE, 'chat', '识别到剧情时自动处理', 'AssistTask'),
-    Task('TravelAssist', ASSIST, LIVE, 'pin', '点击地图图标后自动快速移动', 'AssistTask'),
+    Task('WorkshopRouteTask', MANUAL, GROW, 'route', f'回放自己录制或工坊下载的路线 · {STOP_TIP}'),
+    Task('CombatAssist', ASSIST, LIVE, 'bolt', '进了战斗自动接管，你一动手它就让开', 'AssistTask'),
+    Task('AxisTask', ASSIST, LIVE, 'bars', '照你选的轴来打，打开后自动战斗会关掉', 'AssistTask'),
+    Task('StoryAssist', ASSIST, LIVE, 'chat', '看到剧情就替你点', 'AssistTask'),
+    Task('TravelAssist', ASSIST, LIVE, 'pin', '点一下地图上的图标，直接传过去', 'AssistTask'),
     Task('FramePumpTask', BACKGROUND),
     Task('LauncherTask', LAUNCH),
     Task('ConnectionCheckTask', TOOL),

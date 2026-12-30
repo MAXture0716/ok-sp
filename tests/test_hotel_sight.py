@@ -141,6 +141,60 @@ class DoorEyesTests(unittest.TestCase):
         self.assertDoors(look, (sight.START, 1300, 120))
         self.assertTrue(look.here and look.prompt)
 
+    def test_start_device_boss_mark_is_found_by_its_boss_half(self):
+        """#672：首领房沙漏写的是「首领战斗」，后两个字被挡时只凭「首领」也要认出来。"""
+        for size in SIZES:
+            with self.subTest(size=size):
+                self.setUp(sight.START)
+                look = self.see(view((BOSS, 960, 330, 20, (RIGHT,)), size=size))
+                self.assertDoors(look, (sight.START, 960, 330))
+
+    def test_start_device_on_a_bright_moving_film(self):
+        """#672：沙漏名字叠在亮膜上、后两个字又被挡住时，比周围亮出的笔画再认一次。"""
+        page = view()
+        light = np.random.default_rng(1).uniform(60, 240, (12, 16, 1)).astype(np.uint8)
+        page[290:540, 1000:1320] = cv2.resize(light, (320, 250), interpolation=cv2.INTER_CUBIC)[..., None]
+        words = np.zeros_like(page)
+        mark(words, BOSS, 1160, 330, 20, (RIGHT,))
+        page = (page+(255.-page)*(words/255.)).astype(np.uint8)
+        hud(page)
+        self.setUp(sight.START)
+        look = self.see(normalize_frame(page))
+        self.assertDoors(look, (sight.START, 1160, 330))
+
+    def test_start_device_below_the_horizon(self):
+        """#672：仰角大或沙漏偏低时，名字落到画面中线以下也要找；F 旁边提示区的字不算。"""
+        for size in (*SIZES, (1280, 720)):
+            with self.subTest(size=size):
+                self.setUp(sight.START)
+                look = self.see(view((BOSS, 960, 570, 20, (RIGHT,)), size=size))
+                self.assertDoors(look, (sight.START, 960, 570))
+        self.setUp(sight.START)
+        look = self.see(view((FIGHT, 1368, 570, 20), key=548))
+        self.assertDoors(look, (sight.START, 1368, 570))
+        self.assertTrue(look.prompt)
+
+    def test_start_device_keeps_low_mark_through_follow_frames(self):
+        self.setUp(sight.START)
+        look = self.see(view((BOSS, 720, 570, 20, (RIGHT,))))
+        self.assertDoors(look, (sight.START, 720, 570))
+        # Move within the local crop, outside it, then within the new crop.
+        for x, y, reacquire in ((755, 575, False), (1420, 580, True), (1440, 570, False)):
+            with patch.object(self.eyes, '_wide', wraps=self.eyes._wide) as wide:
+                look = self.see(view((BOSS, x, y, 20, (RIGHT,)), key=548), look.doors[0])
+                self.assertDoors(look, (sight.START, x, y))
+                self.assertTrue(look.prompt and not look.full)
+                self.assertEqual(wide.called, reacquire)
+
+    def test_start_device_follow_ignores_text_beside_f_prompt(self):
+        self.setUp(sight.START)
+        name = (BOSS, 1120, 565, 20, (RIGHT,))
+        initial = self.see(view(name))
+        self.assertDoors(initial, (sight.START, 1120, 565))
+        following = self.see(view(name, key=548), initial.doors[0])
+        self.assertTrue(following.prompt)
+        self.assertDoors(following)
+
     def test_start_device_is_followed_while_walking_to_it(self):
         for size in SIZES:
             with self.subTest(size=size):

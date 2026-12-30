@@ -19,6 +19,7 @@ except ImportError:  # 负对照：旧版没有共用设置组件，用例应在
 
 ADVANCED = '高级设置'
 AUTO = '自动历练'
+MAP_LOCK = '允许自动修改小地图锁定'
 
 try:
     from src.daily_flow.modules import bounty, combat, hotel_fight, street_hunt, training_options, training_run as tr
@@ -51,16 +52,19 @@ def make(name):
     from src.tasks.CombatTask import CombatTask
     from src.tasks.DailyUnifiedTask import DailyUnifiedTask
     from src.tasks.HotelTask import HotelTask
+    from src.tasks.GatherTask import GatherTask
+    from src.tasks.HerdTask import HerdTask
     from src.tasks.StreetHuntTask import StreetHuntTask
     from src.tasks.TrainingTask import TrainingTask
-    cls = {'DailyUnifiedTask': DailyUnifiedTask, 'CombatTask': CombatTask, 'TrainingTask': TrainingTask,
+    from src.tasks.WeeklyReviewTask import WeeklyReviewTask
+    cls = {'WeeklyReviewTask': WeeklyReviewTask, 'DailyUnifiedTask': DailyUnifiedTask, 'CombatTask': CombatTask, 'TrainingTask': TrainingTask,
            'CoffeeTask': CoffeeTask, 'VineTask': VineTask, 'HotelTask': HotelTask, 'BountyTask': BountyTask,
-           'StreetHuntTask': StreetHuntTask}[name]
+           'StreetHuntTask': StreetHuntTask, 'GatherTask': GatherTask, 'HerdTask': HerdTask}[name]
     return cls(executor=SimpleNamespace(scene=None), app=None)
 
 
 ORDER = ('DailyUnifiedTask', 'CombatTask', 'TrainingTask', 'CoffeeTask', 'VineTask', 'HotelTask', 'BountyTask',
-         'StreetHuntTask')
+         'StreetHuntTask', 'GatherTask', 'HerdTask')
 
 
 def first_screen():
@@ -71,10 +75,12 @@ def first_screen():
         'CombatTask': [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']],
         'TrainingTask': [tr.TARGET, GOAL, tr.ALLOW, tr.RATE, tr.energy_refill.LIMIT],
         'CoffeeTask': ['领取次数', '通关后进入下一关'],
-        'VineTask': ['领取次数'],
-        'HotelTask': [hotel.LEVEL, hotel.MODE, '旅馆自动选人', '旅馆选牌策略'],
-        'BountyTask': [bounty.LIMIT, bounty.WAIT, bounty.SKIP],
-        'StreetHuntTask': [street_hunt.LIMIT, street_hunt.CLAIMS, street_hunt.WHERE],
+        'VineTask': ['领取次数', '两倍速出牌'],
+        'HotelTask': [hotel.LEVEL, hotel.MODE, '旅馆自动选人', '主 C', '旅馆选牌策略'],
+        'GatherTask': ['操作方式'],
+        'HerdTask': ['刷哪种材料', '打几处就停', '录一条去聚集区的路', '总超时（秒）', MAP_LOCK],
+        'BountyTask': [bounty.LIMIT, bounty.WAIT, bounty.SKIP, MAP_LOCK],
+        'StreetHuntTask': [street_hunt.LIMIT, street_hunt.CLAIMS, street_hunt.WHERE, MAP_LOCK],
     }
 
 
@@ -85,7 +91,7 @@ class LayoutTests(unittest.TestCase):
         for name in ORDER:
             with self.subTest(task=name):
                 task = make(name)
-                keys = [k for k in task.default_config if not k.startswith('_')]
+                keys = [k for k in task.default_config if not k.startswith('_') and not task.config_type.get(k,{}).get("hidden")]
                 common = expected[name]
                 self.assertEqual(keys[:len(common)+1], [*common, ADVANCED])
                 self.assertIs(task.default_config[ADVANCED], False)
@@ -97,6 +103,14 @@ class LayoutTests(unittest.TestCase):
                 for key in keys:
                     self.assertTrue(key in common or key == ADVANCED or key in folded or key in nested, key)
                 self.assertFalse(set(common) & set(folded))
+
+    def test_restore_classic_is_optional_for_tasks_switching_mode(self):
+        from src.daily_flow.battle_mode import RESTORE
+        for name in ('DailyUnifiedTask', 'TrainingTask', 'CombatTask', 'BountyTask', 'HotelTask', 'StreetHuntTask', 'WeeklyReviewTask'):
+            task = make(name)
+            self.assertIs(task.default_config[RESTORE], False)
+            self.assertIn(RESTORE, task.advanced_keys)
+            self.assertLessEqual(len(task.config_description[RESTORE]), 36)
 
     def test_table_items_land_in_advanced(self):
         vine_plan = __import__('src.daily_flow.modules.vine_plan', fromlist=['POLICY_OPTION'])
@@ -110,8 +124,9 @@ class LayoutTests(unittest.TestCase):
             'VineTask': [vine_plan.POLICY_OPTION, '使用秘密线索升级牌型', 'E_s 自动出售知情者换卡',
                          '通关后切换下一位已解锁角色', '胜利领奖后继续下一关', '失败重挑战次数', '当前关为末关',
                          '总超时（秒）'],
-            'HotelTask': ['旅馆目标阵容', '旅馆偏好属性', '旅馆流派偏好', '选人后自动登记', '旅馆智能选卡',
-                          '优先牌名', combat.ATTACK, combat.OPTIONAL['parry'], hotel_fight.DODGE, '总超时（秒）'],
+            'HotelTask': ['旅馆目标阵容', '选人后自动登记', '旅馆智能选卡', '自动刷新三选一', '伤害类型偏向',
+                          '优先牌名', combat.ATTACK, combat.OPTIONAL['parry'], hotel_fight.DODGE,
+                          '大招 Q', '技能 E', '自动放支援技', '支援技顺序', '总超时（秒）'],
         }
         for name, keys in must.items():
             with self.subTest(task=name):
@@ -120,7 +135,7 @@ class LayoutTests(unittest.TestCase):
                     self.assertIn(key, getattr(task, 'advanced_keys', ()))
         # 一键日常的目标与授权只在开启自动历练后出现；两级联动保持原样。
         daily = make('DailyUnifiedTask')
-        self.assertEqual(daily.config_type.get(AUTO, {}).get('sub_configs'), {True: [tr.TARGET, tr.ALLOW]})
+        self.assertEqual(daily.config_type.get(AUTO, {}).get('sub_configs'), {True: [GOAL, tr.TARGET, tr.ALLOW]})
         for task in (daily, make('TrainingTask')):
             self.assertEqual(task.config_type[tr.TARGET]['sub_configs'],
                              {group: [group] for group in training_options.GROUPS})
@@ -145,14 +160,20 @@ class LayoutTests(unittest.TestCase):
             self.assertNotIn('最高已解锁）', task.name)
         self.assertEqual([texts[n].name for n in ORDER],
                          ['一键日常', '自动战斗', '自动历练', '咖啡工坊', '红藤秘弈', '希尔伯特旅馆（实验）', '自动悬赏',
-                          '自动刷狼人（实验）'])
+                          '自动刷狼人（实验）', '自动采集（实验）', '自动刷怪物材料（实验）'])
         coffee, vine = texts['CoffeeTask'], texts['VineTask']
         self.assertEqual(coffee.config_description['领取次数'], '0 不领奖，每次领取按关卡消耗 4～20 点行程。')
         self.assertEqual(vine.config_description['领取次数'], '按份数计，0 不领奖，每份消耗 5 点行程。')
+        self.assertIn('下一局也会保留', vine.config_description['两倍速出牌'])
         self.assertIn('不可撤销', vine.config_description['E_s 自动出售知情者换卡'])
+        self.assertIn('高分稳过', vine.config_tooltip['E_s 自动出售知情者换卡'])
         self.assertEqual(vine.config_description['自动更换商品'], '只花本局的秘密线索，每家店最多换两次。')
         self.assertIn('不消耗行程', vine.config_description['使用秘密线索升级牌型'])
         self.assertIn('不消耗精力', texts['DailyUnifiedTask'].config_description[tr.ALLOW])
+        daily = texts['DailyUnifiedTask'].config_description
+        self.assertIn('关闭或没有可打目标时用手选副本', daily[GOAL])
+        self.assertIn('关闭看全部', daily[ONLY])
+        self.assertIn('同步修改游戏内设置，结束后不改回', daily[ONLY])
         self.assertIn('不消耗精力', texts['TrainingTask'].config_description[tr.ALLOW])
         for name in ('DailyUnifiedTask', 'TrainingTask'):
             self.assertIn('消耗', getattr(texts[name], 'config_tooltip', {}).get(tr.ALLOW, ''))
@@ -182,6 +203,7 @@ class LayoutTests(unittest.TestCase):
             self.assertIs(config['通关后进入下一关'], True)
         self.assertEqual(make('StreetHuntTask').default_config['领取次数'], 0)
         config = make('VineTask').default_config
+        self.assertIs(config['两倍速出牌'], True)
         self.assertEqual(config['红藤出牌策略'], '上游新策略 E_s')
         for key in ('使用秘密线索升级牌型', 'E_s 自动出售知情者换卡', '通关后切换下一位已解锁角色', '胜利领奖后继续下一关'):
             self.assertIs(config[key], True)
@@ -283,6 +305,76 @@ class SavedConfigTests(unittest.TestCase):
         plan = tr.estimate(dict(config, **{AUTO: True}), daily=True)
         return plan.max_runs, plan.max_energy
 
+    def test_gather_upgrade_preserves_patrol_and_explicit_modes(self):
+        from src.tasks import GatherTask as g
+        name = 'GatherTask'
+        self.assertEqual(self.load(name).config[g.MODE], g.AUTO)  # 新装
+        old = {g.gather.ROADS:['原巡逻路线'], g.gather.ROUNDS:3, g.gather.RECORD:False}
+        self.write(name, old)
+        with patch('src.daily_flow.modules.harvest_materials.require_catalog', side_effect=ValueError('无地图')):
+            task = self.load(name)
+            with patch.object(g.CombatTask, 'run') as patrol:
+                task.run()
+            patrol.assert_called_once_with()
+        disk = json.loads(self.path(name).read_text(encoding='utf-8'))
+        self.assertEqual(disk[g.MODE], g.PATROL)
+        self.assertEqual({key:disk[key] for key in old}, old)
+        self.assertEqual(self.load(name).config[g.MODE], g.PATROL)
+        for explicit in (g.AUTO, g.JSON_MODE):
+            self.write(name, {**old, g.MODE:explicit})
+            self.assertEqual(self.load(name).config[g.MODE], explicit)
+
+    def test_hotel_support_defaults_and_saved_choices(self):
+        self.write('HotelTask', {combat.ATTACK: False, hotel_fight.DODGE: False})
+        task = self.load('HotelTask')
+        self.assertEqual(task.config_type['支援技顺序'], {
+            'type': 'drop_down', 'options': ['轮流', '2 号优先', '3 号优先', '4 号优先']})
+        for key in ('大招 Q', '技能 E'):
+            self.assertEqual(task.config_description[key], '默认交给游戏处理。')
+        for key, value in {combat.ATTACK: False, hotel_fight.DODGE: False, '大招 Q': False, '技能 E': False,
+                           '自动放支援技': True, '支援技顺序': '轮流'}.items():
+            self.assertEqual(task.config[key], value)
+        saved = {'大招 Q': True, '技能 E': True, '自动放支援技': False, '支援技顺序': '4 号优先'}
+        self.write('HotelTask', saved)
+        config = self.load('HotelTask').config
+        self.assertEqual({k: config[k] for k in saved}, saved)
+
+    def test_daily_goal_defaults_only_fill_missing_settings(self):
+        name = 'DailyUnifiedTask'
+        saved = {AUTO: True, tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE, tr.ALLOW: True,
+                 tr.RATE: tr.DOUBLE, tr.BUDGET: 120, tr.RESERVE: 30, tr.energy_refill.LIMIT: 2}
+        for switches in ({}, {GOAL: False}, {ONLY: False}, {GOAL: True, ONLY: False},
+                         {GOAL: False, ONLY: True}, {GOAL: False, ONLY: False}):
+            with self.subTest(switches=switches):
+                self.write(name, {**saved, **switches})
+                expected = {**saved, GOAL: False, ONLY: True, **switches}   # 自己选过副本的不替他换
+                task = self.load(name)
+                self.assertEqual(self.daily_cap(task.config), (2, 120))
+                disk = json.loads(self.path(name).read_text(encoding='utf-8'))
+                for config in (task.config, disk, self.load(name).config):
+                    self.assertEqual({key: config[key] for key in expected}, expected)
+
+    def test_daily_goal_is_on_after_an_update_when_no_dungeon_was_chosen(self):
+        from src.daily_flow import consumption_plan as cp
+        for saved, on in (({AUTO: True}, True), ({}, True), ({AUTO: False, '日常筹备': tr.EXERCISE}, True),
+                          ({AUTO: True, tr.TARGET: '日常筹备', '日常筹备': training_options.CHOOSE}, True),
+                          ({AUTO: True, cp.TRAIN_MODE_KEY: cp.MODE_ALL}, True),
+                          ({AUTO: True, cp.TRAIN_MODE_KEY: cp.MODE_ALL,
+                            cp.TRAIN_ALL_PLAN_KEY: cp.training_all_to_config([tr.EXERCISE])}, False),
+                          ({AUTO: True, cp.TRAIN_MODE_KEY: cp.MODE_COUNT}, False)):
+            with self.subTest(saved=saved):
+                self.write('DailyUnifiedTask', {'邮件': True, **saved})
+                task = self.load('DailyUnifiedTask')
+                self.assertEqual((task.config[GOAL], task.config[ONLY]), (on, True))
+
+    def test_daily_goal_without_spending_consent_cannot_start_training(self):
+        self.write('DailyUnifiedTask', {AUTO: True, tr.energy_refill.LIMIT: 2, tr.BUDGET: 120})
+        task = self.load('DailyUnifiedTask')
+        self.assertEqual((task.config[GOAL], task.config[ONLY], task.config[tr.ALLOW]), (True, True, False))
+        self.assertFalse(tr.authorized(task))
+        self.assertEqual(self.daily_cap(task.config), (0, 0))
+        self.assertNotIn('training', [module.module_id for module in task.build_modules()])
+
     def test_interrupted_migration_never_widens_on_restart(self):
         # 审查用例 B：迁移进行中进程中断，重启后不能按新格式把预算 180 当上限。
         import src.tasks.DailyUnifiedTask as module
@@ -346,6 +438,21 @@ class SavedConfigTests(unittest.TestCase):
                 self.assertEqual(dict(task.config), task.default_config)
                 self.assertTrue(self.path(name).exists())
 
+    def test_minimap_permission_is_local_and_off_for_new_and_old_settings(self):
+        for name in ORDER:
+            with self.subTest(task=name):
+                task = self.load(name)
+                if name not in ('StreetHuntTask', 'BountyTask', 'GatherTask', 'HerdTask'):
+                    self.assertNotIn(MAP_LOCK, task.default_config)
+                    continue
+                self.assertIs(task.config.get(MAP_LOCK), False)
+                self.write(name, {'总超时（秒）': 450})
+                old = self.load(name).config
+                self.assertEqual(old['总超时（秒）'], 450)
+                self.assertIs(old.get(MAP_LOCK), False)
+                old[MAP_LOCK] = True
+                self.assertIs(self.load(name).config[MAP_LOCK], True)
+
     def test_hotel_difficulty_default_and_saved_choices(self):
         self.assertEqual(self.load('HotelTask').config['旅馆难度'], '最低')
         for mode in ('最低', '最高', '最高-X', '难度 IV'):
@@ -358,6 +465,16 @@ class SavedConfigTests(unittest.TestCase):
             self.write('HotelTask', {'旅馆层级': level})
             self.assertEqual(self.load('HotelTask').config['旅馆层级'], level)
 
+    def test_hotel_strategy_migration_preserves_support_and_paid_refresh_choices(self):
+        for old, mode in [('输出优先', '伤害'), ('固定中间', '平衡'), ('生存优先', '保守')]:
+            with self.subTest(old=old):
+                self.write('HotelTask', {'旅馆选牌策略': old, '催化剂流派': '技能', '自动刷新三选一': False,
+                                         '自动放支援技': False, '支援技顺序': '4 号优先'})
+                expected = {'旅馆选牌策略': mode, '伤害类型偏向': '技能', '自动刷新三选一': False,
+                            '自动放支援技': False, '支援技顺序': '4 号优先', '大招 Q': False, '技能 E': False}
+                for config in (self.load('HotelTask').config, self.load('HotelTask').config):
+                    self.assertEqual({k: config[k] for k in expected}, expected)
+
     def test_hotel_free_rewards_default_on_and_keep_saved_off(self):
         key = '领取旅馆免费奖励'
         self.write('HotelTask', {'刷取次数': 2})
@@ -366,6 +483,34 @@ class SavedConfigTests(unittest.TestCase):
         self.assertIn(key, task.advanced_keys)
         task.config[key] = False
         self.assertIs(self.load('HotelTask').config[key], False)
+
+    def test_hotel_refresh_default_on_keeps_saved_off_and_legacy_free_migrates_off(self):
+        key = '自动刷新三选一'
+        self.write('HotelTask', {'刷取次数': 1})
+        task = self.load('HotelTask')
+        self.assertIs(task.config[key], True)
+        self.assertIn(key, task.advanced_keys)
+        self.write('HotelTask', {key: False})
+        self.assertIs(self.load('HotelTask').config[key], False)
+        self.write('HotelTask', {'自动使用免费刷新': True})
+        migrated = self.load('HotelTask')
+        self.assertIs(migrated.config[key], False)
+        self.assertNotIn('自动使用免费刷新', migrated.config)
+
+    def test_hotel_refresh_migration_error_never_authorizes_paid_refresh(self):
+        name, paid = 'HotelTask', '自动刷新三选一'
+        # 老版仅免费授权 + 非法（不可哈希）策略，迁移会在旧免费键处理前抛出 TypeError。
+        for old_free in (True, False):
+            with self.subTest(old_free=old_free):
+                self.write(name, {'自动使用免费刷新': old_free, '旅馆选牌策略': []})
+                task = self.load(name)
+                self.assertIs(task.config[paid], False)
+                disk = json.loads(self.path(name).read_text(encoding='utf-8'))
+                self.assertIs(disk[paid], False)
+                self.assertIs(self.load(name).config[paid], False)
+        # 正常新配置仍保留维护者明确默认开启。
+        self.write(name, {})
+        self.assertIs(self.load(name).config[paid], True)
 
     def test_vine_old_defaults_migrate_once(self):
         policy, shop, sale = '红藤出牌策略', '使用秘密线索升级牌型', 'E_s 自动出售知情者换卡'
@@ -438,6 +583,13 @@ class SavedConfigTests(unittest.TestCase):
                 start()
                 log.assert_called_once_with('没开用线索升级牌型，后面的关容易打不过')
                 run.assert_called_once()
+
+    def test_vine_speed_default_and_saved_off(self):
+        self.write('VineTask', {'领取次数': 0})
+        task = self.load('VineTask')
+        self.assertIs(task.config['两倍速出牌'], True)
+        task.config['两倍速出牌'] = False
+        self.assertIs(self.load('VineTask').config['两倍速出牌'], False)
 
     def test_vine_refresh_default_and_saved_off(self):
         key = '自动更换商品'
@@ -575,6 +727,9 @@ class OffscreenFormTests(unittest.TestCase):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
+        from src.look import style
+        style.fill()
+        cls.addClassCleanup(style.restore)
         cls.installed = bool(task_settings and task_settings.install())
 
     def setUp(self):
@@ -602,6 +757,73 @@ class OffscreenFormTests(unittest.TestCase):
     def test_installed_once(self):
         self.assertTrue(self.installed)
         self.assertTrue(settings().install())
+
+    def test_daily_timer_does_not_write_task_config(self):
+        from PySide6.QtCore import QTime, QTimer
+        from PySide6.QtWidgets import QTimeEdit
+        from ok.ui.qt.kit import Button, Dialog, Label, Switch
+        from src import daily_timer as timer
+
+        task, form = self.form('DailyUnifiedTask')
+        before = dict(task.config)
+        buttons = [b for b in form.findChildren(Button) if b.text() == '定时开始']
+        self.assertEqual(len(buttons), 1)
+        calls = []
+
+        def send(dialog, action, at, done):
+            calls.append((action, at))
+            if action in ('read', 'remove'):
+                done(timer.State('未开启'))
+            else:
+                done(timer.State('从 Windows 读回', at))
+
+        self.enterContext(patch.object(timer, 'run_request', send))
+        self.enterContext(patch.object(timer, 'last_message', return_value=''))
+        plans = self.enterContext(patch('src.daily_flow.daily_plans.Plans')).return_value
+        plans.names, plans.timer = ('日常', '周末'), '日常'
+        buttons[0].click()
+        dialog = form.findChild(Dialog)
+        from PySide6.QtWidgets import QComboBox
+        choice = dialog.findChild(QComboBox)
+        self.assertEqual(choice.currentText(), '日常')
+        choice.textActivated.emit('周末')
+        plans.set_timer.assert_called_once_with('周末')
+        switch, clock = dialog.findChild(Switch), dialog.findChild(QTimeEdit)
+        self.assertFalse(switch.isChecked())
+        clock.setTime(QTime(7, 20))
+        self.assertEqual(calls, [('read', '05:30')])
+        switch.click()
+        self.assertTrue(any(label.text() == '从 Windows 读回' for label in dialog.findChildren(Label)))
+        clock.setTime(QTime(8, 30))
+        delay = next(t for t in dialog.findChildren(QTimer) if t.isActive() and t.isSingleShot())
+        delay.timeout.emit()
+        switch.click()
+        self.assertEqual(calls[1:], [('create', '07:20'), ('change', '08:30'), ('remove', '08:30')])
+        self.assertEqual(dict(task.config), before)
+        dialog.accept()
+        _, other = self.form('TrainingTask')
+        self.assertFalse(any(b.text() == '定时开始' for b in other.findChildren(Button)))
+
+    def test_daily_timer_repair_and_refresh_require_a_click(self):
+        from ok.ui.qt.kit import Button, Switch
+        from src import daily_timer as timer
+        from src.daily_timer_ui import show_settings
+        _, form = self.form('DailyUnifiedTask')
+        plans = self.enterContext(patch('src.daily_flow.daily_plans.Plans')).return_value
+        plans.names, plans.timer = ('日常',), '日常'
+        replies = iter((timer.State(timer.TIMEOUT, error=True), timer.State('目录已移动', '06:00', repair=True),
+                        timer.State('已登记', '06:00')))
+        with patch.object(timer, 'run_request', side_effect=lambda d, a, t, done: done(next(replies))) as send, \
+                patch.object(timer, 'last_message', return_value=''):
+            dialog = show_settings(form)
+            self.assertFalse(dialog.findChild(Switch).isEnabled())
+            fix = next(b for b in dialog.findChildren(Button) if b.text() == '刷新')
+            fix.click()
+            self.assertEqual(fix.text(), '重新设置')
+            fix.click()
+            self.assertTrue(fix.isHidden())
+            self.assertEqual([call.args[1] for call in send.call_args_list], ['read', 'read', 'repair'])
+            dialog.accept()
 
     def test_collapsed_by_default_and_toggle_does_not_touch_saved_config(self):
         expected = first_screen()
@@ -636,6 +858,19 @@ class OffscreenFormTests(unittest.TestCase):
                 self.assertEqual(self.visible(form), shown)
                 self.assertTrue(row.title_label.text().endswith('▸'))
 
+    def test_hotel_lead_on_first_screen(self):
+        task, form = self.form('HotelTask', {'旅馆自动选人': False})
+        keys = self.visible(form)
+        self.assertEqual(keys[keys.index('旅馆自动选人') + 1], '主 C')
+        self.assertEqual(task.config['主 C'], '跟随队伍')
+        options = ['跟随队伍', '灰姑娘', '侦探', '阿芙', '雷可司', '边沁']
+        self.assertEqual(task.config_type['主 C']['options'], options)
+        combo = form.config_widget_by_key['主 C'].combo_box
+        for i, name in enumerate(options):
+            combo.setCurrentIndex(i)
+            self.assertEqual(task.config['主 C'], name)
+        self.assertEqual(self.form('HotelTask')[0].config['主 C'], '边沁')
+
     def test_hotel_offset_only_for_highest_minus(self):
         task, form = self.form('HotelTask')
         combo = form.config_widget_by_key['旅馆难度'].combo_box
@@ -646,6 +881,54 @@ class OffscreenFormTests(unittest.TestCase):
             self.assertEqual('X（降低档数）' in self.visible(form), options[index] == '最高-X')
             self.assertEqual(task.config['旅馆难度'], options[index])
 
+    def test_gather_local_route_choices_follow_the_opened_file(self):
+        from src.daily_flow.modules import harvest_lines
+        from src.daily_flow.modules.exploration import pack
+        from src.tasks import GatherTask as ui
+
+        root = Path(self.folder)
+        source = root / 'synthetic-map-lines.json'
+        row = {'entry':'fake-port','material':'合成材料','stops':[['fake-id', [[0, 0], [1, 0]]]]}
+        data = {'map_version':pack.SUPPORTED_VERSION, 'lines':{'甲':row}, 'combos':{'组合':['甲']}}
+        source.write_text(json.dumps(data), encoding='utf-8')
+        self.enterContext(patch.object(harvest_lines, 'SOURCE', source))
+        self.enterContext(patch.object(harvest_lines, 'CONFIG_ROOT', root))
+
+        task, form = self.form('GatherTask')
+        mode = form.config_widget_by_key[ui.MODE].combo_box
+        mode.setCurrentIndex(ui.OPTIONS.index(ui.PRESET))
+        self.assertEqual(task.config[ui.MODE], ui.PRESET)
+        self.assertIn(ui.LINES, self.visible(form))
+        editor = form.config_widget_by_key[ui.LINES]
+        self.assertEqual(editor.options, ['组合', '甲'])
+        editor.check_boxes[0].setChecked(True)
+        editor.check_boxes[1].setChecked(True)
+        self.assertEqual(harvest_lines.selection(harvest_lines.catalog(), task.config[ui.LINES]), ['甲'])
+
+        same, kept = self.form('GatherTask')
+        self.assertEqual(same.config[ui.LINES], ['组合', '甲'])
+        self.assertTrue(all(b.isChecked() for b in kept.config_widget_by_key[ui.LINES].check_boxes))
+        row['entry'] = 'different-port'
+        source.write_text(json.dumps(data), encoding='utf-8')
+        changed, cleared = self.form('GatherTask')
+        self.assertEqual(changed.config[ui.MODE], ui.PRESET)
+        self.assertEqual(changed.config[ui.LINES], [])
+        self.assertFalse(any(b.isChecked() for b in cleared.config_widget_by_key[ui.LINES].check_boxes))
+        saved = json.loads((root / 'GatherTask.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved[ui.LINES], [])
+        self.assertEqual(saved[ui.LINE_DIGEST], harvest_lines.catalog().digest)
+
+    def test_minimap_switch_and_tip_are_visible_before_expanding(self):
+        for name in ('StreetHuntTask', 'BountyTask', 'GatherTask', 'HerdTask'):
+            with self.subTest(task=name):
+                task, form = self.form(name, {'操作方式':'巡逻点路线'} if name=='GatherTask' else None)
+                self.assertIn(MAP_LOCK, self.visible(form))
+                row = form.config_widget_by_key[MAP_LOCK]
+                self.assertFalse(row.switch_button.isChecked())
+                self.assertIn('锁定玩家视角', task.config_description[MAP_LOCK])
+                self.assertIn('游戏会保留', task.config_description[MAP_LOCK])
+                self.assertIn('设置 → 其他 → 小地图锁定', row.toolTip())
+
     def test_tooltips_reach_rows(self):
         task, form = self.form('VineTask')
         row = form.config_widget_by_key['E_s 自动出售知情者换卡']
@@ -655,11 +938,11 @@ class OffscreenFormTests(unittest.TestCase):
 
     def test_daily_switch_reveals_two_level_dropdowns(self):
         task, form = self.form('DailyUnifiedTask')
-        hidden = {tr.TARGET, tr.ALLOW, *training_options.GROUPS}
+        hidden = {GOAL, ONLY, tr.TARGET, tr.ALLOW, *training_options.GROUPS}
         self.assertFalse(hidden & set(self.visible(form)))
         form.config_widget_by_key[AUTO].switch_button.setChecked(True)
         shown = self.visible(form)
-        self.assertEqual(shown[:5], [AUTO, tr.TARGET, training_options.DEFAULT_GROUP, tr.ALLOW, ADVANCED])
+        self.assertEqual(shown[:7], [AUTO, GOAL, ONLY, tr.TARGET, training_options.DEFAULT_GROUP, tr.ALLOW, ADVANCED])
         self.assertEqual([g for g in training_options.GROUPS if g in shown], [training_options.DEFAULT_GROUP])
         target = form.config_widget_by_key[tr.TARGET].combo_box
         target.setCurrentIndex(list(training_options.GROUPS).index('潜质探索'))

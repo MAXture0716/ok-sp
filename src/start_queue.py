@@ -25,8 +25,28 @@ def busy(executor):
             or default_lease_manager().held)
 
 
+begun = False  # 这次打开助手后开始过没有。开始过又停着，是玩家自己停的，不替他开
+
+
+def note_begin(paused):
+    """跟着执行器的暂停事件记一笔。"""
+    global begun
+    begun = begun or not paused
+
+
+def live_on(executor):
+    """开着的实时辅助。常驻任务里还有隐藏的取帧任务，不算。"""
+    return [task for task in getattr(executor, 'trigger_tasks', None) or ()
+            if task.enabled and getattr(task, 'live_assist', False)]
+
+
+def due(executor):
+    """开关开着就该在看画面。助手刚打开、还没开始过时，等游戏连上就替玩家开始。"""
+    return not begun and executor.paused and bool(live_on(executor))
+
+
 def start_watching(executor, controller):
-    """手动打开实时辅助时只唤醒执行器，不走会启动游戏的流程。"""
+    """打开实时辅助时只唤醒执行器，不走会启动游戏的流程。"""
     if (executor.paused and not controller.starting and executor.exclusive_owner is None
             and executor.current_task is None and not executor.onetime_task_queue
             and not busy(executor) and executor.connected()):

@@ -10,6 +10,8 @@ install() 让 OK 的 FeatureSet 在帧来自其他尺寸时，取原尺寸及附
 1920×1080 客户区只比一次，行为不变。阈值、唯一性和搜索区域都沿用调用方的参数。
 """
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from time import monotonic
 
 TEMPLATE_SCALES = (.99, 1.01, .98, 1.02, .97, 1.03)
@@ -21,6 +23,17 @@ _cache = {}
 _learned = {}       # (模板名, 模板尺寸, 灰度, 客户区) -> [已确认的比例, 上次全面查找的时间]
 _lock = threading.Lock()
 _installed = []
+_compare_scales = ContextVar('compare_scales', default=False)
+
+
+@contextmanager
+def compare_scales():
+    """比较不同模板的得分时，各自取当前帧的最佳比例，不沿用或更新历史比例。"""
+    token = _compare_scales.set(True)
+    try:
+        yield
+    finally:
+        _compare_scales.reset(token)
 
 
 def scaled_template(template, s):
@@ -68,7 +81,8 @@ def install():
         shape = kw['template'].shape[:2] if kw.get('template') is not None else None
         key = (category_name, shape, bool(kw.get('use_gray_scale')), source_size())
         known = _learned.get(key)
-        plain = (kw.get('mask_function') is None and kw.get('box') is None and kw.get('x', -1) != -1
+        plain = (not _compare_scales.get() and kw.get('mask_function') is None
+                 and kw.get('box') is None and kw.get('x', -1) != -1
                  and getattr(self.feature_dict.get(category_name), 'mask', None) is None)
         if known is not None and plain:
             # 同一控件在同一分辨率下比例固定：先只按记住的比例比一次。

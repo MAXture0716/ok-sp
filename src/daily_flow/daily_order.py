@@ -168,4 +168,10 @@ def progress(task):
         info = dict(getattr(task, 'info', None) or {})
         out[now[0]] = (('now', _news(now[0], info, note), monotonic() - now[1]) if running
                        else ('fail', '中途停止', 0.))
+    for module in getattr(task, '_planned_modules', ()):
+        key = KEYS[module.module_id]
+        if key in out:
+            state, text, seconds = out[key]
+            if state != 'wait':
+                out[key] = (state, f'{module.detail} · {text}', seconds)
     return {key: out[key] for key in order if key in out}

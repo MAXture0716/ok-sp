@@ -7,6 +7,8 @@ import contextlib
 import gc
 import importlib.util
 import io
+import json
+import os
 import subprocess
 import sys
 import unittest
@@ -15,8 +17,11 @@ from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+from ok.task.task import BaseTask
+
 from src import game_start
 from src.config import GAME_CLASS, GAME_EXE
+from src.daily_flow.failure import Kind, known_cause
 from tests.test_startup_resize import FULL_HD, StartHarness, np
 
 MAIN, GAME, TAPTAP, HELPER = 500, 42, 700, 800
@@ -172,11 +177,13 @@ class LauncherCase(StartHarness):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name).resolve()
+        # 按钮读不到时也不截取真实桌面。读图点击由 test_game_start 单独验证。
+        self.enterContext(patch.object(game_start, '_capture_launcher_rect', return_value=None))
         self.start_world()
 
-    def start_world(self, timeout=120.0, shortcut=True):
+    def start_world(self, timeout=120.0, shortcut=True, resize=None):
         """游戏未运行、TapTap 快捷方式存在。时间由 advance 推进，at() 安排之后的变化。"""
-        self.build(FULL_HD, timeout=timeout)
+        self.build(FULL_HD, timeout=timeout, resize=resize)
         self.world = world = World(self.folder)
         self.com, self.pressed = [], False
         self.window.exists = False       # 截图须在游戏出现后由 OK 刷新才可用
@@ -270,8 +277,302 @@ class LauncherCase(StartHarness):
 
 
 @unittest.skipIf(np is None, '需要 NumPy 与 OpenCV')
+class RegisteredLauncherTest(LauncherCase):
+    def setUp(self):
+        super().setUp()
+        self.entries = {}
+
+        def open_key(hive, key, reserved, access):
+            prefix = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\'
+            self.assertTrue(key.startswith(prefix))
+            root = self.entries.get((hive, key[len(prefix):], access))
+            if root is None:
+                raise FileNotFoundError
+            return contextlib.nullcontext({'InstallLocation': str(root)})
+
+        registry = SimpleNamespace(HKEY_LOCAL_MACHINE='机器', HKEY_CURRENT_USER='用户',
+                                   KEY_WOW64_64KEY=64, KEY_WOW64_32KEY=32, KEY_READ=1,
+                                   OpenKey=Mock(side_effect=open_key), QueryValueEx=lambda key, name: (key[name], 1))
+        self.enterContext(patch.dict(sys.modules, {'winreg': registry}))
+        self.lookup = registry.OpenKey
+        self.save_game('自选目录')
+
+    def save_game(self, folder):
+        path = self.world.exe(folder + '/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE)
+        self.manager.config['pc_full_path'] = self.desktop.path = self.game_path = str(path)
+        self.game_folder = path.parents[3]
+
+    def register(self, entry, hive='机器', view=64):
+        launcher = self.world.exe(entry)
+        self.entries[hive, launcher.parent.name, view | 1] = launcher.parent
+        return launcher
+
+    def monitor(self, entry, folder, version='1.2.8.2416'):
+        file = self.world.exe(Path(entry).parent / version / 'hesdk_monitor_meta.json')
+        file.write_text(json.dumps({'scan_dir': (folder / 'SilverPalace/Saved/Crashes').as_posix()}), encoding='utf8')
+        return file
+
+    def test_only_registered_launcher_and_same_client_ignoring_case(self):
+        launcher = self.register(NATIVE_EXE, '用户', 32)
+        self.desktop.path = self.game_path.upper()
+        self.on_open = lambda: self.show(own_label(), versioned_launcher(NATIVE_EXE))
+        self.assert_started()
+        self.assertEqual(self.opened, [str(launcher)])
+
+    def test_cn_monitor_selects_one_install_across_registry_views(self):
+        launcher = self.register(NATIVE_EXE)
+        self.register(NATIVE_EXE, '机器', 32)
+        self.register(GLOBAL_EXE)
+        self.monitor(NATIVE_EXE, self.game_folder)
+        self.on_open = lambda: self.show(own_label(), NATIVE_EXE)
+        self.assert_started()
+        self.assertEqual(self.opened, [str(launcher)])
+
+    def test_other_launcher_window_cannot_take_over(self):
+        self.register(NATIVE_EXE)
+        button = own_label()
+        self.on_open = lambda: self.show(button, '别处/Launcher.exe')
+        self.assert_no_click('安装目录不符', button)
+
+    def test_latest_monitor_selects_global_and_ignores_stale_cn_match(self):
+        self.register(NATIVE_EXE)
+        launcher = self.register(GLOBAL_EXE, '用户')
+        old = self.monitor(NATIVE_EXE, self.game_folder, '1.2.9.0')
+        os.utime(old, (1, 1))
+        self.monitor(NATIVE_EXE, self.game_folder.with_name('Silver Palace 2'))
+        self.monitor(GLOBAL_EXE, self.game_folder)
+        self.on_open = lambda: self.show(own_label(), versioned_launcher(GLOBAL_EXE), title='白银之城Global')
+        self.assert_started()
+        self.assertEqual(self.opened, [str(launcher)])
+
+    def test_two_entries_without_unique_match_stop_and_log_once(self):
+        self.register(NATIVE_EXE)
+        self.register(GLOBAL_EXE)
+        with patch.object(self.windows, '_log') as log:
+            self.assertFalse(self.start())
+        self.assertIn('未找到可核验的官方启动入口', self.error())
+        log.assert_called_once_with(self.error())
+        self.assertEqual(self.opened, [])
+
+    def test_unusable_or_conflicting_metadata_cannot_choose(self):
+        self.register(NATIVE_EXE)
+        self.register(GLOBAL_EXE)
+        file = self.monitor(NATIVE_EXE, self.game_folder)
+        valid = file.read_bytes()
+        for data in (b'{', b'[]', b' ' * 65536 + valid, b'{"scan_dir": "other"}', valid):
+            with self.subTest(size=len(data)):
+                file.write_bytes(data)
+                if data == valid:
+                    self.monitor(GLOBAL_EXE, self.game_folder)
+                with self.assertRaisesRegex(RuntimeError, '未找到可核验'):
+                    game_start.request_start(self.folder, (), self.opened.append, game_path=self.game_path,
+                                             open_launcher=self.opened.append)
+        self.assertEqual(self.opened, [])
+
+    def test_refuses_wrong_folder_missing_file_and_redirected_launcher(self):
+        launcher = self.register(NATIVE_EXE)
+        other = self.world.exe('别处/Launcher.exe')
+        key = next(iter(self.entries))
+        self.entries[key] = other.parent
+        self.assertIsNone(game_start._registered_launcher(self.game_path))
+        self.entries[key] = launcher.parent
+        resolve = Path.resolve
+        with patch.object(Path, 'resolve', lambda path, **kw: other if path == launcher else resolve(path, **kw)):
+            self.assertIsNone(game_start._registered_launcher(self.game_path))
+        launcher.unlink()
+        self.assertIsNone(game_start._registered_launcher(self.game_path))
+
+    def test_missing_or_nonstandard_client_skips_registry(self):
+        self.register(NATIVE_EXE)
+        Path(self.game_path).unlink()
+        for path in (self.game_path, self.world.exe(GAME_EXE)):
+            self.assertIsNone(game_start._registered_launcher(path))
+        self.lookup.assert_not_called()
+
+    def test_client_under_one_server_cannot_use_the_other(self):
+        for entry, other in ((NATIVE_EXE, GLOBAL_EXE), (GLOBAL_EXE, NATIVE_EXE)):
+            self.entries.clear()
+            self.register(other)
+            self.save_game(str(Path(entry).parent / '自选目录'))
+            self.assertIsNone(game_start._registered_launcher(self.game_path))
+
+    def test_refused_signature_opens_nothing(self):
+        launcher = self.register(NATIVE_EXE)
+        self.world.unsigned.add(launcher)
+        self.assertFalse(self.start())
+        self.assertIn('签名', self.error())
+        self.assertEqual(self.world.signature_checks, [str(launcher)])
+        self.assertEqual(self.opened, [])
+
+    def test_another_local_client_cannot_take_over(self):
+        launcher = self.register(NATIVE_EXE)
+        self.desktop.path = str(self.world.exe('另一份/' + GAME_EXE))
+        self.on_open = lambda: setattr(self.world, 'game_window', True)
+        self.assertFalse(self.start())
+        self.assertIn('安装目录不符', self.error())
+        self.assertEqual(self.opened, [str(launcher)])
+        self.assertEqual(self.approved, [])
+
+    def test_taptap_layout_still_uses_shortcut(self):
+        self.register(NATIVE_EXE)
+        self.save_game('754910/taptap')
+        self.on_open = lambda: self.show(own_label())
+        self.assert_started()
+        self.lookup.assert_not_called()
+        self.assertEqual(self.opened, [game_start.TAPTAP_URL])
+
+    def test_standard_install_never_queries_registry(self):
+        self.save_game('SilverPalaceLauncherCN')
+        launcher = self.world.exe(NATIVE_EXE)
+        self.on_open = lambda: self.show(own_label(), NATIVE_EXE)
+        self.assert_started()
+        self.lookup.assert_not_called()
+        self.assertEqual(self.opened, [str(launcher)])
+
+    def test_log_omits_user_path_in_start_error(self):
+        launcher = self.register(NATIVE_EXE)
+        self.on_open = Mock(side_effect=PermissionError(r'无法打开 C:\Users\玩家甲\Launcher.exe'))
+        with patch.object(self.windows, '_log') as log:
+            self.assertFalse(self.start())
+        self.assert_stopped('Windows 未接受启动器请求，请从官方入口打开游戏后重试')
+        self.assertEqual(known_cause(self.error()).kind, Kind.NOT_SUBMITTED)
+        self.assertEqual(self.opened, [str(launcher)])
+        self.assertNotIn('玩家甲', self.error())
+        log.assert_called_once_with('无法打开 〈本地路径〉')
+
+
+@unittest.skipIf(np is None, '需要 NumPy 与 OpenCV')
 class HandoverTest(LauncherCase):
     """卡面第一条：从各种起点走到游戏窗口，不重复拉起。"""
+
+    def test_loading_film_and_title_before_auto_or_requested_resize(self):
+        from src import log_overlay
+        for requested in (None, FULL_HD):
+            with self.subTest(requested=requested):
+                self.start_world(resize=requested)
+                self.show(own_label())
+                desktop = self.desktop
+                desktop.size = (2560, 1600)
+                desktop.screen = (2560, 1600)
+                desktop.titled = False
+                native = self.ctrl.resize_to_requested_size
+                self.ctrl._do_start = Mock()
+                self.windows.install_game_start(SimpleNamespace(config={'oksp_start_from_ui': True},
+                                                                start_controller=self.ctrl))
+                self.ctrl.resize_to_requested_size()  # OK 在排入启动任务前调用
+                native.assert_not_called()
+                reads, changes = [], []
+
+                def preview():
+                    now = desktop.now
+                    if now < 35:
+                        return np.zeros((1600, 2560, 3), np.uint8)
+                    frame = np.full((1600, 2560, 3), 60, np.uint8)
+                    frame[:800] = 100
+                    if now < 38:
+                        frame[1460:1466, 880:1680] = 210
+                    return frame
+
+                def ocr(**kwargs):
+                    self.assertEqual(kwargs['frame'].shape[:2], (1080, 1920))
+                    reads.append(desktop.now)
+                    if desktop.now < 40 or 42 <= desktop.now < 45:
+                        return []  # 影片和短暂出现后又消失的标题
+                    return [SimpleNamespace(name='点击进入', x=920, y=655)]
+
+                desktop.preview = preview
+                desktop.after_resize = lambda: changes.append(desktop.now)
+                task = SimpleNamespace(enabled=True, paused=False, executor=SimpleNamespace(paused=False), ocr=ocr)
+                with patch.object(log_overlay, 'push') as log:
+                    self.assertTrue(self.windows._start_game_device(self.ctrl, task=task), self.error())
+                self.assertFalse(task.already_running)
+                self.assertEqual(changes, [48])
+                self.assertEqual(reads[-4:], [45, 46, 47, 48])
+                self.assertEqual(desktop.size, requested or (2560, 1440))
+                self.assertEqual(native.call_count, int(bool(requested)))
+                self.assertEqual(desktop.events[-3:], [('frame',), ('frame',), ('approve', GAME, desktop.size)])
+                log.assert_called_once_with('游戏还在加载，等加载完再改分辨率')
+
+    def press_start(self):
+        """子会话配置改用普通桌面，从开始按钮冷启动，没有任务。40 秒时到标题页。返回识别和调窗的时刻。"""
+        self.show(own_label())
+        self.desktop.size = self.desktop.screen = (2560, 1600)
+        self.desktop.titled = False
+        reads, changes = [], []
+        picture = np.full((1600, 2560, 3), 60, np.uint8)
+        picture[:800] = 100
+        self.desktop.preview = picture.copy
+
+        def recognize(image):
+            reads.append(self.desktop.now)
+            corners = [[920, 655], [1020, 655], [1020, 695], [920, 695]]
+            return [[(corners, ('点击进入', .99))] if self.desktop.now >= 40 else []]
+        # 用真的 OCR 代码。执行器这时还停着，任务自己的 ocr 会一直等到恢复运行，不能走那条路。
+        executor = SimpleNamespace(current_task=None, current_job=None, trigger_tasks=[], paused=True,
+                                   blocked_by_pause=lambda: True, sleep=Mock(side_effect=AssertionError('在等执行器恢复')),
+                                   config={'ocr': {'default': {'lib': 'onnxocr'}}}, ocr_po_translation=None,
+                                   feature_set=None, text_fix={},
+                                   ocr_lib=lambda name='default': SimpleNamespace(ocr=recognize))
+        task = object.__new__(BaseTask)
+        task._executor, task.ocr_default_threshold = executor, .8
+        executor.onetime_tasks = [task]
+        self.og.executor = executor
+        self.desktop.after_resize = lambda: changes.append(self.desktop.now)
+        self.ctrl.start_device = self.ctrl._do_start = Mock()      # 原来的启动步骤，子会话才用
+        with patch.object(self.windows, '_use_child_backend', return_value=False):
+            self.windows.install_game_start(SimpleNamespace(
+                config={'oksp_start_from_ui': True, 'child_session': {'enabled': True}}, start_controller=self.ctrl))
+            self.assertTrue(self.ctrl.start_device(), self.error())
+        return reads, changes
+
+    def test_title_is_read_when_the_start_button_brings_no_task(self):
+        """借已登记任务的识别库，标题页看满 3 秒就调窗，不用等满 5 分钟。"""
+        reads, changes = self.press_start()
+        self.assertEqual((reads[-4:], changes), ([40, 41, 42, 43], [43]))
+        self.assertEqual(self.desktop.size, (2560, 1440))
+
+    def test_requested_size_waits_for_the_title_too(self):
+        """带 --resize 时也一样：OK 自己的调窗入口只在看满标题页以后用一次。"""
+        def native():
+            called.append(self.desktop.now)
+            return self.window.try_resize_to([FULL_HD], force=True)
+        called = []
+        self.og.ok.args['resize'] = FULL_HD
+        self.ctrl.resize_to_requested_size = native
+        reads, changes = self.press_start()
+        self.assertEqual((reads[-4:], changes, called), ([40, 41, 42, 43], [43], [43]))
+        self.assertEqual(self.desktop.size, FULL_HD)
+
+    def test_unknown_screen_falls_back_after_five_minutes(self):
+        self.show(own_label())
+        self.desktop.size = (960, 540)
+        changes = []
+        self.desktop.after_resize = lambda: changes.append(self.desktop.now)
+        self.assert_started()
+        self.assertEqual(changes, [330])  # 25 秒出现窗口，稳定 5 秒，再等 300 秒
+        self.assertEqual(self.desktop.size, FULL_HD)
+
+    def test_ocr_timeout_explains_how_to_retry_before_launch(self):
+        self.ctrl.ocr_loading = lambda: True
+        self.assertFalse(self.start())
+        self.assert_stopped('等待文字识别超时.*重启助手')
+        self.assertEqual(known_cause(self.error()).kind, Kind.TIMEOUT)
+        self.assertEqual(self.opened, [])
+
+    def test_taptap_protocol_unavailable_gives_manual_start_step(self):
+        self.on_open = Mock(side_effect=OSError('没有关联的应用'))
+        self.assertFalse(self.start())
+        self.assert_stopped('TapTap 未接受启动请求，请从官方入口打开游戏后重试')
+        self.assertEqual(known_cause(self.error()).kind, Kind.NOT_SUBMITTED)
+        self.assertEqual(self.opened, [game_start.TAPTAP_URL])
+        self.lock.unlock.assert_called_once_with()
+
+    def test_minimized_game_explains_how_to_reconnect(self):
+        self.world.game_process = self.world.game_window = self.desktop.iconic = True
+        self.assertFalse(self.start())
+        self.assert_stopped('最小化。\n请还原游戏窗口')
+        self.assertEqual(known_cause(self.error()).kind, Kind.TIMEOUT)
+        self.assertEqual(self.opened, [])
 
     def test_global_custom_button_needs_unique_enabled_uia_status(self):
         for button in (Element(PLAY, 50020, 'QLabel'),
@@ -379,6 +680,15 @@ class HandoverTest(LauncherCase):
         self.world.game_process = True
         self.assertFalse(self.start())
         self.assertRegex(self.error(), '超时.*游戏进程已启动')
+        self.assertIn('连接自检', self.error())
+        self.assertEqual(known_cause(self.error()).kind, Kind.TIMEOUT)
+
+    def test_game_process_exits_before_its_window_appears(self):
+        self.world.game_process = True
+        self.show(own_label())
+        self.at(4, lambda: setattr(self.world, 'game_process', False))
+        self.assert_no_click('游戏自己退出了')
+        self.assertEqual(self.opened, [])
 
     def test_late_button_is_checked_again(self):
         button = child_label('设备校验中')
@@ -475,6 +785,11 @@ class RefusalTest(LauncherCase):
                     self.start_world(timeout=20)
                     self.show(make(**options))
                     self.assert_no_click(pattern)
+
+    def test_offscreen_button_suggests_moving_the_launcher(self):
+        self.show(own_label(offscreen=True))
+        self.assert_no_click('移回屏幕内')
+        self.assertEqual(known_cause(self.error()).kind, Kind.TIMEOUT)
 
     def test_window_element_of_another_process(self):
         self.start_world(timeout=20)
@@ -857,8 +1172,9 @@ class OutcomeTest(LauncherCase):
         self.button.on_invoke = crash
         self.assertFalse(self.start())
         self.assertEqual(self.button.invoked, 1)
-        self.assertRegex(self.error(), '超时.*游戏启动后又关闭了')
-        self.assertEqual(sum('又关闭了' in text for text in self.notices()), 1)
+        self.assertEqual(self.error(), game_start.GAME_EXITED)
+        self.assertLess(self.desktop.now, 25)
+        self.assertNotIn(self.error(), self.notices())
 
     def test_game_window_closing_is_reported(self):
         self.show(own_label())

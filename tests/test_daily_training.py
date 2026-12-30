@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import TestCase, skipIf
 from unittest.mock import Mock, patch
 
+from src.daily_flow import consumption_plan as cp
 from src.daily_flow.actions import ActionGateway, acquire_window_lease
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.journal import NoPendingJournal
@@ -18,7 +19,7 @@ AUTO = '自动历练'  # 一键日常的历练开关（#142）
 
 try:
     import numpy as np
-    from src.daily_flow.modules import daily_training, training_run as tr
+    from src.daily_flow.modules import daily_training, training_goal as tg, training_run as tr
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
         raise
@@ -39,11 +40,13 @@ class DailyTrainingTests(TestCase):
         self.task.config[AUTO] = True  # 以下用例都已开启自动历练；默认关闭见下一项
         self.gateway = ActionGateway(self.task, NoPendingJournal())
 
-    def test_defaults_keep_training_off_until_switch_target_and_spend_are_all_set(self):
+    def test_defaults_keep_training_off_until_enabled_and_authorized(self):
         self.assertEqual(getattr(tr.training_options, 'AUTO', None), AUTO)
         default = self.task.default_config
         self.assertIs(default[AUTO], False)
-        self.assertEqual(self.task.config_type[AUTO]['sub_configs'], {True: [tr.TARGET, tr.ALLOW]})
+        self.assertEqual(self.task.config_type[AUTO]['sub_configs'], {True: [tg.GOAL, tr.TARGET, tr.ALLOW]})
+        self.assertIs(default[tg.GOAL], True)
+        self.assertIs(default[tg.ONLY], True)
         self.assertEqual(default[tr.TARGET], tr.training_options.DEFAULT_GROUP)
         self.assertEqual(default['日常筹备'], tr.training_options.CHOOSE)
         self.assertEqual(self.task.config_type[tr.TARGET]['options'], [*tr.training_options.GROUPS])
@@ -103,6 +106,7 @@ class DailyTrainingTests(TestCase):
         self.task.executor.interaction.foreground_input.assert_not_called()
 
     def test_one_receipt_then_home_before_roam(self):
+        self.task.config[tg.GOAL] = False
         self.task.config.update({tr.TARGET:'日常筹备','日常筹备':tr.EXERCISE, tr.ALLOW:True, tr.RATE:tr.DOUBLE})
         modules = self.task.build_modules()
         names = [m.module_id for m in modules]
@@ -173,13 +177,20 @@ class DailyTrainingTests(TestCase):
 
     def test_only_single_direct_button_accepts_selected_map(self):
         import numpy as np
-        frame = np.full((1080,1920,3), 228, np.uint8)
+        frame = np.full((1080,1920,3), 44, np.uint8)
+        frame[890:930, 1540:1710] = 228
+        frame[961:1013, 1420:1838] = 174, 210, 228
+        frame[975:1000, 1460:1480] = 200, 240, 250
+        frame[980:995, 1600:1650] = 44
         names = {'training_travel', 'training_travel_cost', 'training_direct_left',
                  'training_direct_right', 'training_flame_map'}
         hit = lambda name,*a,**kw: (1624,986) if name in names else None
         for target in tr.TARGETS:
             scene = tr.recognize(frame, self.task, hit, target=target)
             self.assertEqual(scene.page, 'travel' if target == '燃烧实验' else 'unknown')
+        faded = frame.copy()
+        faded[890:930, 1540:1710] = 155  # 提高对比度再叠一半黑色，标价和暗底相差 111。
+        self.assertIsNone(tr.training_targets.direct(faded, hit))
         names.remove('training_direct_left')
         self.assertIsNone(tr.training_targets.direct(frame, hit))
         names.update({'training_direct_left','training_track','training_nearby'})
@@ -224,6 +235,138 @@ class DailyTrainingTests(TestCase):
         with patch.object(tr,'monotonic',side_effect=lambda:clock[0]), self.assertRaisesRegex(RuntimeError,'直接快速移动'):
             tr.execute(self.task,native,Mock(),NoPendingJournal(),lambda reward:scene[0],lambda:None,direct_only=True)
         self.assertEqual(moves,['training_prep','training_list'])
+
+
+@skipIf(tr is None, '需要 NumPy')
+class DailyGoalTests(TestCase):
+    def setUp(self):
+        DailyTrainingTests.setUp(self)
+        self.task._daily_simple_confirmed = True
+        self.task.config[tr.ALLOW] = True
+        self.choose = self.enterContext(patch.object(tg, 'choose', return_value='纯化实验'))
+        self.back = self.enterContext(patch.object(daily_training.training_return, 'back', return_value='world'))
+        self.enterContext(patch.object(daily_training, '_back_in_world', return_value=True))
+
+    def modules(self):
+        return [m for m in self.task.build_modules() if m.module_id == 'training']
+
+    def play(self, **kwargs):
+        with acquire_window_lease() as lease:
+            return self.modules()[0].run(self.task, lease, self.gateway, **kwargs)
+
+    def test_goal_needs_both_switches_and_a_valid_spending_plan(self):
+        original = self.task.config.copy()
+        for change in ({AUTO: False}, {tr.ALLOW: False}, {cp.TRAIN_MODE_KEY: cp.MODE_NONE},
+                       {cp.TRAIN_MODE_KEY: cp.MODE_COUNT}, {cp.TRAIN_ALL_PLAN_KEY: '坏清单'}):
+            self.task.config = {**original, **change}
+            self.assertEqual(self.modules(), [], change)
+        self.choose.assert_not_called()
+        self.task.executor.interaction.foreground_input.assert_not_called()
+
+    def test_goal_leaves_weekly_plan_alone(self):
+        self.task.config.update({'自动重案回顾': True, cp.WEEK_MODE_KEY: cp.MODE_COUNT, '永恒与瞬息次数': 1})
+        modules = {m.module_id: m for m in self.task.build_modules()}
+        self.assertIn('按培养目标', modules['training'].title)
+        self.assertEqual(modules['weekly_review'].entries, (('永恒与瞬息', 1),))
+        self.choose.assert_not_called()
+
+    def test_default_goal_takes_priority_and_switching_off_uses_saved_target(self):
+        self.task.config.update({tr.TARGET: '日常筹备', '日常筹备': tr.EXERCISE})
+        with patch.object(tr, 'run_training', return_value='停在入口') as run:
+            self.assertIn('按培养目标', self.modules()[0].title)
+            self.play()
+            self.assertEqual(run.call_args.kwargs['target'], '纯化实验')
+            self.task.config[tg.GOAL] = False
+            self.play()
+            self.assertEqual(run.call_args.kwargs['target'], tr.EXERCISE)
+        self.choose.assert_called_once()
+
+    def test_unreadable_or_empty_without_backup_skips_and_continues(self):
+        for error, reason in ((tr.TrainingSkip('未读到培养目标列表'), '未读到培养目标列表'),
+                              (tg.NoGoal('没有可打目标'), '没选备用副本')):
+            self.choose.side_effect = error
+            self.task.config[cp.TRAIN_ALL_PLAN_KEY] = cp.training_all_to_config(
+                () if isinstance(error, tg.NoGoal) else ('资金筹集',))
+            follower = SimpleNamespace(module_id='roam', title='漫游', order=40, supports_menu=True,
+                                       evidence_level=EvidenceLevel.PC_TEST, run=Mock(return_value=ModuleResult(
+                                           'roam', ModuleStatus.COMPLETED, returned_home=True)))
+            with patch.object(tr, 'run_training') as run:
+                report = DailyOrchestrator(self.task, [*self.modules(), follower], self.gateway).run()
+            self.assertEqual(report.modules[0].status, ModuleStatus.SKIPPED_NO_WORK)
+            self.assertIn(reason, report.modules[0].note)
+            self.assertEqual(report.action_count, 0)
+            run.assert_not_called()
+            follower.run.assert_called_once()
+        self.assertEqual(self.back.call_count, 2)
+
+    def test_no_goal_keeps_the_list_and_reports_fallback(self):
+        from src.daily_flow.report import DailyReport, result_rows
+        self.choose.side_effect = tg.NoGoal('没有可打目标')
+        entries = (('资金筹集', 30), ('动机分析', 60))
+        self.task.config.update({cp.TRAIN_MODE_KEY: cp.MODE_COUNT, tr.RATE: cp.RATE_AUTO,
+                                 cp.TRAIN_COUNT_PLAN_KEY: cp.training_count_to_config(entries)})
+        def play(*args, receipt, charge_limits, **kw):
+            receipt.verified = receipt.submitted = receipt.exited = True
+            receipt.charged = charge_limits[0]
+            return '已核验'
+
+        with patch.object(tr, 'run_training', side_effect=play) as run:
+            result = self.play()
+        self.choose.assert_called_once()
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual([(c.kwargs['target'], c.kwargs['charge_limits']) for c in run.call_args_list],
+                         [('资金筹集', (30,)), ('动机分析', (60,))])
+        report = DailyReport.create()
+        report.modules.append(result)
+        self.assertIn('改打', str(result_rows(report)))
+        self.assertIn('动机分析', result.title)
+
+    def test_unavailable_needs_safe_return_and_shares_potions(self):
+        self.choose.side_effect = ['资金筹集', '纯化实验']
+        self.task.config[cp.TRAIN_MODE_KEY] = cp.MODE_LEGACY
+        with patch.object(tg, 'leave', return_value=True) as leave, patch.object(
+                tr, 'run_training', side_effect=[tr.TargetUnavailable('没有副本直达按钮'), '停在入口']) as run:
+            result = self.play()
+        leave.assert_called_once()
+        self.assertEqual(self.choose.call_args.args[-1], ['资金筹集'])
+        first, second = (c.kwargs for c in run.call_args_list)
+        self.assertIs(first['potions'], second['potions'])
+        self.assertEqual(second['chosen'](), '纯化实验')
+        self.assertIn('纯化实验', result.title)
+
+    def test_no_second_return_or_retry_when_leave_failed(self):
+        with patch.object(tg, 'leave', return_value=False), patch.object(
+                tr, 'run_training', side_effect=tr.TargetUnavailable('没有副本直达按钮')):
+            self.assertEqual(self.play().status, ModuleStatus.NOT_RETURNED)
+        self.choose.assert_called_once()
+        self.back.assert_not_called()
+
+    def test_authorization_withdrawn_while_reading_never_starts_training(self):
+        def withdraw(*args):
+            self.task.config[tr.ALLOW] = False
+            return '纯化实验'
+        self.choose.side_effect = withdraw
+        with patch.object(tr, 'run_training') as run:
+            self.assertEqual(self.play().status, ModuleStatus.FAILED)
+        run.assert_not_called()
+
+    def test_window_resume_keeps_selected_target(self):
+        self.task.wait_window_ready = Mock(return_value=True)
+        self.task.recover_daily = Mock(return_value=None)
+        self.task.config[cp.TRAIN_ALL_PLAN_KEY] = cp.training_all_to_config(('资金筹集',))
+        def train(*args, receipt, **kwargs):
+            if run.call_count == 1:
+                raise blocked('所选窗口不在前台，已停止输入。')
+            receipt.verified = receipt.submitted = receipt.exited = True
+            return '已核验'
+
+        with patch.object(tr, 'run_training', side_effect=train) as run:
+            report = DailyOrchestrator(self.task, self.modules(), self.gateway).run()
+        self.choose.assert_called_once()
+        self.assertEqual([c.kwargs['target'] for c in run.call_args_list], ['纯化实验'] * 2)
+        self.assertEqual(report.verified_count, 1)
+        self.assertIn('纯化实验', report.modules[0].title)
+        self.assertNotIn('资金筹集', report.modules[0].title)
 
 
 class PendingJournal(NoPendingJournal):

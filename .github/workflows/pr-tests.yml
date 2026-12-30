@@ -1,4 +1,9 @@
 name: PR tests
+# 云端发布用运行标题核对 PR 号和主线，用 API 返回的 head_sha 核对版本提交。
+run-name: >-
+  ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release/v')) &&
+  format('Release PR {0} @ {1}', inputs.pr || github.event.pull_request.number, inputs.base || github.event.pull_request.base.sha)
+  || github.event.pull_request.title }}
 
 on:
   pull_request:
@@ -34,11 +39,11 @@ jobs:
     name: Windows 离线测试（第 ${{ matrix.part }} 组）
     if: github.event_name == 'pull_request' || (github.repository == 'Xicheng-Z/ok-sp' && startsWith(github.ref, 'refs/heads/release/v'))
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 16
     strategy:
       fail-fast: false
       matrix:
-        # 按文件名末尾分组，把耗时长的红藤测试分开；新增的测试文件会自动进其中一组。
+        # 按文件名末尾分组。第 4 组分担较慢的 n、p 结尾用例，和 release.yml 保持一致。
         include:
           - part: 1
             pattern: 'test*[!o-z][de].py'
@@ -47,7 +52,9 @@ jobs:
           - part: 3
             pattern: 'test*t.py'
           - part: 4
-            pattern: 'test*[!det].py'
+            pattern: 'test*[nps].py'
+          - part: 5
+            pattern: 'test*[!denpst].py'
     outputs:
       started: ${{ steps.start.outputs.time }}
     env:
@@ -64,15 +71,16 @@ jobs:
           ref: ${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || github.sha }}
           persist-credentials: false
       - name: Record tested versions
-        # 只读记录本次检查覆盖的提交（#119），写入检查摘要；取不到的写「未确认」。各组都核对，只由第一组写摘要。
+        # 各组都核对，第一组写摘要。版本 PR 的父提交不符时必须停止。
         shell: bash
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/v') }}
         env:
           PART: ${{ matrix.part }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
           PR_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
           EVENT: ${{ github.event_name }}
+          VERSION_BRANCH: ${{ startsWith(github.head_ref, 'release/v') }}
           ACTION: ${{ github.event.action }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           REPO: ${{ github.repository }}
@@ -89,7 +97,7 @@ jobs:
           fi
           set -- $parents
           p1=${1:-}; p2=${2:-}; extra=${3:-}
-          if [[ $EVENT == workflow_dispatch && ($p1 != "$PR_BASE" || $p2 != "$PR_HEAD" || -n $extra) ]]; then
+          if [[ ($EVENT == workflow_dispatch || $VERSION_BRANCH == true) && ($p1 != "$PR_BASE" || $p2 != "$PR_HEAD" || -n $extra) ]]; then
             echo '合并结果与准备时的主线或版本分支不符，请核对后重新检查。' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -135,13 +143,49 @@ jobs:
       - name: Install locked Windows dependencies
         run: |
           python -m pip install --only-binary=:all: --require-hashes -r requirements.txt
+      - name: 仅为回归测试还原已核对的图片
+        run: python -I tools/test_images.py restore --fetch
       - name: Run offline tests
-        run: python -m unittest discover -s tests -p '${{ matrix.pattern }}' -v
+        run: python -X faulthandler -m unittest discover -s tests -p '${{ matrix.pattern }}' -v
 
-  # 沿用原来的检查名，各组都通过才算通过。
+  ruff:
+    name: Ruff 新增和修改行
+    if: github.event_name == 'pull_request' || (github.repository == 'Xicheng-Z/ok-sp' && startsWith(github.ref, 'refs/heads/release/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: 判断是否涉及 Python
+        id: diff
+        shell: bash
+        run: |
+          # 与实际合并提交的第一父提交对比，覆盖 PR 的所有提交。
+          git rev-parse --verify HEAD^2
+          if git diff --quiet --diff-filter=AMRT HEAD^1 HEAD -- ':(icase)*.py' ':(icase)*.pyi' ':(icase)*.pyw'; then
+            echo '没有新增或修改 Python 文件，跳过 Ruff。'
+          else
+            test "$?" -eq 1
+            echo 'python=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: steps.diff.outputs.python == 'true'
+        with:
+          python-version: '3.12'
+      - name: 检查本次合并引入的 Python 代码
+        if: steps.diff.outputs.python == 'true'
+        run: |
+          python -I -m pip install --only-binary=:all: --require-hashes -r tools/requirements-ruff.txt
+          python -B -m unittest tests.test_ruff_changed -v
+          python -I tools/ruff_changed.py --base HEAD^1
+
+  # 保持现有必需检查名，Ruff 和 Windows 各组都通过才放行。
   offline:
     name: Windows x64 / Python 3.12
-    needs: parts
+    needs: [parts, ruff]
     if: always() && (github.event_name == 'pull_request' || (github.repository == 'Xicheng-Z/ok-sp' && startsWith(github.ref, 'refs/heads/release/v')))
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -155,6 +199,8 @@ jobs:
           CHECK_START: ${{ needs.parts.outputs.started }}
         run: |
           echo "准备 $PREPARED 秒，排队 $((CHECK_START - QUEUED)) 秒，Windows 检查 $(($(date +%s) - CHECK_START)) 秒。" >> "$GITHUB_STEP_SUMMARY"
-      - name: 确认各组全部通过
+      - name: 确认 Windows 和 Ruff 全部通过
         shell: bash
-        run: test "${{ needs.parts.result }}" = success
+        run: |
+          test "${{ needs.parts.result }}" = success
+          test "${{ needs.ruff.result }}" = success

@@ -356,6 +356,7 @@ class ResumePreviewOffscreenUITests(unittest.TestCase):
 
     def test_desk_keeps_375_presets_button_adds_resume_preview_and_blocks_while_busy(self):
         from ok import og
+        from ok.core.events import communicate
         from ok.ui.qt.kit import Dialog
         from ok.ui.qt.tasks.tasks_page import TasksPage
         from ok.util.config import Config
@@ -379,6 +380,8 @@ class ResumePreviewOffscreenUITests(unittest.TestCase):
 
         page = TasksPage()
         self.addCleanup(page.deleteLater)
+        self.addCleanup(self.assertNotIn, page._on_task_event, communicate.task._subscribers)
+        self.addCleanup(page.dispose)
         desk = page.desk
         self.assertIsNotNone(desk)
         # 保留 #375 日常方案按钮，同时新增恢复预览按钮；启动/打开不自动开跑
@@ -517,7 +520,7 @@ class ResumePreviewOffscreenUITests(unittest.TestCase):
         self.assertEqual(both_text.count('足迹缺口建议（只读）'), 1)
         self.assertIn('当前足迹 60/100，还差 40 足迹', both_text)
         self.assertIn('消费项已拦截（缺预算/依据）：自动历练', both_text)
-        self.assertIn('消费补做当前未启用', both_text)
+        self.assertIn('足迹自动补满', both_text)
         self.assertNotIn(PENDING_ENTRY, both_text)
         self.assertLess(both_text.index('断点恢复预览（只读 · 不自动开跑）'), both_text.index('足迹缺口建议（只读）'))
 

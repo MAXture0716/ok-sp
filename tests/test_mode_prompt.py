@@ -220,6 +220,12 @@ class AnswerTests(unittest.TestCase):
                 self.assertFalse(game.play(5))
                 self.assertEqual(game.points, [CANCEL])
 
+    def test_global_post_can_cancel_after_verification(self):
+        game = Game(background=True)
+        game.driver.sync_cursor = True
+        self.assertFalse(game.play(5))
+        self.assertEqual(game.points, [CANCEL])
+
     def test_no_click_without_a_foreground_driver(self):
         """只读画面的时候没有键鼠；后台模式不动真实光标，也不点。"""
         reading, background = Game(), Game(background=True)

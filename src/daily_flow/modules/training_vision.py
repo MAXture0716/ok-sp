@@ -16,13 +16,16 @@ class Scene:
     reward_marker: tuple | None = field(default=None, compare=False)
     reward_recovered: bool = field(default=False, compare=False)
     reward_distance: int | None = field(default=None, compare=False)
-    reward_star: tuple | None = field(default=None, compare=False)
-    reward_star_checked: bool = field(default=False, compare=False)
+    reward_star: tuple | None = field(default=None, compare=False, kw_only=True)
+    reward_star_checked: bool = field(default=False, compare=False, kw_only=True)
     retry_point: tuple | None = None
     retry_label_cost: int | None = None
+    detail: str = field(default='', compare=False, kw_only=True)  # 只在等不到下一页时说明缺了什么
     # 屏边提示只用于转向，不作为画内标记、距离或交互依据。
     reward_edge: tuple | None = field(default=None, compare=False)
     picture: object = field(default=None, compare=False, repr=False)  # 战后核对转角和走动
+    energy_cap: int | None = None
+    reward_loops: bool = False  # 远处双环只有方位，不提供米数或交互依据
 
 
 def _read(task, frame, region):
@@ -37,5 +40,4 @@ def _read(task, frame, region):
 
 
 def _balance(task, frame, x):
-    value = _energy(_read(task, frame, (x,34,x+99,83)), ())
-    return value[0] if value else None
+    return _energy(_read(task, frame, (x,34,x+99,83)), ()) or (None, None)

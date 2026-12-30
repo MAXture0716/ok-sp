@@ -26,6 +26,11 @@ def training_summary(task, *_args) -> str:
     mode = config.get(cp.TRAIN_MODE_KEY, cp.MODE_NONE)
     if mode == cp.MODE_NONE:
         return '已开启 · 还没选消耗方式'
+    if config.get(cp.ALLOW) is not True:  # 不授权就不会入场，不能只写选好的方式
+        return '已开启 · 还没允许消耗精力'
+    if config.get(cp.GOAL) is True:
+        plan = cp.training_plan(config)
+        return plan.title if plan.ok else f'按培养目标 · {plan.error}'
     if mode == cp.MODE_COUNT:
         entries = cp.training_count_entries_from_config(config)
         if entries and all(energy > 0 for _, energy in entries):
@@ -56,7 +61,12 @@ def sheet_field_keys(task, keys):
         else:
             # 「设置历练目标」只属于两种新方式；旧版仍沿用原 TARGET/分级子项。
             result = [key for key in result if key != cp.EDIT_TRAIN_PLAN_KEY]
-        if mode != cp.MODE_LEGACY:
+        if mode == cp.MODE_LEGACY:
+            # 旧版预算打的是手选的那个副本：分类和副本紧跟在消耗方式后面，和单独的自动历练一样。
+            from src.daily_flow.modules.training_options import TARGET
+            at = result.index(cp.TRAIN_MODE_KEY) + 1
+            result[at:at] = [key for key in (TARGET, task.config.get(TARGET)) if key in task.config and key not in result]
+        else:
             from src.daily_flow.modules import training_run as run
             # 这两项是旧版预算专属。新方式已有数量清单/全部消耗，不再把旧预算和预留摆在页面上。
             legacy = {run.BUDGET, run.RESERVE}

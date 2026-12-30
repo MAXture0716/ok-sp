@@ -110,6 +110,16 @@ class SettleTests(games.NewGameCase):
         self.assertEqual(game.claims, ['win'])
         self.assertNotIn('失败重挑战', dict(game.infos))
 
+    def test_old_loss_ends_there_once_the_daily_cap_is_used_up(self):
+        from tests.test_shared_handoff import owner
+        game = games.Game(self.journal, ('settle', 'summary', 'three', 'round', 'win'), 领取次数=1)
+        game.task.within = owner(4)
+        with patch.object(games, 'build', new=scene):
+            result = game.run()
+        self.assertEqual([s for s, _ in game.inputs], ['settle', 'summary'])
+        self.assertIn('已核验领取 0/1，消耗 0 点空闲行程；共享额度剩余 4，不足 5，跳过领奖', result)
+        self.assertFalse(game.claims)
+
     def test_other_results_use_existing_settings(self):
         for name in ('win', 'loss'):
             game, _ = self.play('settle', name, 领取次数=1)

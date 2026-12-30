@@ -1,13 +1,15 @@
 """刷狼人走过的路。传送落脚处是原点，朝巡逻点看，坐标为（右，前），单位米。"""
 import json
-from contextlib import suppress
 from math import atan2, degrees, dist, hypot
 
 import cv2
 import numpy as np
 
+from src.atomic_io import atomic_write_json
 from src.daily_flow.modules.marker_walk import wrap
 from src.daily_flow.modules.street_way import SPEED, ahead
+
+TOLERANCE = 4.       # 偏离当前路段多少米就往回走
 
 # （巡逻点，起步米数）对应去程和找人的一圈。去程省略原点，绕圈从去程终点接着走。
 ROADS = {
@@ -47,15 +49,10 @@ def _load(path):
 
 
 def _save(path, roads):
-    tmp = path.with_suffix('.tmp')
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(dict(version=1, roads=roads), ensure_ascii=False), encoding='utf8')
-        tmp.replace(path)
+        atomic_write_json(path, dict(version=1, roads=roads), ensure_ascii=False)
         return True
     except OSError:
-        with suppress(OSError):
-            tmp.unlink(missing_ok=True)
         return False
 
 
@@ -123,7 +120,7 @@ class Route:
             self.seconds = self.seconds or sum(map(dist, self.path, path))/SPEED
             self.say('照走过的路去'+self.name)
 
-    def _local(self, point):
+    def local(self, point):
         u, v = ahead(self.axis)
         x, y = point[0]-self.origin[0], point[1]-self.origin[1]
         return x*v-y*u, x*u+y*v
@@ -155,19 +152,20 @@ class Route:
                 if hypot(x-a, y-b) <= 5:
                     self.origin = self.origin[0]+(x-a)*.12, self.origin[1]+(y-b)*.12
 
-    def remember(self, seconds, reach):
+    def remember(self, seconds, reach, pillars=()):
         if self.start is None or not self.name or seconds <= 0:
             return
         # 进范围或标记消失时可能还剩一段。提前开始找人，不能算抄了近路。
         remaining = self.path[self.index:]
-        rest = [self._local(self.track[-1]), *remaining]
-        if self.seconds and not self.bumps and seconds+sum(map(dist, rest, remaining))/SPEED >= self.seconds*.75:
+        rest = [self.local(self.track[-1]), *remaining]
+        if self.seconds and not self.bumps and not pillars and seconds+sum(map(dist, rest, remaining))/SPEED >= self.seconds*.75:
             return
-        points = [self._local(p) for p in self.track]
+        points = [self.local(p) for p in self.track]
         if dist(points[-1], (0, self.start)) > max(16, reach) or any(dist(a, b) > 5 for a, b in zip(points, points[1:])):
             return
-        # 撞上东西的前后几步不记，下次提前从旁边走
-        path = _clean([p for i, p in enumerate(points) if i in (0, len(points)-1) or all(dist(p, bump) > 3 for bump in self.bumps)])
+        # 墙前留三米。挪一步就让开的地方只去掉一米内的点，保留刚走通的路。
+        avoid = [(bump, 3) for bump in self.bumps]+[(self.local(p), 1) for p in pillars]
+        path = _clean([p for i, p in enumerate(points) if i in (0, len(points)-1) or all(dist(p, q) > r for q, r in avoid)])
         if not path or dist((0, 0), path[-1]) < 5:
             return
         roads = [r for r in self.roads if r is not self.learned]
@@ -204,9 +202,29 @@ class Route:
                 return True
         return False
 
+    def room(self, at, angle, metres):
+        """照这个方向挪一步后，是否还在原路范围内。"""
+        if not self.path or self.lost:
+            return True
+        dx, dy = ahead(at[2]+angle, metres)
+        point = self.local((at[0]+dx, at[1]+dy))
+        return dist(point, _foot(self.path[self.index-1], self.path[self.index], point)) <= TOLERANCE
+
+    def _corner(self):
+        """急弯往外让一米，折返和很短的路段仍走原来的点。"""
+        if self.index+1 >= len(self.path):
+            return None
+        a, b, c = self.path[self.index-1:self.index+2]
+        if min(dist(a, b), dist(b, c)) < 4:
+            return None
+        u, v = ((q-p)/dist(a, b) for p, q in zip(a, b))
+        x, y = ((q-p)/dist(b, c) for p, q in zip(b, c))
+        if abs(u*y-v*x) > .8:
+            return b[0]+.7*(u-x), b[1]+.7*(v-y)
+
     def turn(self, at, blocked=False, nearby=True):
         """沿路看前面八米。急弯先走到拐角，偏离时先回到还没走完的路段。自己绕的时候返回 None。"""
-        here = self._local(at)
+        here = self.local(at)
         if self.lost and not self._rejoin(at, here):
             return None
         if blocked:
@@ -218,7 +236,10 @@ class Route:
             self.direct = True
         elif self.direct and self.bumps and dist(here, self.bumps[-1]) > 8:
             self.direct = False                 # 已经从旁边过去了
+        corner = self._corner()
         while dist(here, self.path[self.index]) < 2:
+            if corner and not self.direct and dist(here, corner) > 1.2:
+                break
             self.index += 1
             self.direct = False
             if self.index == len(self.path):
@@ -230,10 +251,11 @@ class Route:
                     return None
                 self.index, self.arrived = self.index-1, True
                 break
+            corner = self._corner()
         goal = self.path[self.index]
         if not self.direct:
             foot = _foot(self.path[self.index-1], goal, here)
-            if dist(here, foot) > 4:
+            if dist(here, foot) > TOLERANCE:
                 # 被挤到弯道另一边时，往前找最近的一段。
                 for i in range(self.index+1, len(self.path)):
                     point = _foot(self.path[i-1], self.path[i], here)
@@ -245,7 +267,9 @@ class Route:
                 goal = foot
             else:
                 self.off = False
-                left = 8-dist(foot, goal)
+                if corner:
+                    goal = corner
+                left = 0 if corner else 8-dist(foot, goal)
                 for corner in self.path[self.index+1:]:
                     if left <= 0:
                         break

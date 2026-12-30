@@ -73,3 +73,28 @@ class WgcCompatibilityTests(unittest.TestCase):
         modules['ok.device.capture_methods.browser'].windows_graphics_available = custom
         wgc_compat.install()
         self.assertIs(modules['ok.device.capture_methods.browser'].windows_graphics_available, custom)
+
+    def test_too_old_build_logs_once_and_formats_reason(self):
+        modules, original = self.modules(18363)
+        wgc_compat.install()
+        wgc_compat.install()
+        self.assertIs(modules['ok.util.win32_window'].windows_graphics_available, original)
+        warn = modules['ok.util.win32_window'].logger.warning
+        warn.assert_called_once()
+        logged = warn.call_args.args[0]
+        self.assertIn('18363', logged)
+        self.assertIn('需要 Windows 10 2004（19041）或更新的版本，现在是 18363', logged)
+        self.assertEqual(wgc_compat.too_old_reason(), '需要 Windows 10 2004（19041）或更新的版本，现在是 18363')
+
+        for build in (19041, 22631):
+            with self.subTest(build=build):
+                modules, _ = self.modules(build)
+                with patch.object(wgc_compat, '_probe', return_value=True):
+                    wgc_compat.install()
+                modules['ok.util.win32_window'].logger.warning.assert_not_called()
+                self.assertEqual(wgc_compat.too_old_reason(), '')
+
+        for missing in (0, None, False):
+            with self.subTest(missing=missing):
+                self.modules(missing)
+                self.assertEqual(wgc_compat.too_old_reason(), '')
