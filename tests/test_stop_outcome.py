@@ -1538,6 +1538,59 @@ class KnownTextTests(unittest.TestCase):
                            and run not in ('红藤领奖未提交', '张新帧仍未恢复')]  # 由 Claim.text 拼成；来自未合入的 #138
                 self.assertEqual(missing, [])
 
+    def test_training_aim_stops_keep_their_actual_reason(self):
+        """星芒对中、引路和领奖前落位停手时，要让玩家看到真实原因和下一步。"""
+        from src.daily_flow.failure import Kind, known_cause
+        for text in ('对中复核未确认领奖场景，未前进或按 F',
+                     '领奖点对中后位置不稳定，未前进或按 F，请人工核对',
+                     '对中复核期间发生重连，未向领奖点前进'):
+            self.assertIn('手动', known_cause(text).action)
+        visited = '手动走到奖励处领取，或放弃本场奖励'
+        for text in (
+            '历练连续对中循环参数无效',
+            '历练连续对中鼠标回中失败，已停止转动',
+            '历练连续转向线程未按时停止，已停止输入',
+            '后台输入模式不支持历练连续对中，未调整视角',
+            '不支持的并发活动点按',
+        ):
+            with self.subTest(text):
+                cause = known_cause(text)
+                self.assertIsNotNone(cause)
+                self.assertEqual((cause.kind, cause.reason), (Kind.STOPPED, text))
+        for text in ('历练连续对中起点被遮挡，未调整视角', '历练连续对中鼠标未到起点，未调整视角'):
+            with self.subTest(text):
+                cause = known_cause(text)
+                self.assertIsNotNone(cause)
+                self.assertEqual((cause.kind, cause.reason), (Kind.FOCUS, text))
+        for text in (
+            '已连续寻找 60 秒仍未观察到蓝白星芒；未前进、未按 F',
+            '已单向寻找一圈（72 次实际转向），仍未观察到蓝白星芒；未前进、未按 F',
+            '领奖点引路尝试 4 次仅转 1 次，未观察到蓝白星芒，停止输入',
+            '领奖点引路转向未执行（窗口失焦），停止输入',
+            '领奖点对中尝试 6 次后仍无法前进（已转 2 次），停止输入',
+            '领奖点对中 6 次后仍在 x=1234（dx=18），停止转向',
+            '领奖点对中转向未执行（动作超时），停止输入',
+            '一次 6.0 秒长按后仍在战后移动页，F 连点 8 次；未确认领奖页，未重复按 F 或领取',
+            '领奖点对中并冲刺 6.0 秒后未确认领奖页；连点 F 8 次，最后页面 未知，未提交领取',
+            '领奖点对中并冲刺 6.0 秒后未确认领奖页；连点 F 2 次，最后页面 未知页，未提交领取；提前松手原因：新帧未见领奖星芒',
+            '领奖点对中并冲刺 2.0 秒后未确认领奖页；连点 F 1 次，最后页面 reward_world，未提交领取；提前松手原因：观察异常（RuntimeError: 窗口或前台校验失败）',
+        ):
+            with self.subTest(text):
+                cause = known_cause(text)
+                self.assertIsNotNone(cause)
+                self.assertEqual((cause.kind, cause.reason, cause.action), (Kind.STOPPED, '未确认领奖交互，未提交领取', visited))
+
+
+    def test_unexpected_settlement_during_approach_requires_manual_check(self):
+        from src.daily_flow.failure import Kind, known_cause
+        cause = known_cause('星芒接近中发生重连，恢复后页面 single，未补按 F 或提交领取')
+        self.assertEqual(cause.kind, Kind.STOPPED)
+        self.assertIn('重连', cause.reason)
+        self.assertIn('核对', cause.action)
+        cause = known_cause('星芒接近时已见结算页，未提交领取，请人工核对')
+        self.assertEqual(cause.kind, Kind.STOPPED)
+        self.assertIn('未提交', cause.reason)
+        self.assertIn('核对', cause.action)
 
     # (文件, 哪些函数的返回文字会成为任务结果)。raise、stop()、skip() 和 reason= 一律核对。
     REACHABLE = {

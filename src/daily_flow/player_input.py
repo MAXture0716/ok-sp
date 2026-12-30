@@ -100,6 +100,7 @@ class PlayerInput:
         self._touched = False
         self.any_input = False  # 设置页连一次轻触也要让开，战斗仍按持续操作判断
         self.clicked = False
+        self.movement_pressed = False  # 即便方向键在两次取帧之间已松开，也保留本次接管信号。
         self.held = {}
         self.taps = deque(maxlen=self.TAPS)
         self.moved = 0
@@ -126,6 +127,8 @@ class PlayerInput:
         if item.header.type == 1:
             self.any_input = True
             key = item.data.keyboard
+            if key.key in (65, 68, 83, 87) and not key.flags & 1:
+                self.movement_pressed = True
             if key.key not in self.IGNORED:
                 self._press(('key', key.key), not key.flags & 1, now)
         elif item.header.type == 0:

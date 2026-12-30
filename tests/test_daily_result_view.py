@@ -300,6 +300,32 @@ class DailyTaskDisplayTests(unittest.TestCase):
         self.assertNotIn(RESULT_PREFIX + '侦探行令', keys)
         self.assertNotIn(RESULT_PREFIX + '历练 · 实战锻炼', keys)  # 已授权时不再显示构建期跳过。
 
+    def test_single_card_keeps_daily_checkpoint_and_game_open(self):
+        from src.daily_flow.daily_plans import Plans
+        task = self.task
+        task.config['保存执行报告'] = False
+        resume = task.checkpoint_store.path
+        resume.write_bytes(b'previous daily')
+        plans = Plans(task, resume.with_name('daily_plans.json'))
+        restore = plans.borrow_selection('邮件')
+
+        def mail():
+            report = DailyReport.create()
+            report.modules.append(ModuleResult('mail', ModuleStatus.COMPLETED, '邮件', returned_home=True))
+            task._checkpoint_progress(report, 'acquired')
+            self.assertTrue(task.checkpoint_journal.auto_file)
+            return report.finish('completed')
+
+        with patch.object(self.module.DailyOrchestrator, 'run', side_effect=mail), patch(
+            'src.daily_shutdown.capture_daily_game', return_value=None
+        ) as capture:
+            task.run()
+            restore()
+            self.assertEqual(resume.read_bytes(), b'previous daily')
+            capture.assert_not_called()
+            task.run()
+            capture.assert_called_once()
+
     def test_only_a_finished_recheck_with_nothing_left_skips_the_window(self):
         self.task.config.update({'保存执行报告': False, '自动历练': False})
         for status, pending, rechecked, shown in (('completed', False, True, 0), ('completed', False, False, 1),

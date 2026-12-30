@@ -127,6 +127,9 @@ def _patch(task, data, saved=None):
         # 上次借着定时方案时断掉了。和正常归还一样只还借走的几项，玩家中途改过的都留着，撤销的授权不会被打开。
         original = {k: v for k, v in saved['values'].items() if _same(config.get(k), saved['lent'][k])}
         mine = saved['values'].keys() - original.keys()
+        # 清空后单跑可能只改了内存。磁盘仍是借用前的整组原值时，不能把未写入的勾选当成玩家取消。
+        if saved['cleared'] and all(_same(config.get(k), v) for k, v in saved['values'].items()):
+            mine.clear()
         config = {**config, **original}
     if saved and not saved['cleared']:
         patch = original
@@ -183,6 +186,8 @@ def open_plans(task):
 
 def borrow_timer(task):
     """定时借用期间，OK 写任意设置都可能把整份临时配置落盘。"""
+    if getattr(task, '_single_daily_card', False) is True:
+        raise ValueError('单次运行结束后才能启动定时方案')
     plans = getattr(task, '_daily_plans', None)
     config = task.config
     file = getattr(config, 'config_file', None)
@@ -198,6 +203,14 @@ def borrow_timer(task):
     missing = state['timer'] not in state['plans']
     message = f'原定时方案已不存在，改用「{name}」。' if missing else f'使用方案「{name}」。'
     patch = _patch(task, plans._get(name))
+    return _borrow(plans, patch), message
+
+
+def _borrow(plans, patch, *, single=False):
+    """只在内存中应用本轮设置。磁盘保留原清单，另存恢复记录以防运行中改设置。"""
+    task, state = plans.task, plans._state
+    config = task.config
+    file = getattr(config, 'config_file', None)
     original = dict(config)
     if file:
         file = Path(file)
@@ -208,9 +221,12 @@ def borrow_timer(task):
         """只还借走的几项。借用期间玩家自己改过的都留着，撤销的授权不会被打开；内存和磁盘是同一份。"""
         plain = lambda values: {k: v for k, v in values.items() if k != presets.ADVANCED}
         current = plain(config)
-        dict.update(config, {k: original[k] for k in patch if _same(config.get(k), patch[k])})
-        task._timed_plan = False
-        after = plain(config)
+        returned = {k: original[k] for k in patch if _same(config.get(k), patch[k])}
+        after = {**current, **returned}
+        if not single:
+            # 定时任务只归还一次，即使磁盘不可写也先退出定时方案。
+            dict.update(config, returned)
+            task._timed_plan = False
         if file:
             untouched = file.read_bytes() == raw
             check = lambda: presets.check_current_file(file, plain(original) if untouched else current)
@@ -218,8 +234,16 @@ def borrow_timer(task):
                 presets.write_json(file, after, check)
             elif not untouched:
                 atomic_write_bytes(file, raw, before_replace=check)
-        # 定时唤起后才创建的页面也要拿到归还后的状态。
-        task._daily_plans._commit(temporary=state['temporary'], original=None)
+        if single:
+            # 单跑可以重试。配置写成后才归还内存，失败时下次仍能按磁盘上的原状态核对。
+            dict.update(config, returned)
+        # 定时唤起后才创建的页面也要拿到归还后的状态。单跑的设置修改与恢复标记一起提交。
+        active = task._daily_plans
+        changes = dict(temporary=state['temporary'], original=None)
+        if single and not active.cleared:
+            changes['plans'] = {**active._state['plans'], active.active: presets.capture(config)}
+        active._commit(**changes)
+        task._single_daily_card = False
 
     if patch.keys() - original.keys():
         raise ValueError('日常设置不完整，请打开「日常」检查。')
@@ -231,9 +255,14 @@ def borrow_timer(task):
     except (TypeError, ValueError) as exc:
         raise ValueError('日常设置有一项认不出，请打开「日常」检查。') from exc
     plans._commit(temporary=True, original=saved)
-    task._timed_plan = True
+    task._single_daily_card = single
+    task._timed_plan = not single
     dict.update(config, patch)
-    return restore, message
+    return restore
+
+
+def _borrowed(task):
+    return getattr(task, '_timed_plan', False) is True or getattr(task, '_single_daily_card', False) is True
 
 
 class Plans:
@@ -252,7 +281,7 @@ class Plans:
             state = _upgrade(task.config, self.path.with_name('daily_presets.json'))
             _write(self.path, None, state)
             self._state = state
-        elif getattr(task, '_timed_plan', False):
+        elif _borrowed(task):
             self._cleared = task._daily_plans.cleared
         elif self._state['temporary']:
             self._apply(_patch(task, self._get(self.active), self._state.get('original')))
@@ -300,8 +329,8 @@ class Plans:
         return len(self._get(name)['enabled'])
 
     def _apply(self, patch, *, clear=False, **changes):
-        if getattr(self.task, '_timed_plan', False):
-            raise ValueError('定时任务结束后才能更换方案')
+        if _borrowed(self.task):
+            raise ValueError('当前任务结束后才能更换方案')
         config = self.task.config
         path = getattr(config, 'config_file', None)
         before = self._state
@@ -336,8 +365,22 @@ class Plans:
     def restore(self):
         self.switch(self.active)
 
+    def borrow_selection(self, key):
+        """单跑只临时借用勾选。中途退出时，沿用定时方案的恢复记录。"""
+        config = self.task.config
+        before = {k: config[k] for k in daily_order.DEFAULT if k in config}
+        if key not in before or any(type(v) is not bool for v in before.values()):
+            raise ValueError('日常勾选异常，请检查后重试')
+        if _borrowed(self.task):
+            raise ValueError('当前任务结束后才能单次运行')
+        selected = {k: k == key for k in before}
+        validate = getattr(config, 'validate', None)
+        if validate and not all(validate(k, v) for k, v in selected.items() if before[k] != v):
+            raise ValueError('勾选未通过检查，未启动任务')
+        return _borrow(self, selected, single=True)
+
     def touched(self):
-        if not self.cleared and not getattr(self.task, '_timed_plan', False):
+        if not self.cleared and not _borrowed(self.task):
             self._commit(plans={**self._state['plans'], self.active: presets.capture(self.task.config)})
 
     def add(self, name):

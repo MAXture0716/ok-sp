@@ -151,7 +151,7 @@ class Item(Tile):
                 focused = self.owner.single_buttons[self].hasFocus()
                 solid(p, QRectF(rect.right() - DO - 16, mid - 16, 32, 32), 16, tone('track_on' if focused else 'tile'))
                 symbol(p, 'play', tone('on_go' if focused else 'text'), 14, rect.right() - DO, mid, d, turn=90*(k-1))
-        if (self.keys or self.kind == 'look') and arrow > .01:      # 加没加上都能进设置
+        if arrow > .01:      # 没有设置的卡片也可以展开后单跑
             p.setOpacity(whole * arrow)
             symbol(p, 'next', tone('text_secondary'), 13, rect.right() - 24, mid, d, turn=turn)
         p.setOpacity(whole)
@@ -341,13 +341,19 @@ class Today(Board):
     def fixed(self, tile):
         return not self.picked(tile)
 
+    def picked(self, tile):
+        # 单跑只改变执行范围，清单仍显示玩家原来的选择和编号。
+        if self.desk.temporary:
+            return tile.key in self.desk.temporary.picked
+        return super().picked(tile)
+
     def walk(self):
         return [t for t in self.line() if self.picked(t)] + [t for t in self.tiles if not self.picked(t)]
 
     def zone(self, tile, pos):
         """点在卡片右边哪一格：'set' 进设置，'run' 只跑这一件；别处是加上或拿掉。"""
         far, on = tile.rect().right() - pos.x(), self.picked(tile)
-        if (tile.keys or tile.kind == 'look') and far < (46 if on else DO - 18):
+        if far < (46 if on else DO - 18):
             return 'set'
         if not on and self.desk.plans and self.desk.plans.cleared and far < DO + 26:
             return 'run'
@@ -403,7 +409,8 @@ class Today(Board):
             for i, tile in enumerate(own):
                 put(tile, i, y + HEAD, small + self.gap, part)
                 move(tile.m, 0)
-                move(tile.o, dim)
+                single = self.desk.temporary
+                move(tile.o, 1. if single and single.tile.key == tile.key else dim)
             if own:
                 y += HEAD - (-len(own) // n) * (small + self.gap)
         self.fit(y - self.gap, still, move)
@@ -428,8 +435,6 @@ class Today(Board):
         self.change(tile, at)
 
     def open(self, tile):
-        if not tile.keys and tile.kind != 'look':
-            return super().open(tile)
         self.reveal(tile)
         if self.scroll in clock.moving or self.waiting is not None:
             self.pending_sheet = tile
@@ -458,12 +463,15 @@ class Today(Board):
             self.running = active
             if active:
                 self.desk.close_sheet()
-                self.scroll_to(0, feel=(.40, 1.))
+                if not self.desk.temporary:
+                    self.scroll_to(0, feel=(.40, 1.))
                 self.desk.hint()        # 「撤销」不留到跑起来以后，马上写做到第几项
             self.place()
         said = plain.cards(self.task)
+        single = self.desk.temporary
         for tile in self.tiles:
-            say = said.get(tile.key) if not active or self.picked(tile) else None
+            included = tile.key == single.tile.key if single else self.picked(tile)
+            say = said.get(tile.key) if not active or included else None
             now = active and say is not None and say.kind == 'now'
             if now and not tile.glow.to:
                 tile.flow.jump(0)

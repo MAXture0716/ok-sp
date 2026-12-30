@@ -76,9 +76,14 @@ class ReturnToRewardTests(unittest.TestCase):
             self.assertEqual(self.actions[-1], 'training_travel')
         return self.state
 
+    def sweep(self, direction, guard, observe, *, max_seconds):
+        guard()
+        self.actions.append('主动搜索')
+        return observe()
+
     def play(self, *, target='凶手的执意', all_energy=False, reserve=0):
         native = SimpleNamespace(click_client=self.click, send_reward_point=self.click,
-                                 training_scroll=self.scroll, training_turn=self.turn,
+                                 training_scroll=self.scroll, training_turn=self.turn, training_aim_sweep=self.sweep,
                                  send_reward_esc=lambda check: self.click('esc', None, check),
                                  activity_keys=lambda keys, seconds, check: self.click(keys[0], None, check))
         with patch.object(tr, 'monotonic', self.clock), patch.object(training_nav, 'monotonic', self.clock), \
@@ -87,6 +92,46 @@ class ReturnToRewardTests(unittest.TestCase):
                           Mock(spec=["assert_valid"]), self.journal,
                           self.sample, lambda: None, target=target, auto_rate=all_energy,
                           direct_only=True, receipt=self.receipt, prepare=training_nav.prepare)
+
+    def test_checked_but_missing_star_returns_once(self):
+        self.after = Scene('reward_adjacent', reward_marker=(815, 184), reward_star_checked=True)
+        self.return_energy = self.payout_energy = 90
+        self.play(all_energy=True, reserve=60)
+        self.assertEqual(self.actions.count('主动搜索'), 1)
+        self.assertLess(self.actions.index('主动搜索'), self.actions.index('esc'))
+        self.assertEqual(self.actions.count('esc'), 1)
+        self.assertEqual(self.actions.count('training_enter'), 1)
+        self.assertEqual(self.actions.count('f'), 1)
+
+    def test_uncertain_after_search_does_not_return(self):
+        self.after = Scene('reward_world', reward_star_checked=True)
+        def lost(*args, **kwargs):
+            self.state = Scene('unknown')
+        self.sweep = lost
+        with self.assertRaisesRegex(RuntimeError, '搜索后画面未稳定'):
+            self.play(all_energy=True, reserve=60)
+        self.assertNotIn('esc', self.actions)
+        self.assertNotIn('f', self.actions)
+
+    def test_star_flash_cannot_start_a_sprint(self):
+        self.after = Scene('reward_world', reward_star_checked=True)
+        original = self.sample
+        flashed = False
+
+        def sample(reward=False, **kwargs):
+            nonlocal flashed
+            if reward and self.state is self.after and not flashed:
+                flashed = True
+                return tr.replace(self.after, reward_star=(960, 410))
+            return original(reward, **kwargs)
+
+        self.sample = sample
+        self.return_energy = self.payout_energy = 90
+        self.play(all_energy=True, reserve=60)
+        self.assertTrue(flashed)
+        self.assertEqual(self.actions.count('esc'), 1)
+        self.assertEqual(self.actions.count('training_confirm'), 1)
+        self.assertEqual(self.receipt.charged, 30)
 
     def test_return_once_then_claim_original_round(self):
         self.play()

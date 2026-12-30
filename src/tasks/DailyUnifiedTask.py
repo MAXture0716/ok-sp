@@ -538,8 +538,9 @@ class DailyUnifiedTask(BaseSPTask):
             config.setdefault(WEEKLY_TOGGLE, False)
         # 同一任务实例可能仍在执行。取得轮次权之前不能替换它的预算或重置进度。
         weekly_only = getattr(self, 'weekly_only', False) is True
-        # 单独运行周本只借用共享轮次权与待核检查，不写一键日常断点。
-        recorder = create_recorder_for_task(self, config, persist=not weekly_only)
+        # 单跑仍核对待处理记录，但不覆盖整套日常的断点，也不触发日常结束后退出。
+        standalone = weekly_only or getattr(self, '_single_daily_card', False) is True
+        recorder = create_recorder_for_task(self, config, persist=not standalone)
         if not recorder.try_begin():
             self.log_warning('已有正在执行的一键日常，跳过重复启动以保护旧断点', screenshot=False)
             return
@@ -573,7 +574,7 @@ class DailyUnifiedTask(BaseSPTask):
             self.shared_budget = reward_budget.SharedBudget.start(config)
             self.check_runtime()
             from src.daily_shutdown import capture_daily_game, finish_daily
-            bound = None if weekly_only else capture_daily_game(og)
+            bound = None if standalone else capture_daily_game(og)
             self._daily_simple_confirmed = False
             journal = ActionJournal()
             journal.auto_file = not weekly_only

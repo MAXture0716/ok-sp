@@ -62,7 +62,7 @@ class MapClueTests(unittest.TestCase):
         raw = make_csv(line(1, 1), line(2, status='site', sources='wiki'), line(3, layer='sewer'),
                        line(4, status='removed_on_tracker'), line(5, hint='10123'),
                        line(6, hint='0012 0034'), line(7, 2, hint='0012'), line(8, hint='stairs 0002'))
-        markers, _ = clues._read(raw, grid())
+        markers, _, _ = clues._read(raw, grid())
         self.assertEqual(list(markers), ['SP5', 'SP6', 'SP7', 'SP8'])
         self.assertEqual([p.code for p in markers.values()], ['', '', '', '0002'])
         self.assertEqual(markers['SP8'].access, '楼梯附近')
@@ -77,7 +77,7 @@ class MapClueTests(unittest.TestCase):
             path.write_bytes(data+b'!')
             self.assertRaises(ValueError, self.read)
             path.write_bytes(data)
-        _, anchors = clues._read(self.raw, grid())
+        _, anchors, _ = clues._read(self.raw, grid())
         for wrong in (anchors[:-1], [anchors[1], *anchors[1:]], [(70.11, 11), *anchors[1:]]):
             self.assertRaises(ValueError, clues._check_alignment, self.pack, wrong)
         self.assertFalse(list(self.file.parent.glob('*.json')))
@@ -97,6 +97,65 @@ class MapClueTests(unittest.TestCase):
         self.assertNotIn(point.key, self.read().arrived)
         self.assertNotIn(point.key, self.read(b'other map').completed)
         self.assertNotIn(point.code, catalog.path.read_text('utf8'))
+
+    def collect_table(self, *rows):
+        path = self.pack.root / '99_test' / '配置表' / 'p_worldcollectobjtable__local.csv'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('w', encoding='utf8', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(['ID', 'TemplateID', 'CollectType', 'PosX', 'PosY', 'PosZ',
+                             'CollectUnlockType', 'UnlockParam'])
+            for i, (kind, x, z, flag, param) in enumerate(rows):
+                writer.writerow([i, kind, 1, *self.pack.grid.map_to_world(x, 50), z, flag, param])
+        self.enterContext(patch.object(clues, 'COLLECT_SHA', hashlib.sha256(path.read_bytes()).hexdigest()))
+        return path
+
+    def test_single_match_reports_height_and_independent_unlock_fields(self):
+        before = self.read()
+        before.mark('SP33', True, False)
+        for flag, param in (('2', ''), ('', '[1]')):
+            with self.subTest(flag=flag):
+                self.collect_table((200, 88, 504, flag, param), (201, 124, 0, '', ''))
+                catalog = self.read()
+                point, = catalog.search(kind=clues.WITH_CONDITION)
+                self.assertEqual((point.key, point.world_z), ('SP33', 504))
+                self.assertIn('有解锁条件', point.hint)
+                other = catalog.items['SP34']
+                self.assertEqual(other.world_z, 0)
+                self.assertIn('仍须现场核对', other.hint)
+                self.assertNotIn('免费', other.hint)
+                self.assertEqual(catalog.path, before.path)
+                self.assertEqual(catalog.arrived, {'SP33'})
+
+    def test_ambiguous_coordinates_wrong_type_and_out_of_range_stay_unknown(self):
+        for rows in [[(200, 88), (201, 88)], [(200, 105)], [(201, 88)], [(200, 63)]]:
+            with self.subTest(rows=rows):
+                self.collect_table(*[(kind, x, 500*n, '2', '') for n, (kind, x) in enumerate(rows)])
+                catalog = self.read()
+                self.assertFalse(catalog.search(kind=clues.WITH_CONDITION))
+                self.assertTrue(all(p.world_z is None and p.unlock_field is None for p in catalog.items.values()))
+                self.assertFalse(catalog.path.exists())
+
+    def test_hidden_chest_prevents_surface_enrichment_but_is_not_displayed(self):
+        self.collect_table((200, 88, 504, '2', ''))
+        for other in (line(35, 3, x=88.5, layer='sewer'), line(35, 2, x=88, status='site', sources='wiki')):
+            with self.subTest(other=other):
+                self.file.write_bytes(self.raw + make_csv(other).split(b'\n', 1)[1])
+                digest = hashlib.sha256(self.file.read_bytes()).hexdigest()
+                with patch.object(clues, 'CSV_SHA', digest):
+                    catalog = self.read()
+                self.assertNotIn('SP35', catalog.items)
+                self.assertEqual(catalog.box_count, 2)
+                self.assertIsNone(catalog.items['SP33'].world_z)
+                self.assertIsNone(catalog.items['SP33'].unlock_field)
+                self.assertFalse(catalog.search(kind=clues.WITH_CONDITION))
+
+    def test_unavailable_or_changed_table_preserves_browsing(self):
+        before = self.read()
+        table = self.collect_table((200, 88, 15, '1', ''))
+        table.write_bytes(table.read_bytes() + b'!')
+        self.assertEqual(self.read().items, before.items)
+        self.assertFalse(self.read().path.exists())
 
     def test_failed_update_and_external_changes_are_preserved(self):
         first = self.read()

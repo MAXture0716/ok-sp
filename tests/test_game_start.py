@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from src.config import GAME_EXE
 from src.game_start import (
-    LauncherPlay, LauncherWindow, TAPTAP_URL, _click_screen_point, _exposed,
+    EPIC_URL, LauncherPlay, LauncherWindow, TAPTAP_URL, _click_screen_point, _exposed,
     _extract_play_box, native_launcher, request_start,
 )
 
@@ -46,6 +46,7 @@ class GameStartTests(unittest.TestCase):
         for name, path in ((GAME_EXE.upper(), None),
                            ('launcher.exe', 'D:/TapTap/PC Games/754910/taptap/Launcher.exe'),
                            ('Launcher.exe', 'D:/SilverPalaceLauncherGlobal/Launcher.exe'),
+                           ('Launcher.exe', 'D:/EpicLibrary/SilverPalaceLauncherEpic/epic/Launcher.exe'),
                            ('SilverPalaceLauncherGlobal.exe', None)):
             self.start(SimpleNamespace(info={'name': name}, exe=lambda: path))
         self.assertFalse(self.sent)
@@ -79,16 +80,47 @@ class GameStartTests(unittest.TestCase):
     @patch.dict(sys.modules, {'winreg': None})
     def test_missing_global_launcher_does_not_fall_back_to_taptap(self):
         self.install()
-        root = self.desktop / 'SilverPalaceLauncherGlobal'
-        game = root / 'Silver Palace' / 'SilverPalace' / 'Binaries' / 'Win64' / GAME_EXE
+        for rel in (
+            'SilverPalaceLauncherGlobal/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE,
+            'SilverPalaceLauncherEpic/epic/Game/Silver Palace Epic/SilverPalace/Binaries/Win64/' + GAME_EXE,
+        ):
+            with self.subTest(rel=rel):
+                game = self.desktop / rel
+                game.parent.mkdir(parents=True, exist_ok=True)
+                game.touch()
+                dispatch = Mock()
+                with self.assertRaisesRegex(RuntimeError, '国际服安装目录'):
+                    request_start(self.desktop, (), lambda url: self.sent.append(url) or True,
+                                  game_path=game, open_launcher=dispatch)
+                dispatch.assert_not_called()
+                self.assertFalse(self.sent)
+
+    def test_epic_global_install_verifies_signature_and_dispatches_epic_url(self):
+        epic_dir = self.desktop / 'SilverPalaceLauncherEpic' / 'epic'
+        game = epic_dir / 'Game' / 'Silver Palace Epic' / 'SilverPalace' / 'Binaries' / 'Win64' / GAME_EXE
         game.parent.mkdir(parents=True)
         game.touch()
-        dispatch = Mock()
-        with self.assertRaisesRegex(RuntimeError, '国际服安装目录'):
-            request_start(self.desktop, (), lambda url: self.sent.append(url) or True,
-                          game_path=game, open_launcher=dispatch)
-        dispatch.assert_not_called()
-        self.assertFalse(self.sent)
+        launcher = epic_dir / 'Launcher.exe'
+        launcher.touch()
+        self.assertEqual(native_launcher(game), launcher)
+        open_launcher = Mock(return_value=True)
+        with patch('src.game_start.trusted_native_launcher', return_value=True) as check:
+            message = request_start(self.desktop, (), lambda url: self.sent.append(url) or True,
+                                    game_path=str(game), open_launcher=open_launcher)
+            self.assertIn('Epic', message)
+            check.assert_called_once_with(launcher)
+            open_launcher.assert_not_called()
+            self.assertEqual(self.sent, [EPIC_URL])
+        self.sent.clear()
+        with patch('src.game_start.trusted_native_launcher', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, '签名'):
+                request_start(self.desktop, (), lambda url: self.sent.append(url) or True,
+                              game_path=str(game), open_launcher=open_launcher)
+            self.assertFalse(self.sent)
+        with patch('src.game_start.trusted_native_launcher', return_value=True):
+            with self.assertRaisesRegex(RuntimeError, 'Epic 客户端未接受启动请求'):
+                request_start(self.desktop, (), lambda _url: False,
+                              game_path=str(game), open_launcher=open_launcher)
 
     def test_protocol_error_does_not_retry(self):
         self.install()

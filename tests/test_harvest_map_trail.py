@@ -90,7 +90,10 @@ class MapTrailTests(TestCase):
         m = self.open()
         m.pose = (90, 74, 0)
         items = [clues.Marker('SP1', 5, '测试区', (90, 74), '0012', '高处'),
-                 clues.Marker('SP2', 59, '测试区', (102, 83), '', '楼梯')]
+                 clues.Marker('SP2', 59, '测试区', (102, 83), '', '楼梯'),
+                 clues.Marker('SP3', 2, '测试区', (123, 80), '', '楼层未知', 500, True),
+                 clues.Marker('SP4', 3, '测试区', (133, 80), '', '楼层未知', 0, False),
+                 clues.Marker('SP5', 2, '测试区', (633, 80), '', '楼层未知')]
         with TemporaryDirectory() as folder:
             catalog = clues.Catalog({p.key: p for p in items}, Path(folder)/'flags.json')
             with (patch.object(clues, 'load', return_value=catalog),
@@ -115,13 +118,43 @@ class MapTrailTests(TestCase):
                 panel.finished_flag.click()
                 self.assertEqual(catalog.arrived, {'SP1'})
                 self.assertEqual(catalog.completed, {'SP2'})
+                panel.kind.setCurrentText(clues.WITH_CONDITION)
+                self.assertEqual(panel.current.key, 'SP3')
+                self.assertIn('全图条件资料覆盖 2/3 箱', panel.count.text())
+                self.assertEqual(panel.results.count(), 1)
+                self.assertIn('箱体高度 Z 500', panel.description.text())
+                self.assertIn('有解锁条件', panel.description.text())
+                self.assertIn('高差 -500', panel.links.itemText(1))
+                self.assertEqual(catalog.completed, {'SP2'})
                 panel.search.setText('无匹配')
+                self.assertIn('匹配 0 个', panel.count.text())
+                self.assertIn('全图条件资料覆盖 2/3 箱', panel.count.text())
                 self.assertIsNone(panel.current)
                 self.assertFalse(panel.finished_flag.isEnabled())
                 m.pose = None
                 panel.tick()
                 self.assertFalse(panel.nearest.isEnabled())
                 self.assertFalse(panel.canvas.grab().isNull())
+
+    def test_condition_filter_distinguishes_unknown_from_no_matches(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from src.daily_flow.modules import atlas_clues as clues
+
+        m = self.open()
+        box = clues.Marker('SP1', 2, '测试区', (90, 74), '', '楼层未知')
+        with TemporaryDirectory() as folder:
+            catalog = clues.Catalog({box.key: box}, Path(folder)/'flags.json')
+            panel = self.view.ClueMap(m, catalog)
+            self.addCleanup(panel.close)
+            panel.kind.setCurrentText(clues.WITH_CONDITION)
+            self.assertIn('暂无可核对的宝箱条件资料', panel.count.text())
+            self.assertIsNone(panel.current)
+            self.assertFalse(panel.finished_flag.isEnabled())
+            panel.kind.setCurrentIndex(0)
+            self.assertIn('1 个地面点位', panel.count.text())
+            self.assertEqual(panel.current, box)
+            self.assertFalse(catalog.path.exists())
 
     def test_generic_map_keeps_ports_and_track_without_reading_materials(self):
         with patch.object(self.h.harvest_materials,'breakthrough_materials',side_effect=AssertionError):

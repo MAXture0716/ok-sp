@@ -100,6 +100,97 @@ class PlanTests(TestCase):
         self.assertFalse(plans.cleared)
         self.assertEqual(self.config, initial)
 
+    def test_single_selection_returns_only_checkmarks_even_after_restart(self):
+        from src.daily_flow import extras
+        from tests.test_daily_order import run, steps
+        plans = Plans(self.task)
+        before = dict(self.config)
+        saved = self.file.read_bytes()
+        active = plans.active
+        entries = json.loads(plans.path.read_bytes())['plans']
+        restore = plans.borrow_selection('邮件')
+        self.assertEqual([k for k in order.DEFAULT if self.config[k]], ['邮件'])
+        self.assertEqual(self.file.read_bytes(), saved)
+        self.assertEqual(plans.active, active)
+        self.assertEqual(json.loads(plans.path.read_bytes())['plans'], entries)
+        self.config[BUDGET] = before[BUDGET] + 30
+        restore()
+        self.assertEqual(self.config, {**before, BUDGET: before[BUDGET] + 30})
+        before = dict(self.config)
+        plans.borrow_selection('成就奖励')
+        log = []
+        task = SimpleNamespace(config={**self.config, '自动执行授权': True})
+        run(task, steps(log))
+        self.assertEqual([module for module, _ in log], ['achievement'])
+        self.assertFalse(extras.chosen(task.config))
+        self.assertFalse(self.reopen().cleared)
+        self.assertEqual(self.config, before)
+
+    def test_restart_after_cleared_single_without_writing_config(self):
+        plans = Plans(self.task)
+        before = dict(self.config)
+        plans.clear()
+        cleared = self.file.read_bytes()
+        plans.borrow_selection('邮件')
+        self.assertEqual(self.file.read_bytes(), cleared)
+        self.reopen()
+        self.assertEqual(self.config, before)
+        self.reopen().switch(BASE)
+        self.assertEqual(self.config, before)
+
+    def test_single_keeps_edited_budget_when_switching_plans(self):
+        plans = Plans(self.task)
+        plans.add('平时')
+        before = dict(self.config)
+        restore = plans.borrow_selection('邮件')
+        self.config[BUDGET] = 60
+        restore()
+        plans.switch(BASE)
+        self.assertEqual(self.config[BUDGET], before[BUDGET])
+        plans.switch('平时')
+        self.assertEqual(self.config, {**before, BUDGET: 60})
+
+    def test_single_restore_retries_both_writes_without_losing_edits(self):
+        plans = Plans(self.task)
+        for target in (plans.path, self.file):
+            with self.subTest(target=target.name):
+                before = dict(self.config)
+                restore = plans.borrow_selection('邮件')
+                self.config[BUDGET] -= 30
+                expected = {**before, BUDGET: before[BUDGET] - 30}
+                write = presets.write_json
+
+                def fail(path, *args):
+                    if path == target:
+                        raise OSError('临时无法写入')
+                    write(path, *args)
+
+                with patch.object(presets, 'write_json', fail), self.assertRaises((OSError, ValueError)):
+                    restore()
+                self.assertTrue(json.loads(plans.path.read_bytes())['temporary'])
+                restore()
+                self.assertFalse(self.task._single_daily_card)
+                self.assertFalse(json.loads(plans.path.read_bytes())['temporary'])
+                self.assertEqual(json.loads(self.file.read_bytes()), expected)
+                plans.switch(BASE)
+                self.assertEqual(self.config, expected)
+
+    def test_interrupted_return_does_not_restore_stale_budget(self):
+        restore = Plans(self.task).borrow_selection('邮件')
+        self.config[BUDGET] += 30
+        budget = self.config[BUDGET]
+        write = presets.write_json
+
+        def interrupt(path, *args):
+            if path == self.file:
+                raise KeyboardInterrupt
+            write(path, *args)
+
+        with patch.object(presets, 'write_json', interrupt), self.assertRaises(KeyboardInterrupt):
+            restore()
+        self.reopen()
+        self.assertEqual(self.config[BUDGET], budget)
+
     def test_interrupt(self):
         plans = Plans(self.task)
         before = plans.path.read_bytes()

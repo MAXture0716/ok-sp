@@ -16,6 +16,8 @@ class Scene:
     reward_marker: tuple | None = field(default=None, compare=False)
     reward_recovered: bool = field(default=False, compare=False)
     reward_distance: int | None = field(default=None, compare=False)
+    reward_star: tuple | None = field(default=None, compare=False, kw_only=True)
+    reward_star_checked: bool = field(default=False, compare=False, kw_only=True)
     retry_point: tuple | None = None
     retry_label_cost: int | None = None
     detail: str = field(default='', compare=False, kw_only=True)  # 只在等不到下一页时说明缺了什么
