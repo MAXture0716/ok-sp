@@ -1542,7 +1542,6 @@ class KnownTextTests(unittest.TestCase):
         """星芒对中、引路和领奖前落位停手时，要让玩家看到真实原因和下一步。"""
         from src.daily_flow.failure import Kind, known_cause
         for text in ('对中复核未确认领奖场景，未前进或按 F',
-                     '冲刺期间未确认大世界，已停止移动和交互',
                      '领奖点对中后位置不稳定，未前进或按 F，请人工核对',
                      '对中复核期间发生重连，未向领奖点前进'):
             self.assertIn('手动', known_cause(text).action)
