@@ -95,39 +95,30 @@ class StarSessionSamplingTests(unittest.TestCase):
         self.assertIs(view.reward_star_checked, True)
         self.assertIsNone(view.reward_star)
 
-    def test_daily_walk_probe_requires_world_hud_or_panel(self):
+    def test_daily_walk_probe_uses_same_ui_probe_without_hud_gate(self):
         from src.daily_flow.modules import training_reward_star
 
         session = tr.open_session(self.task, self.native, self.lease, target=tr.EXERCISE,
                                   settings=lambda: None, navigable=True, auto_rate=True)
         with patch.object(tr, 'recognize', side_effect=AssertionError('unexpected full recognition')), \
-                patch.object(training_reward_star, 'daily_star_point', return_value=(986, 402)) as detect, \
-                patch.object(tr, 'unique_hit', side_effect=[None, (1, 1), (2, 2), (500, 300)]) as hit:
-            self.assertEqual(session.walk_probe(), (None, (986, 402)))
-            self.assertEqual(session.walk_probe(), ('reward_panel', None))
-        detect.assert_called_once_with(self.frame)
-        self.assertEqual([c.args[2].name for c in hit.call_args_list],
-                         ['sp_auto_training_payout', 'sp_auto_hud_alt', 'sp_auto_hud_h', 'sp_auto_training_payout'])
-        with patch.object(tr, 'unique_hit', return_value=None):
-            with self.assertRaisesRegex(RuntimeError, '大世界'):
-                session.walk_probe()
-
-    def test_daily_walk_probe_accepts_h_key_fallback_and_keeps_star(self):
-        from src.daily_flow.modules import training_reward_star
-
-        session = tr.open_session(self.task, self.native, self.lease, target=tr.EXERCISE,
-                                  settings=lambda: None, navigable=True, auto_rate=True)
-        self.task.executor.feature_set.feature_dict = {
-            'sp_auto_hud_h': SimpleNamespace(mat=object())}
-        with patch.object(tr, 'unique_hit', side_effect=[None, (1, 1), None]) as hit, \
-                patch.object(tr, 'key_inside', return_value=True) as key, \
+                patch.object(tr, '_walk_reward_ui', return_value=None) as ui, \
                 patch.object(training_reward_star, 'daily_star_point',
-                             return_value=(955, 401)) as detect:
-            self.assertEqual(session.walk_probe(), (None, (955, 401)))
-        self.assertTrue(key.called)
+                             return_value=(986, 402)) as detect:
+            self.assertEqual(session.walk_probe(), (None, (986, 402)))
+        ui.assert_called_once_with(self.frame, self.task.executor.feature_set)
         detect.assert_called_once_with(self.frame)
-        self.assertEqual([c.args[2].name for c in hit.call_args_list],
-                         ['sp_auto_training_payout', 'sp_auto_hud_alt', 'sp_auto_hud_h'])
+
+        with patch.object(tr, '_walk_reward_ui', return_value='reward_panel') as ui, \
+                patch.object(training_reward_star, 'daily_star_point',
+                             side_effect=AssertionError('已看到面板时不再找星芒')):
+            self.assertEqual(session.walk_probe(), ('reward_panel', None))
+        ui.assert_called_once_with(self.frame, self.task.executor.feature_set)
+
+        # HUD 在领奖界面出现的前一帧消失是过渡画面，不是停止整轮的条件。
+        # 让它按普通冲刺的星芒判断提前松键，再由松键后的新帧确认领奖提示或面板。
+        with patch.object(tr, '_walk_reward_ui', return_value=None), \
+                patch.object(training_reward_star, 'daily_star_point', return_value=None):
+            self.assertEqual(session.walk_probe(), (None, None))
 
     def test_walk_probe_uses_lightweight_frame_check_without_full_recognition(self):
         from src.daily_flow.modules import training_reward_star

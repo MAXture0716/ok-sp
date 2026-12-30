@@ -2490,21 +2490,6 @@ def open_session(task, native, lease, *, target, settings, navigable=False, auto
         窗口变化或守卫失败都会抛出，由冲刺回调立刻松手。只比模板与星芒，不做 OCR。
         """
         frame = capture()
-        if navigable and auto_rate:
-            payout = Feature('sp_auto_training_payout', (438/1920, 246/1080, 701/1920, 351/1080))
-            if unique_hit(frame, features, payout, .90):
-                return 'reward_panel', None
-            # 与步行识别一致，只有右上角和步行键同时存在才继续冲刺。
-            corner = (1780/1920, 77/1080, 1895/1920, 135/1080)
-            foot = Feature('sp_auto_hud_h', (310/1920, 25/1080, 365/1920, 88/1080))
-            if not (any(unique_hit(frame, features, Feature(name, corner), .81)
-                        for name in ('sp_auto_hud_alt', 'sp_auto_hud_esc'))
-                    and (unique_hit(frame, features, foot, .84)
-                         or (features.feature_exists('sp_auto_hud_h')
-                             and key_inside(frame, features.feature_dict['sp_auto_hud_h'].mat)))):
-                raise hard_stop('冲刺期间未确认大世界，已停止移动和交互')
-            from src.daily_flow.modules.training_reward_star import daily_star_point
-            return None, daily_star_point(frame)
         ui = _walk_reward_ui(frame, features)
         if ui is not None:
             return ui, None
