@@ -395,14 +395,24 @@ class StarRewardFlowTests(unittest.TestCase):
     def test_daily_direct_only_lost_star_releases_hold_and_does_not_tap_again(self):
         self._unconfirmed_walk(None, direct_only=True)
 
+    def test_daily_direct_only_checks_walk_deadline_after_probe(self):
+        self._unconfirmed_walk((960, 400), direct_only=True, deadline_after_probe=True)
+
     def test_persistent_drift_and_walk_page_stop_the_whole_round(self):
         self._unconfirmed_walk((1021, 400))
 
-    def _unconfirmed_walk(self, point, *, direct_only=False):
+    def _unconfirmed_walk(self, point, *, direct_only=False, deadline_after_probe=False):
         from src.daily_flow.window_retry import INTERRUPTIONS
         self.addCleanup(INTERRUPTIONS.clear)
         state = [self.first]
         clicks, walks, taps, probes = [], [], [], []
+        original_monotonic = tr.monotonic
+        walk_offset = [0.0]
+        last_monotonic = [0.0]
+
+        def fake_monotonic():
+            last_monotonic[0] = original_monotonic() + walk_offset[0]
+            return last_monotonic[0]
 
         def click(name, point, guard):
             guard()
@@ -415,6 +425,11 @@ class StarRewardFlowTests(unittest.TestCase):
         def keys(buttons, seconds, guard, release_when=None):
             guard()
             walks.append((buttons, seconds))
+            if deadline_after_probe:
+                # 首拍从 5.95 秒开始；probe 再耗时 0.20 秒，刚好越过 6 秒上限。
+                walk_offset[0] = last_monotonic[0] + 5.95 - original_monotonic()
+                self.assertIs(release_when(), False)
+                return
             for _ in range(10):
                 if release_when():
                     return
@@ -426,6 +441,9 @@ class StarRewardFlowTests(unittest.TestCase):
 
         def probe():
             probes.append(1)
+            if deadline_after_probe:
+                self.assertEqual(len(probes), 1)
+                walk_offset[0] += .2
             if point:
                 state[0] = tr.Scene('reward_walk')
             return None, point
@@ -439,17 +457,21 @@ class StarRewardFlowTests(unittest.TestCase):
             return "模拟战斗结束"
 
         ticks = iter(range(1, 10000))
-        with patch.object(time, "monotonic", side_effect=lambda: next(ticks)):
-            with patch.object(tr.combat, "run_combat", side_effect=combat):
-                with self.assertRaises(RuntimeError) as caught:
-                    tr.execute(self.task, native, Mock(), self.journal,
-                               lambda _reward: state[0], lambda: None, auto_rate=True,
-                               direct_only=direct_only, walk_probe=probe,
-                               expected_energy=240 if direct_only else None)
+        with patch.object(time, "monotonic", side_effect=lambda: next(ticks)), \
+                patch.object(tr, "monotonic", side_effect=fake_monotonic), \
+                patch.object(tr.combat, "run_combat", side_effect=combat):
+            with self.assertRaises(RuntimeError) as caught:
+                tr.execute(self.task, native, Mock(), self.journal,
+                           lambda _reward: state[0], lambda: None, auto_rate=True,
+                           direct_only=direct_only, walk_probe=probe,
+                           expected_energy=240 if direct_only else None)
         self.assertIn("仍在战后移动页" if point else "提前松手原因：新帧未见领奖星芒", str(caught.exception))
         self.assertEqual(INTERRUPTIONS.hard_stop, str(caught.exception))
         self.assertEqual(taps, [])
-        self.assertEqual(probes, [1, 1] if point else [1])
+        if deadline_after_probe:
+            self.assertEqual(probes, [1])
+        else:
+            self.assertEqual(probes, [1, 1] if point else [1])
         self.assertEqual(clicks, ["training_enter"])
         self.assertEqual(walks, [(("w", "shift"), 6.0)])
         self.assertFalse(self.journal.has_pending())

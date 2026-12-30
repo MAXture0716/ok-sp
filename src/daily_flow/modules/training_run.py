@@ -2212,17 +2212,24 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             return False
 
         def tap_f_while_walking():
-            if clock() < next_f[0]:
+            if clock() < next_f[0] or monotonic() >= walk_deadline:
                 return False
             check_budget()
             if should_release():
                 return True
+            # 取帧探针本身也会耗时；在发送 F 之前再核对一次 6 秒长按上限。
+            # 到限就让驱动松键，不能把最后一次点按拖到限外。
+            if monotonic() >= walk_deadline:
+                return False
             native.activity_tap_during_hold('f', check_budget)
             taps[0] += 1
             next_f[0] = clock() + f_period
+            if monotonic() >= walk_deadline:
+                return False
             return should_release()
 
         walk_started = clock()
+        walk_deadline = monotonic() + walk_seconds
         native.activity_keys(('w', 'shift'), walk_seconds, check_budget,
                              release_when=tap_f_while_walking)
         walked = max(0.0, min(walk_seconds, clock() - walk_started))
