@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock
 
 from src.daily_flow import consumption_plan as cp
+from src.daily_flow import reward_budget
 from src.daily_flow.modules import training_options, training_run as tr
 from src.daily_flow.modules.training_run import DOUBLE, SINGLE
 
@@ -53,6 +54,20 @@ class TrainingScheduleTests(unittest.TestCase):
             self.assertNotIn(T1, plan.text)
         self.assertFalse(cp.training_plan({**train_all((T0, T0)), cp.GOAL: True}).ok)
         self.assertFalse(cp.training_plan({**train_count(((T0, 30),), DOUBLE), cp.GOAL: True}).ok)
+
+    def test_goal_preserves_backup_lists_and_respects_reserve_and_shared_caps(self):
+        for setup in (train_count(), train_all(), train_all(())):
+            with self.subTest(setup=setup):
+                config = {**setup, cp.GOAL: True, cp.RESERVE: 30, reward_budget.ENABLED: True,
+                          reward_budget.ENERGY_LIMIT: 60, reward_budget.ENERGY_RESERVE: 80}
+                original = config.copy()
+                plan = cp.training_plan(config, energy=120)
+                self.assertEqual(plan.allocations, (('按培养目标', 1),))
+                self.assertIn('预留 30', plan.text)
+                self.assertIn('共享预留 80', plan.text)
+                self.assertIn('可用 40', plan.text)
+                self.assertEqual(cp.training_plan(config, energy=100).allocations, (('按培养目标', 0),))
+                self.assertEqual(original, config)
 
     def test_auto_charges_prefer_double_then_single(self):
         self.assertEqual(cp.training_auto_charges(102), (60, 30))
@@ -177,11 +192,37 @@ class TrainingPlanTests(unittest.TestCase):
         self.assertIn('不足 30，本次不执行任何场次', low.text)
         self.assertEqual(cp.training_plan(train_all((T1, T2)), energy=185).allocations, ((T1, 2), (T2, 2)))
 
-    def test_all_mode_rejects_bad_config_and_bad_runtime_energy(self):
+    def test_single_target_can_use_double(self):
         one = cp.training_plan(train_all((T0,)))
         self.assertTrue(one.ok)
         self.assertEqual(one.allocations, ())
         self.assertEqual(cp.training_plan(train_all((T0,)), energy=61).allocations, ((T0, 1),))
+
+    def test_preview_honors_reserve_shared_remaining_and_pending(self):
+        config = {**train_all((T0,)), tr.RESERVE: 60}
+        plan = cp.training_plan(config, energy=90)
+        self.assertIn('余额 90，预留 60，可用 30', plan.text)
+        self.assertIn('1 次单倍', plan.text)
+        self.assertIn('预留 60', cp.training_plan(config).text)
+        config.update({reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: 120,
+                       reward_budget.ENERGY_RESERVE: 75})
+        self.assertEqual(cp.training_plan(config, energy=90).allocations, ((T0, 0),))
+        shared = reward_budget.SharedBudget.start(config).energy
+        self.assertTrue(shared.begin('test', 90, balance=240, authorized=90))
+        self.assertEqual(cp.training_plan(config, energy=240, shared=shared).allocations, ((T0, 0),))
+        self.assertTrue(shared.confirm('test', balance=150, verified=True))
+        plan = cp.training_plan(config, energy=150, shared=shared)
+        self.assertIn('共享剩余 30', plan.text)
+        self.assertEqual(plan.allocations, ((T0, 1),))
+        self.assertEqual(shared.spent, 90)
+
+    def test_count_preview_obeys_budget_before_moving_to_next_target(self):
+        for rate, expected in ((cp.RATE_AUTO, 1), (SINGLE, 1), (DOUBLE, 0)):
+            config = {**train_count(((T0, 60), (T1, 60)), rate), cp.RESERVE: 60}
+            plan = cp.training_plan(config, energy=90)
+            self.assertEqual(plan.allocations, ((T0, expected), (T1, 0)))
+
+    def test_all_mode_rejects_invalid_data(self):
         for targets in ((), (T0, T0), ('不存在',), ('永恒与瞬息',)):
             with self.subTest(targets=targets):
                 self.assertFalse(cp.training_plan(train_all(targets)).ok)

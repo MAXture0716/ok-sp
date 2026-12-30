@@ -9,6 +9,7 @@ from src.daily_flow.reconnect import monotonic, recoveries, release_on_reconnect
 from src.resolution import source_size, supported_size
 
 from src.daily_flow import reward_budget, turn_rate
+from src.daily_flow.reward_budget import available_energy
 from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.loading import Loading, loading_percent
 from src.daily_flow.contracts import ActionPlan
@@ -63,14 +64,6 @@ NEAR_HANDOFF_CAP = 4        # 同一场近点交回转向的次数
 def regenerated(before, now):
     """两次精力读数相同，或只多出自然恢复的几点。"""
     return before is not None and now is not None and 0 <= now-before <= ENERGY_REGEN_MAX
-
-
-def available_energy(balance, reserve, shared):
-    """分组和自动选倍率都只用扣除预留后、本轮还能支付的精力。"""
-    available = max(0, balance - reserve)
-    if shared is not None:
-        return shared.available(balance=balance, authorized=available)
-    return available
 
 
 @dataclass

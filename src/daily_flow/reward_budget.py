@@ -31,6 +31,12 @@ def _points(value):
     return type(value) is int and value >= 0
 
 
+def available_energy(balance, reserve, shared):
+    """单项与共享预留都从实读余额算，同时受剩余额度和待核锁约束。"""
+    available = max(0, balance - reserve)
+    return shared.available(balance=balance, authorized=available) if shared is not None else available
+
+
 class ResourceBudget:
     """一轮中的一种资源。精力、空闲行程各持一份，跨任务沿用。
 

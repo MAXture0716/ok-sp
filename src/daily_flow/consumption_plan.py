@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import json
 from typing import Any
 
+from src.daily_flow import reward_budget
 from src.daily_flow.modules import weekly_review
 from src.daily_flow.modules.training_catalog import GROUPS
 from src.daily_flow.modules.training_options import AUTO, GOAL, ONLY
@@ -278,12 +279,29 @@ def new_plan_active(config) -> bool:
     return True
 
 
-def training_plan(config, energy: int | None = None) -> Plan:
-    """预览或按已知实际精力计算。全部消耗只在提供 energy 时给出具体场数。"""
+def effective_training_mode(config):
+    """旧单目标和两张空清单同时存在时，运行端仍使用旧预算。只读，不迁移配置。"""
     mode = config.get(TRAIN_MODE_KEY, MODE_NONE)
+    if mode == MODE_ALL and config.get(AUTO) is True and not new_plan_active(config):
+        return MODE_LEGACY
+    return mode
+
+
+def training_limits(config, shared=None):
+    """显示已保存的单项预留，区分新一轮上限和执行中的剩余额度。"""
+    text = f'预留 {config.get(RESERVE, 0)}'
+    if shared is not None:
+        text += f'，共享剩余 {shared.remaining}，共享预留 {shared.reserve}'
+    elif config.get(reward_budget.ENABLED) is True:
+        text += (f'，共享上限 {config.get(reward_budget.ENERGY_LIMIT, 0)}'
+                 f'，共享预留 {config.get(reward_budget.ENERGY_RESERVE, 0)}')
+    return text
+
+
+def training_plan(config, energy: int | None = None, *, shared=None) -> Plan:
+    """预览或按已知实际精力计算。全部消耗只在提供 energy 时给出具体场数。"""
+    mode = effective_training_mode(config)
     goal = config.get(GOAL) is True
-    if goal and mode == MODE_ALL and config.get(AUTO) is True and not new_plan_active(config):
-        mode = MODE_LEGACY
     if mode == MODE_NONE:
         return _no('尚未选择历练的消耗方式。请选择「次数消耗」或「全部消耗」；未选择时不会自动历练。')
     if mode == MODE_LEGACY:
@@ -321,14 +339,38 @@ def training_plan(config, energy: int | None = None) -> Plan:
             f'每场 {fee} 精力；预算 {budget}；预留 {reserve} 精力。',
             '实际以逐场结算核验为准；预算、余额、预留不足或结果不明时停止。')
 
+    reserve = config.get(RESERVE, 0)
+    if type(reserve) is not int or not 0 <= reserve <= 240:
+        return _no('预留精力设置无效（应为 0～240）')
+    limits = training_limits(config, shared)
+    if energy is not None and (type(energy) is not int or energy < 0):
+        return _no('实际精力必须是非负整数。')
+    if shared is None and config.get(reward_budget.ENABLED) is True:
+        try:
+            shared = reward_budget.SharedBudget.start(config).energy
+        except ValueError as exc:
+            return _no(str(exc))
+    available = None if energy is None else reward_budget.available_energy(energy, reserve, shared)
+    plan_note = (f'{limits}。实际按入场余额和本轮剩余额度核对。' if energy is None
+                 else f'余额 {energy}，{limits}，可用 {available}。未计入后续恢复和补药。')
     if mode == MODE_COUNT:
         rate = config.get(RATE_KEY, RATE_AUTO)
         entries = training_count_entries_from_config(config)
         problem = validate_training_count_entries(entries if entries is not None else (), rate)
         if problem:
             return _no(problem if entries is not None else '次数消耗清单格式无效，请在设置页内重新填写。')
-        lines, allocations = [], []
+        lines, allocations = [plan_note], []
+        left = available
+        if left is None and shared is not None:
+            left = 0 if shared.pending or shared.journal_locked else shared.remaining
+        total_energy = 0
         for index, (target, budget) in enumerate(entries, 1):
+            requested = budget
+            if left is not None:
+                unit = 60 if rate == DOUBLE else DAILY_UNIT
+                budget = min(budget, left // unit * unit)
+                left = left - budget if budget == requested else 0
+            total_energy += budget
             if rate == SINGLE:
                 runs, detail = budget // 30, f'单倍 {budget // 30} 场'
             elif rate == DOUBLE:
@@ -341,10 +383,12 @@ def training_plan(config, energy: int | None = None) -> Plan:
                                              ('单倍 1 场' if singles else '')) if piece]
                 detail = ' + '.join(parts)
             allocations.append((target, runs))
-            lines.append(f'{index}. {training_category(target)} · {target}：预计 {budget} 精力 → {detail}')
-        total_energy, total_runs = sum(x[1] for x in entries), sum(x[1] for x in allocations)
+            prefix = f'计划 {requested}，' if budget != requested else ''
+            lines.append(f'{index}. {training_category(target)} · {target}：{prefix}预计 {budget} 精力 → {detail or "0 场"}')
+        total_runs = sum(x[1] for x in allocations)
         if goal:
             return _yes(f'按培养目标 · 次数消耗 · 预计 {total_energy} 精力、共 {total_runs} 场',
+                        plan_note,
                         f'领取倍率：{rate}。整轮打同一个副本，没有可打目标时按原清单执行。',
                         allocations=(('按培养目标', total_runs),))
         lines.append(f'合计 {len(entries)} 个副本，预计消耗 {total_energy} 精力、共 {total_runs} 场。')
@@ -364,24 +408,22 @@ def training_plan(config, energy: int | None = None) -> Plan:
         return _no(problem if targets is not None else '全部消耗清单格式无效，请在设置页内重新选择副本。')
     if goal:
         if energy is None:
-            return _yes('按培养目标 · 全部消耗', '按可用精力打同一个副本，优先双倍。没有可打目标时按原清单执行。')
+            return _yes('按培养目标 · 全部消耗', plan_note, '按可用精力打同一个副本，优先双倍。没有可打目标时按原清单执行。')
         targets = ('按培养目标',)
     if energy is None:
         rows = [f'{index}. {training_category(target)} · {target}' for index, target in enumerate(targets, 1)]
-        lines = rows + [
-            '进入历练、开始任务时读取当时实际精力，先算单倍等效次数：每30精力记1次，不足30不计。',
+        lines = [plan_note, *rows,
+            '开始历练时先扣除预留、核对共享剩余额度，再按可用精力算单倍等效次数：每30精力记1次，不足30不计。',
             f'把单倍等效次数按以上顺序尽量平分给 {len(targets)} 个副本；每个副本拿到 n 次后：偶数 n → 领 n/2 次双倍；奇数 n → 领 (n-1)/2 次双倍 + 1 次单倍。',
             '同副本场次连续成组执行；每场仍按实读余额核对扣费，结果不明即停。',
             '当前仅展示分配规则；实际执行仍须逐场核对精力、入场次数和结算结果。',
         ]
         return _yes(f'全部消耗 · 已选 {len(targets)} 个副本', *lines)
-    if type(energy) is not int or energy < 0:
-        return _no('实际精力必须是非负整数。')
-    units = split_training_runs(targets, energy)
+    units = split_training_runs(targets, available)
     allocations = tuple((target, (count + 1) // 2) for target, count in units)
     total_units = sum(count for _, count in units)
     total_runs = sum(count for _, count in allocations)
-    lines = []
+    lines = [plan_note]
     for index, ((target, count), (_name, count_units)) in enumerate(zip(allocations, units), 1):
         if count_units == 0:
             detail = '0 场'
@@ -392,9 +434,9 @@ def training_plan(config, energy: int | None = None) -> Plan:
         lines.append(f'按培养目标 {detail}' if goal else f'{index}. {training_category(target)} · {target} {detail}')
     base, extra = divmod(total_units, len(targets))
     if total_units == 0:
-        lines.append(f'当前精力 {energy}，不足 30，本次不执行任何场次。')
+        lines.append(f'可用精力 {available}，不足 30，本次不执行任何场次。')
     else:
-        lines.append(f'当前精力 {energy} → {total_units} 份单倍等效次数 → 共 {total_runs} 场（不足 30 的 {energy % 30} 精力不计）。')
+        lines.append(f'可用精力 {available} → {total_units} 份单倍等效次数 → 共 {total_runs} 场（不足 30 的 {available % 30} 精力不计）。')
         if len(targets) == 1:
             lines.append(f'全部 {total_units} 份次数分给唯一选中的副本；按奇偶折算为双倍/单倍场次。')
         elif extra:
@@ -402,7 +444,8 @@ def training_plan(config, energy: int | None = None) -> Plan:
         else:
             lines.append(f'按所选顺序平分次数：每个副本各 {base} 份。')
     lines.append('这是按开始任务时精力计算的计划；逐场结算后核对消耗、次数与结果，不足或结果不明即停。')
-    return _yes(('按培养目标 · ' if goal else '') + f'全部消耗 · 当前精力 {energy} → {total_runs} 场 · {len(targets)} 个副本', *lines,
+    basis = f'当前精力 {energy}' if available == energy else f'可用精力 {available}'
+    return _yes(('按培养目标 · ' if goal else '') + f'全部消耗 · {basis} → {total_runs} 场 · {len(targets)} 个副本', *lines,
                 allocations=allocations)
 
 
